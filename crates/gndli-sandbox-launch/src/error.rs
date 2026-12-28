@@ -64,6 +64,16 @@ pub enum SandboxError {
     SeccompBuild(String),
     /// Installing the seccomp-BPF filter via `seccomp(SECCOMP_SET_MODE_FILTER, ...)` failed.
     SeccompInstall(io::Error),
+    /// `prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN)` failed with an error other than `EINVAL`.
+    Mdwe(io::Error),
+    /// A non-Linux OS confinement primitive (Seatbelt, Job Object/AppContainer, Capsicum,
+    /// `pledge`/`unveil`) failed.
+    PlatformSandbox {
+        /// Name of the failing primitive (for example `cap_enter` or `CreateJobObjectW`).
+        mechanism: &'static str,
+        /// Underlying OS error.
+        source: io::Error,
+    },
     /// Replacing the process image via `execve` failed after confinement was installed.
     Exec {
         /// Target program path.
@@ -91,6 +101,8 @@ impl SandboxError {
             | Self::LandlockRestrict(_)
             | Self::SeccompBuild(_)
             | Self::SeccompInstall(_)
+            | Self::Mdwe(_)
+            | Self::PlatformSandbox { .. }
             | Self::Exec { .. }
             | Self::Io(_) => EXIT_RUNTIME,
         }
@@ -146,6 +158,10 @@ impl fmt::Display for SandboxError {
             Self::LandlockRestrict(err) => write!(f, "landlock_restrict_self failed: {err}"),
             Self::SeccompBuild(msg) => write!(f, "failed to build seccomp-BPF filter: {msg}"),
             Self::SeccompInstall(err) => write!(f, "failed to install seccomp-BPF filter: {err}"),
+            Self::Mdwe(err) => write!(f, "prctl(PR_SET_MDWE) failed: {err}"),
+            Self::PlatformSandbox { mechanism, source } => {
+                write!(f, "OS sandbox primitive `{mechanism}` failed: {source}")
+            }
             Self::Exec { program, source } => {
                 write!(f, "failed to exec `{}`: {source}", program.display())
             }
@@ -159,12 +175,14 @@ impl std::error::Error for SandboxError {
         match self {
             Self::PathOpen { source, .. }
             | Self::LandlockAddRule { source, .. }
+            | Self::PlatformSandbox { source, .. }
             | Self::Exec { source, .. } => Some(source),
             Self::NoNewPrivs(err)
             | Self::LandlockUnavailable(err)
             | Self::LandlockCreate(err)
             | Self::LandlockRestrict(err)
             | Self::SeccompInstall(err)
+            | Self::Mdwe(err)
             | Self::Io(err) => Some(err),
             Self::UnsupportedPlatform { .. }
             | Self::Usage(_)

@@ -104,6 +104,7 @@ mod struct_promote_retype;
 pub mod structure;
 mod structure_rules;
 mod structure_util;
+pub mod synth_dwarf;
 pub mod vtable_promote;
 mod vtable_promote_check;
 #[cfg(test)]
@@ -174,6 +175,20 @@ pub const DIRECT_DEPS: &[&str] = &[
     gndli_lift::CRATE_NAME,
     gndli_ir::CRATE_NAME,
 ];
+
+// PUBLIC-SDK: entry point for GDB/IDE debug sidecars (`add-symbol-file`) of decompiled code.
+/// Synthesize a debug-only ELF (`.symtab` + DWARF v4 `.debug_line`) mapping `func`'s address
+/// range to the lines of `output.c_code` saved as `source_filename`.
+///
+/// Callers must gate this on `DecompilePolicy::Allowed`, as it exposes decompiler output.
+pub fn synth_debug_sidecar(
+    output: &DecompileOutput,
+    target: synth_dwarf::SynthTarget,
+    source_filename: &str,
+    func: synth_dwarf::SynthFuncRange<'_>,
+) -> Result<Vec<u8>, synth_dwarf::SynthDwarfError> {
+    synth_dwarf::synth_dwarf_from_source_map(&output.source_map, target, source_filename, func)
+}
 
 /// Return the crate package version string.
 #[must_use]

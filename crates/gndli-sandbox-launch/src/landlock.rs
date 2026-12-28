@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pure-Rust Linux Landlock UAPI definitions and ABI v1–v5 access-right masking.
+//! Pure-Rust Linux Landlock UAPI definitions and ABI v1–v6 access-right and scope masking.
+//!
+//! Every handled-access bit, the `handled_access_net` field (ABI v4+), and the `scoped` field
+//! (ABI v6+) are dropped gracefully when the running kernel reports an older ABI.
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +26,8 @@ pub const LANDLOCK_ABI_V3: u32 = 3;
 pub const LANDLOCK_ABI_V4: u32 = 4;
 /// Landlock ABI version introducing `LANDLOCK_ACCESS_FS_IOCTL_DEV`.
 pub const LANDLOCK_ABI_V5: u32 = 5;
+/// Landlock ABI version introducing IPC scoping (`landlock_ruleset_attr.scoped`).
+pub const LANDLOCK_ABI_V6: u32 = 6;
 
 /// Execute a file (ABI v1).
 pub const ACCESS_FS_EXECUTE: u64 = 1 << 0;
@@ -61,6 +66,13 @@ pub const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
 pub const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
 /// Connect an active TCP socket to a remote port (ABI v4).
 pub const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+/// Deny connecting to abstract UNIX sockets created outside the Landlock domain (ABI v6).
+pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+/// Deny sending signals to processes outside the Landlock domain (ABI v6).
+pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+/// All IPC scopes enforced on ABI v6+ kernels.
+pub const SCOPE_ABI_V6_MASK: u64 = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
 
 /// All filesystem access rights defined in Landlock ABI v1.
 const FS_ABI_V1_MASK: u64 = ACCESS_FS_EXECUTE
@@ -105,7 +117,9 @@ const FS_RW_MASK: u64 = ACCESS_FS_READ_FILE
     | ACCESS_FS_REFER
     | ACCESS_FS_TRUNCATE;
 
-/// Kernel `struct landlock_ruleset_attr` (ABI v1–v5 prefix).
+/// Kernel `struct landlock_ruleset_attr` (ABI v1–v6 layout).
+///
+/// Older kernels receive only the prefix reported by [`ruleset_attr_size`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LandlockRulesetAttr {
@@ -113,6 +127,8 @@ pub struct LandlockRulesetAttr {
     pub handled_access_fs: u64,
     /// Bitmask of network actions denied by default (ABI v4+).
     pub handled_access_net: u64,
+    /// Bitmask of IPC scopes restricted to the Landlock domain (ABI v6+).
+    pub scoped: u64,
 }
 
 /// Kernel `struct landlock_path_beneath_attr` (packed to 12 bytes, no trailing padding).
@@ -129,8 +145,15 @@ const EXPECTED_PATH_BENEATH_SIZE: usize = size_of::<u64>() + size_of::<i32>();
 const _: () = assert!(size_of::<LandlockPathBeneathAttr>() == EXPECTED_PATH_BENEATH_SIZE);
 const _: () = assert!(offset_of!(LandlockPathBeneathAttr, parent_fd) == size_of::<u64>());
 const _: () = assert!(offset_of!(LandlockRulesetAttr, handled_access_net) == size_of::<u64>());
+const _: () = assert!(
+    offset_of!(LandlockRulesetAttr, scoped)
+        == offset_of!(LandlockRulesetAttr, handled_access_net) + size_of::<u64>()
+);
+const _: () = assert!(
+    size_of::<LandlockRulesetAttr>() == offset_of!(LandlockRulesetAttr, scoped) + size_of::<u64>()
+);
 
-/// Compute the `handled_access_fs` bitmask masked to the running kernel's Landlock ABI (v1–v5).
+/// Compute the `handled_access_fs` bitmask masked to the running kernel's Landlock ABI.
 ///
 /// Returns `0` when `abi == 0`.
 #[must_use]
@@ -161,11 +184,36 @@ pub const fn handled_net_for_abi(abi: u32, no_net: bool) -> u64 {
     }
 }
 
+/// Compute the `scoped` bitmask for `abi` (`0` before ABI v6).
+#[must_use]
+pub const fn scoped_for_abi(abi: u32) -> u64 {
+    if abi >= LANDLOCK_ABI_V6 {
+        SCOPE_ABI_V6_MASK
+    } else {
+        0
+    }
+}
+
+/// Build the complete ruleset attribute for `abi`, zeroing fields the kernel does not know.
+#[must_use]
+pub const fn ruleset_attr_for_abi(abi: u32, no_net: bool) -> LandlockRulesetAttr {
+    LandlockRulesetAttr {
+        handled_access_fs: handled_fs_for_abi(abi),
+        handled_access_net: handled_net_for_abi(abi, no_net),
+        scoped: scoped_for_abi(abi),
+    }
+}
+
 /// Return the `size` argument to pass to `landlock_create_ruleset` for `abi`.
+///
+/// ABI v1–v3 receive only `handled_access_fs`, v4–v5 add `handled_access_net`, and v6+ receive
+/// the full structure including `scoped` (the kernel rejects unknown trailing non-zero bytes).
 #[must_use]
 pub const fn ruleset_attr_size(abi: u32) -> usize {
-    if abi >= LANDLOCK_ABI_V4 {
+    if abi >= LANDLOCK_ABI_V6 {
         size_of::<LandlockRulesetAttr>()
+    } else if abi >= LANDLOCK_ABI_V4 {
+        offset_of!(LandlockRulesetAttr, scoped)
     } else {
         offset_of!(LandlockRulesetAttr, handled_access_net)
     }
@@ -211,7 +259,40 @@ mod tests {
         );
         assert_eq!(ruleset_attr_size(1), size_of::<u64>());
         assert_eq!(ruleset_attr_size(3), size_of::<u64>());
-        assert_eq!(ruleset_attr_size(4), size_of::<LandlockRulesetAttr>());
+        assert_eq!(
+            ruleset_attr_size(4),
+            offset_of!(LandlockRulesetAttr, scoped)
+        );
+        assert_eq!(
+            ruleset_attr_size(5),
+            offset_of!(LandlockRulesetAttr, scoped)
+        );
+        assert_eq!(ruleset_attr_size(6), size_of::<LandlockRulesetAttr>());
+        assert_eq!(ruleset_attr_size(9), size_of::<LandlockRulesetAttr>());
+    }
+
+    #[test]
+    fn scopes_only_on_abi_v6_and_downgrade_drops_unknown_fields() {
+        for abi in 0..LANDLOCK_ABI_V6 {
+            assert_eq!(scoped_for_abi(abi), 0);
+            assert_eq!(ruleset_attr_for_abi(abi, true).scoped, 0);
+        }
+        let v6 = ruleset_attr_for_abi(LANDLOCK_ABI_V6, true);
+        assert_eq!(
+            v6.scoped,
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        );
+        assert_eq!(v6.handled_access_fs, handled_fs_for_abi(LANDLOCK_ABI_V5));
+        assert_eq!(
+            v6.handled_access_net,
+            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+        );
+        let v3 = ruleset_attr_for_abi(LANDLOCK_ABI_V3, true);
+        assert_eq!(v3.handled_access_net, 0);
+        assert_eq!(v3.handled_access_fs & ACCESS_FS_IOCTL_DEV, 0);
+        let v5_no_net = ruleset_attr_for_abi(LANDLOCK_ABI_V5, false);
+        assert_eq!(v5_no_net.handled_access_net, 0);
+        assert_eq!(v5_no_net.scoped, 0);
     }
 
     #[test]

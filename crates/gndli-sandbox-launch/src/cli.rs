@@ -11,20 +11,6 @@ use crate::error::{EXIT_OK, EXIT_RUNTIME, SandboxError};
 use crate::policy::{EnvEntry, SandboxPolicy, validate_path};
 use crate::{CRATE_NAME, crate_version, probe};
 
-/// Default sanitized `PATH` passed to the sandboxed child process.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const DEFAULT_SAFE_PATH: &str = "/usr/bin:/bin";
-
-/// Minimal locale/terminal environment variables forwarded when present on the parent.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const FORWARDED_ENV_KEYS: &[&str] = &["TERM", "LANG", "LC_ALL", "TZ"];
-
 /// Parsed CLI invocation for `gndli-sandbox-launch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliAction {
@@ -392,99 +378,148 @@ fn write_error<E: Write>(err: &mut E, sbx_err: &SandboxError) {
 
 /// Apply `spec.policy` and replace the current process image with `spec.program`.
 ///
-/// Only returns when confinement setup, directory change, or `execve` fails.
+/// Backends: Linux (Landlock + seccomp-BPF, then `execve`), macOS (`sandbox-exec` with a
+/// generated Seatbelt profile), Windows (AppContainer + Job Object; exits with the child's exit
+/// code), and OpenBSD (`unveil` + `pledge` execpromises, then `execve`). Only returns when
+/// validation, confinement setup, directory change, or process creation fails.
 pub fn exec_sandboxed(spec: &LaunchSpec) -> SandboxError {
+    if let Err(err) = validate_launch_spec(spec) {
+        return err;
+    }
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "x86"
+        )
     ))]
     {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::process::CommandExt;
-        use std::process::Command;
-
-        if let Err(err) = validate_path(&spec.program) {
-            return err;
-        }
-        if let Err(err) = spec.policy.validate() {
-            return err;
-        }
-        if spec.policy.no_exec {
-            return SandboxError::Usage(
-                "policy.no_exec cannot be combined with exec_sandboxed; call apply_sandbox for in-process confinement"
-                    .to_string(),
-            );
-        }
-        for entry in &spec.env {
-            if let Err(err) = validate_env_entry(entry) {
-                return err;
-            }
-        }
-        let mut program = spec.program.clone();
-        let chdir_fd = if let Some(ref dir) = spec.chdir {
-            let opened =
-                match crate::linux_sys::open_path_for_landlock(dir, spec.policy.reject_symlinks) {
-                    Ok(opened) if !opened.is_dir => {
-                        return SandboxError::Usage(format!(
-                            "--chdir target `{}` is not a directory",
-                            dir.display()
-                        ));
-                    }
-                    Ok(opened) => opened,
-                    Err(err) => return err,
-                };
-            if program.is_relative() && program.as_os_str().as_bytes().contains(&b'/') {
-                match std::env::current_dir() {
-                    Ok(cwd) => program = cwd.join(&program),
-                    Err(err) => return SandboxError::Io(err),
-                }
-            }
-            Some(opened.fd)
-        } else {
-            None
-        };
-
-        // Prepare the sanitized command and environment before installing confinement.
-        let mut cmd = Command::new(&program);
-        cmd.args(&spec.args);
-        cmd.env_clear();
-        cmd.env("PATH", DEFAULT_SAFE_PATH);
-        for &key in FORWARDED_ENV_KEYS {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
-        for entry in &spec.env {
-            cmd.env(&entry.key, &entry.value);
-        }
-
-        if let Err(err) = crate::apply_sandbox(&spec.policy) {
-            return err;
-        }
-        if let Some(ref fd) = chdir_fd
-            && let Err(err) = crate::linux_sys::fchdir_fd(fd)
-        {
-            return SandboxError::Io(err);
-        }
-        drop(chdir_fd);
-        if let Err(err) = crate::linux_sys::close_fds_from(crate::linux_sys::FIRST_NON_STDIO_FD) {
-            return SandboxError::Io(err);
-        }
-        let exec_err = cmd.exec();
-        SandboxError::Exec {
-            program,
-            source: exec_err,
-        }
+        exec_linux(spec)
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_sys::exec_seatbelt(spec)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_sys::exec_windows(spec)
+    }
+    #[cfg(target_os = "openbsd")]
+    {
+        crate::bsd_sys::exec_openbsd(spec)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "arm",
+                target_arch = "x86"
+            )
+        ),
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "openbsd"
     )))]
     {
-        let _unused = spec;
         SandboxError::UnsupportedPlatform {
-            detail: "gndli-sandbox-launch requires Linux x86_64 or aarch64",
+            detail: "gndli-sandbox-launch requires Linux, macOS, Windows, or OpenBSD",
         }
+    }
+}
+
+/// Platform-independent launch validation performed before any backend-specific work.
+fn validate_launch_spec(spec: &LaunchSpec) -> Result<(), SandboxError> {
+    validate_path(&spec.program)?;
+    spec.policy.validate()?;
+    if spec.policy.no_exec {
+        return Err(SandboxError::Usage(
+            "policy.no_exec cannot be combined with exec_sandboxed; call apply_sandbox for in-process confinement"
+                .to_string(),
+        ));
+    }
+    for entry in &spec.env {
+        validate_env_entry(entry)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )
+))]
+fn exec_linux(spec: &LaunchSpec) -> SandboxError {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    use crate::launch_env::{DEFAULT_SAFE_PATH, FORWARDED_ENV_KEYS, sanitized_environment};
+
+    let mut program = spec.program.clone();
+    let chdir_fd = if let Some(ref dir) = spec.chdir {
+        let opened =
+            match crate::linux_sys::open_path_for_landlock(dir, spec.policy.reject_symlinks) {
+                Ok(opened) if !opened.is_dir => {
+                    return SandboxError::Usage(format!(
+                        "--chdir target `{}` is not a directory",
+                        dir.display()
+                    ));
+                }
+                Ok(opened) => opened,
+                Err(err) => return err,
+            };
+        if program.is_relative() && program.as_os_str().as_bytes().contains(&b'/') {
+            match std::env::current_dir() {
+                Ok(cwd) => program = cwd.join(&program),
+                Err(err) => return SandboxError::Io(err),
+            }
+        }
+        Some(opened.fd)
+    } else {
+        None
+    };
+
+    // Prepare the sanitized command and environment before installing confinement.
+    let mut cmd = Command::new(&program);
+    cmd.args(&spec.args);
+    cmd.env_clear();
+    let env = sanitized_environment(
+        DEFAULT_SAFE_PATH,
+        FORWARDED_ENV_KEYS,
+        &spec.env,
+        |key: &str| -> Option<OsString> { std::env::var_os(key) },
+    );
+    for entry in &env {
+        cmd.env(&entry.key, &entry.value);
+    }
+
+    if let Err(err) = crate::apply_sandbox(&spec.policy) {
+        return err;
+    }
+    if let Some(ref fd) = chdir_fd
+        && let Err(err) = crate::linux_sys::fchdir_fd(fd)
+    {
+        return SandboxError::Io(err);
+    }
+    drop(chdir_fd);
+    if let Err(err) = crate::linux_sys::close_fds_from(crate::linux_sys::FIRST_NON_STDIO_FD) {
+        return SandboxError::Io(err);
+    }
+    let exec_err = cmd.exec();
+    SandboxError::Exec {
+        program,
+        source: exec_err,
     }
 }
 

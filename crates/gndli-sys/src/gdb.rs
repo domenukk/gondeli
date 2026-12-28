@@ -30,6 +30,21 @@ pub const MAX_RSP_MEM_BYTES: usize = 64 * 1024;
 /// Maximum instructions executed by a single `c` / `vCont;c` continue command.
 pub const DEFAULT_CONTINUE_BUDGET: u64 = 100_000;
 
+/// Maximum decoded `qRcmd` (`monitor <cmd>`) command length in bytes.
+pub const MAX_MONITOR_CMD_BYTES: usize = 4096;
+
+/// Maximum `qRcmd` output bytes returned (hex-encoding doubles it to fit one packet).
+pub const MAX_MONITOR_REPLY_BYTES: usize = MAX_RSP_PACKET_BYTES / 2;
+
+/// Text returned by the built-in `monitor help` command.
+const MONITOR_HELP_TEXT: &str = "gndli monitor commands:\n  help  - list monitor commands\n  info  - show server/inferior status\n  ttd   - show time-travel debugging status\n";
+
+/// Callback servicing GDB `monitor <cmd>` (`qRcmd`) requests; returns plain-text output.
+///
+/// `gdb.rs` itself never produces decompiled code. Callers installing a handler that can
+/// emit decompiler output MUST gate it on `gndli_core::DecompilePolicy::Allowed`.
+pub type MonitorHandler = Box<dyn FnMut(&str) -> String + Send>;
+
 /// Byte-oriented transport trait for [`GdbServer`].
 pub trait GdbConnection {
     /// Read the next byte, returning `Ok(None)` when the input stream currently has no bytes.
@@ -294,6 +309,7 @@ pub struct GdbServer<'a> {
     xml_mode: GdbXmlMode,
     ttd: BTreeMap<ChipId, TtdSession>,
     rx_state: RxState,
+    monitor: Option<MonitorHandler>,
 }
 
 impl core::fmt::Debug for GdbServer<'_> {
@@ -303,6 +319,7 @@ impl core::fmt::Debug for GdbServer<'_> {
             .field("no_ack", &self.no_ack)
             .field("detached", &self.detached)
             .field("multiprocess", &self.multiprocess)
+            .field("monitor_handler", &self.monitor.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -322,7 +339,22 @@ impl<'a> GdbServer<'a> {
             xml_mode: GdbXmlMode::StrictSleigh,
             ttd: BTreeMap::new(),
             rx_state: RxState::Idle,
+            monitor: None,
         }
+    }
+
+    /// Install a [`MonitorHandler`] for `qRcmd` (`monitor <cmd>`), replacing the built-ins.
+    ///
+    /// The handler receives the decoded UTF-8 command (at most [`MAX_MONITOR_CMD_BYTES`]).
+    /// Handlers that can emit decompiled code must be gated on
+    /// `gndli_core::DecompilePolicy::Allowed` by the caller; this server never decompiles.
+    pub fn set_monitor_handler(&mut self, handler: MonitorHandler) {
+        self.monitor = Some(handler);
+    }
+
+    /// Remove any installed [`MonitorHandler`], restoring the built-in `help`/`info`/`ttd`.
+    pub fn clear_monitor_handler(&mut self) {
+        self.monitor = None;
     }
 
     /// Return the currently selected chip (inferior).
@@ -846,7 +878,68 @@ impl<'a> GdbServer<'a> {
         }
     }
 
+    fn cmd_monitor(&mut self, hex: &str) -> String {
+        let Some(bytes) = decode_hex(hex, MAX_MONITOR_CMD_BYTES) else {
+            return "E22".to_string();
+        };
+        let Ok(cmd) = String::from_utf8(bytes) else {
+            return "E22".to_string();
+        };
+        let mut output = match self.monitor.as_mut() {
+            Some(handler) => handler(&cmd),
+            None => self.builtin_monitor(cmd.trim()),
+        };
+        if output.is_empty() {
+            return "OK".to_string();
+        }
+        if output.len() > MAX_MONITOR_REPLY_BYTES {
+            let mut cut = MAX_MONITOR_REPLY_BYTES;
+            while !output.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            output.truncate(cut);
+        }
+        encode_hex(output.as_bytes())
+    }
+
+    fn builtin_monitor(&self, cmd: &str) -> String {
+        match cmd {
+            "" | "help" => MONITOR_HELP_TEXT.to_string(),
+            "info" => format!(
+                "chips: {}\nselected_chip: {}\nxml_mode: {:?}\ncontinue_budget: {}\nno_ack: {}\nmultiprocess: {}\nttd_sessions: {}\n",
+                self.machine.chip_ids().len(),
+                self.selected_chip.0,
+                self.xml_mode,
+                self.continue_budget,
+                self.no_ack,
+                self.multiprocess,
+                self.ttd.len(),
+            ),
+            "ttd" => match self.ttd.get(&self.selected_chip) {
+                Some(s) => {
+                    let cur = s.cursor();
+                    let min = s.min_cursor();
+                    format!(
+                        "ttd: attached (chip {})\ncursor: q{}/v{}/i{}\nmin_cursor: q{}/v{}/i{}\n",
+                        self.selected_chip.0,
+                        cur.quantum,
+                        cur.vcpu_id,
+                        cur.icount,
+                        min.quantum,
+                        min.vcpu_id,
+                        min.icount,
+                    )
+                }
+                None => format!("ttd: not attached (chip {})\n", self.selected_chip.0),
+            },
+            other => format!("unknown monitor command '{other}'; try 'monitor help'\n"),
+        }
+    }
+
     fn cmd_query(&mut self, arg: &str) -> String {
+        if let Some(hex) = arg.strip_prefix("Rcmd,") {
+            return self.cmd_monitor(hex);
+        }
         if let Some(rest) = arg.strip_prefix("Supported") {
             if rest.contains("multiprocess+") {
                 self.multiprocess = true;

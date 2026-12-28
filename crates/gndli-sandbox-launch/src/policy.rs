@@ -98,6 +98,10 @@ pub struct AppliedSandbox {
     pub landlock_rules_added: usize,
     /// Whether Landlock ABI v4+ TCP bind/connect restrictions were included in the ruleset.
     pub landlock_net_restricted: bool,
+    /// Landlock ABI v6+ IPC scopes (`LANDLOCK_SCOPE_*`) enforced by the ruleset (`0` if none).
+    pub landlock_scoped: u64,
+    /// Whether `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` was enabled (Linux >= 6.3, `no_new_exec`).
+    pub mdwe_refuse_exec_gain: bool,
     /// Number of classic-BPF instructions installed in the seccomp filter.
     pub seccomp_insns: usize,
 }
@@ -105,7 +109,8 @@ pub struct AppliedSandbox {
 /// Non-destructive host capability probe returned by [`crate::probe`] and `--probe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeReport {
-    /// Whether this binary was compiled for a supported Linux target (`x86_64` or `aarch64`).
+    /// Whether this binary was compiled for a supported Linux target (`x86_64`, `aarch64`,
+    /// `riscv64`, `arm`, or `x86`).
     pub platform_supported: bool,
     /// Target architecture identifier string.
     pub arch: &'static str,

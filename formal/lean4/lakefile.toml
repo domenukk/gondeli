@@ -4,3 +4,7 @@ defaultTargets = ["Gondeli"]
 
 [[lean_lib]]
 name = "Gondeli"
+
+[[lean_exe]]
+name = "dump_vectors"
+root = "DumpVectors"

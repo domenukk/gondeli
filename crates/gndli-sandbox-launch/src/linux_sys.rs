@@ -21,9 +21,10 @@ use crate::policy::validate_path;
 use crate::seccomp::{
     BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_MAX_INSNS, BPF_RET,
     BPF_W, CLONE_NEWCGROUP_BIT, CLONE_NEWIPC_BIT, CLONE_NEWNET_BIT, CLONE_NEWNS_BIT,
-    CLONE_NEWPID_BIT, CLONE_NEWUSER_BIT, CLONE_NEWUTS_BIT, ERRNO_ENOSYS, ERRNO_EPERM,
-    PROT_EXEC_BIT, PROT_WRITE_BIT, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_KILL_PROCESS, SHM_EXEC_BIT, SHM_RDONLY_BIT, SeccompData, SockFilter,
+    CLONE_NEWPID_BIT, CLONE_NEWUSER_BIT, CLONE_NEWUTS_BIT, EM_386, EM_AARCH64, EM_ARM, EM_RISCV,
+    EM_X86_64, ERRNO_ENOSYS, ERRNO_EPERM, PROT_EXEC_BIT, PROT_WRITE_BIT, SECCOMP_RET_ALLOW,
+    SECCOMP_RET_DATA, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SHM_EXEC_BIT, SHM_RDONLY_BIT,
+    SeccompData, SockFilter,
 };
 
 // Compile-time verification that our portable `#[repr(C)]` types and constants match `libc`.
@@ -64,11 +65,25 @@ const _: () = assert!(CLONE_NEWIPC_BIT as libc::c_int == libc::CLONE_NEWIPC);
 const _: () = assert!(CLONE_NEWUSER_BIT as libc::c_int == libc::CLONE_NEWUSER);
 const _: () = assert!(CLONE_NEWPID_BIT as libc::c_int == libc::CLONE_NEWPID);
 const _: () = assert!(CLONE_NEWNET_BIT as libc::c_int == libc::CLONE_NEWNET);
+const _: () = assert!(EM_386 == libc::EM_386 as u32);
+const _: () = assert!(EM_ARM == libc::EM_ARM as u32);
+const _: () = assert!(EM_X86_64 == libc::EM_X86_64 as u32);
+const _: () = assert!(EM_AARCH64 == libc::EM_AARCH64 as u32);
+const _: () = assert!(EM_RISCV == libc::EM_RISCV as u32);
+
+/// Linux `PR_SET_MDWE` `prctl` option (Memory-Deny-Write-Execute, Linux >= 6.3).
+const PR_SET_MDWE_OPTION: libc::c_int = 65;
+const _: () = assert!(PR_SET_MDWE_OPTION == libc::PR_SET_MDWE);
+
+/// Linux `PR_MDWE_REFUSE_EXEC_GAIN` flag (deny `W+X` mappings and `PROT_EXEC` gain).
+const PR_MDWE_REFUSE_EXEC_GAIN_FLAG: libc::c_ulong = 1;
+const _: () =
+    assert!(PR_MDWE_REFUSE_EXEC_GAIN_FLAG == libc::PR_MDWE_REFUSE_EXEC_GAIN as libc::c_ulong);
 
 /// Lowest file descriptor closed by [`close_fds_from`] (`3`, preserving stdio `0..=2`).
 pub(crate) const FIRST_NON_STDIO_FD: RawFd = 3;
 
-/// Linux `SYS_close_range` syscall number (identical on `x86_64` and `aarch64`).
+/// Linux `SYS_close_range` syscall number (identical on every supported architecture).
 const SYS_CLOSE_RANGE_NR: libc::c_long = 436;
 const _: () = assert!(SYS_CLOSE_RANGE_NR == libc::SYS_close_range);
 
@@ -105,6 +120,34 @@ pub(crate) fn set_no_new_privs() -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Enable `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` (irreversible, inherited across `fork`).
+///
+/// Returns `Ok(false)` when the kernel predates Linux 6.3 and rejects the option with `EINVAL`,
+/// and an error for any other failure (for example `EPERM` when incompatible MDWE flags are
+/// already locked in).
+pub(crate) fn set_mdwe_refuse_exec_gain() -> io::Result<bool> {
+    let zero: libc::c_ulong = 0;
+    // SAFETY: `PR_SET_MDWE` accepts `unsigned long` arguments `(flags, 0, 0, 0)` and no pointers.
+    let rc = unsafe {
+        libc::prctl(
+            PR_SET_MDWE_OPTION,
+            PR_MDWE_REFUSE_EXEC_GAIN_FLAG,
+            zero,
+            zero,
+            zero,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        Ok(false)
+    } else {
+        Err(err)
     }
 }
 
