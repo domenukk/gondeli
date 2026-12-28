@@ -4,67 +4,44 @@
 
   <!-- twin-wheel trolley rolling on top of cable -->
   <g stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="105" cy="26.5" r="12" fill="#5a6b7d"/>
-    <circle cx="151" cy="21" r="12" fill="#5a6b7d"/>
+    <circle cx="105" cy="26.5" r="12" fill="#5e7082"/>
+    <circle cx="151" cy="21" r="12" fill="#5e7082"/>
     <path d="M105 26.5 151 21" fill="none" stroke="#8596a8" stroke-width="9.5"/>
     <circle cx="105" cy="26.5" r="4" fill="#edf3f8"/>
     <circle cx="151" cy="21" r="4" fill="#edf3f8"/>
   </g>
 
-  <!-- gently swinging hanger & plump Swiss gondola (pivots from trolley center 128,35) -->
+  <!-- gently swinging hanger & plump Swiss gondola -->
   <g transform="rotate(-3 128 35)">
-    <!-- centered vertical steel hanger arm + pivot clamp -->
-    <path d="M128 33v40" fill="none" stroke="#5a6b7d" stroke-width="12.5" stroke-linecap="round"/>
-    <path d="M124.5 39v28" fill="none" stroke="#99aab9" stroke-width="3.2" stroke-linecap="round" opacity="0.65"/>
-    <circle cx="128" cy="34.5" r="6" fill="#7c8ea0"/>
+    <!-- centered steel hanger arm & roof mount -->
+    <path d="M128 33v40" fill="none" stroke="#5e7082" stroke-width="12" stroke-linecap="round"/>
+    <circle cx="128" cy="34.5" r="5.5" fill="#7c8ea0"/>
+    <rect x="111" y="64" width="34" height="11" rx="5.5" fill="#5e7082"/>
+    <rect x="92" y="70" width="72" height="20" rx="10" fill="#c0282c"/>
 
-    <!-- roof mount cap & collar -->
-    <rect x="111" y="64" width="34" height="11" rx="5.5" fill="#5a6b7d"/>
-    <rect x="92" y="70" width="72" height="20" rx="10" fill="#ba2329"/>
-
-    <!-- plump rounded Swiss gondola cabin -->
+    <!-- flat Swiss-red gondola cabin with cream alpine stripe -->
     <clipPath id="cabin">
       <path d="M78 80h100c26 0 40 15 43 40l5 54c3 36-16 60-52 60H82c-36 0-55-24-52-60l5-54c3-25 17-40 43-40Z"/>
     </clipPath>
     <path d="M78 80h100c26 0 40 15 43 40l5 54c3 36-16 60-52 60H82c-36 0-55-24-52-60l5-54c3-25 17-40 43-40Z" fill="#e5393a"/>
-    <g clip-path="url(#cabin)">
-      <!-- subtle top roof highlight -->
-      <path d="M48 80h160v13c-50-4-110-4-160 0Z" fill="#f5645d" opacity="0.52"/>
-      <!-- classic cream Swiss alpine lower stripe & grounded belly rim -->
-      <path d="M24 214c56 8 152 8 208 0v11c-56 8-152 8-208 0Z" fill="#fff5e4"/>
-      <path d="M24 224c56 7 152 7 208 0v14H24Z" fill="#bd2228"/>
-    </g>
+    <path d="M24 214c56 8 152 8 208 0v10.5c-56 8-152 8-208 0Z" fill="#fff5e4" clip-path="url(#cabin)"/>
 
-    <!-- bright alpine panoramic window -->
+    <!-- crisp pale-sky panoramic window -->
     <clipPath id="win">
       <path d="M80 98h96c17 0 26 9 28 24l3 24c2 13-6 21-19 21H68c-13 0-21-8-19-21l3-24c2-15 11-24 28-24Z"/>
     </clipPath>
-    <path d="M80 98h96c17 0 26 9 28 24l3 24c2 13-6 21-19 21H68c-13 0-21-8-19-21l3-24c2-15 11-24 28-24Z" fill="#edf6fd"/>
+    <path d="M80 98h96c17 0 26 9 28 24l3 24c2 13-6 21-19 21H68c-13 0-21-8-19-21l3-24c2-15 11-24 28-24Z" fill="#eef6fc"/>
     <g clip-path="url(#win)">
-      <!-- clean flat diagonal sky pane reflections -->
-      <path d="M64 94h26l-24 76H40Z" fill="#ffffff" opacity="0.72"/>
-      <path d="M99 94h10l-24 76H75Z" fill="#ffffff" opacity="0.45"/>
-      <!-- interior floor sill & soft sleigh contact shadow -->
-      <rect x="40" y="156" width="176" height="16" fill="#d3e5f3"/>
-      <ellipse cx="128" cy="161" rx="50" ry="3.8" fill="#a8c2d8" opacity="0.65"/>
+      <path d="M68 94h24l-24 76H44Z" fill="#ffffff" opacity="0.5"/>
 
-      <!-- chunky layered wooden Swiss Davos sleigh -->
-      <g transform="translate(5.5 -3.5)" fill="none" stroke="#8f4f22" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.7">
-        <path d="M95 137v22M137 137v22"/>
-        <path d="M78 159h72c15 0 24-9 24-20 0-9-10-12-13-4"/>
-      </g>
+      <!-- crisp flat wooden Swiss Davos sleigh -->
       <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M95 137v22M137 137v22" stroke="#a65d28" stroke-width="7"/>
-        <path d="M77 159h73c16 0 25-9 25-20 0-10-12-12-14-3" stroke="#a65d28" stroke-width="7.5"/>
-        <!-- silver steel gliding shoe -->
-        <path d="M79 161.8h71c13 0 21-5.5 23.5-12.5" stroke="#dde7f1" stroke-width="2.4"/>
-        <!-- honey-oak seat deck + top bevel + front crossbar tip -->
-        <path d="M79 134.5h69" stroke="#d88f44" stroke-width="10.5"/>
-        <path d="M81 131.3h65" stroke="#f0b76d" stroke-width="3"/>
-        <circle cx="161.5" cy="134.5" r="4" fill="#d88f44"/>
+        <path d="M97 139v22M139 139v22" stroke="#a65d28" stroke-width="7.5"/>
+        <path d="M79 161h73c16 0 25-9 25-20 0-10-12-12-14-3" stroke="#a65d28" stroke-width="8"/>
+        <path d="M81 136.5h69" stroke="#d88f44" stroke-width="11"/>
+        <circle cx="163.5" cy="136.5" r="4" fill="#d88f44"/>
       </g>
     </g>
-    <path d="M80 98h96c17 0 26 9 28 24l3 24c2 13-6 21-19 21H68c-13 0-21-8-19-21l3-24c2-15 11-24 28-24Z" fill="none" stroke="#b92429" stroke-width="3.5"/>
 
     <!-- cheerful mascot face -->
     <g fill="#2b1418">
@@ -75,7 +52,6 @@
       <circle cx="91.2" cy="186" r="3"/>
       <circle cx="159.2" cy="186" r="3"/>
     </g>
-    <!-- dainty happy open smile -->
     <clipPath id="mouth">
       <path d="M116 189q12 2.4 24 0c0 10.5-5.2 15-12 15s-12-4.5-12-15Z"/>
     </clipPath>
