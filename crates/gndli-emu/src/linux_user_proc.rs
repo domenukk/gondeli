@@ -11,18 +11,18 @@ use gndli_core::{Address, AddressSpaceId, ArchId, FastMap, new_fast_map};
 use gndli_sleigh::IsaInfo;
 
 use crate::elf_interp::{
-    EXEC_STACK_SIZE, ElfLoadPlan, MIN_BRK_FLOOR, apply_elf_plan, choose_interp_base, image_span,
-    main_load_bias, plan_elf_image, validate_elf_for_isa,
+    BRK_GAP, EXEC_STACK_SIZE, ElfLoadPlan, EntryRegs, INTERP_BRK_HEADROOM, MIN_BRK_FLOOR,
+    apply_elf_plan, interp_slot, main_load_bias, plan_elf_image, reset_cpu_for_entry,
+    resolve_entry, validate_elf_for_isa,
 };
 use crate::error::EmuExit;
 use crate::linux_abi_ext::ExtLinuxAbi;
 use crate::linux_user::{DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP};
 use crate::linux_user_threads::{ReservationSet, ThreadState, syscall_insn_len, write_ret};
-use crate::mem::{MemSnapshot, PAGE_MASK, PAGE_SIZE, PagePerm, SoftMmu};
+use crate::mem::{MemSnapshot, PAGE_SIZE, PagePerm, SoftMmu};
 use crate::state::CpuState;
 
 const ECHILD: i64 = -10;
-const ENOENT: i64 = -2;
 const EFAULT: i64 = -14;
 const ENOMEM: i64 = -12;
 const WNOHANG: u64 = 1;
@@ -305,7 +305,8 @@ fn read_str_array(
 
 /// Loaded ELF32/ELF64 execution image metadata.
 pub(crate) struct LoadedExec {
-    pub entry: u64,
+    /// Initial PC and PPC64 entry registers of the start image.
+    pub entry: EntryRegs,
     pub max_end: u64,
     pub auxv: Vec<(u64, u64)>,
     pub thumb: bool,
@@ -331,19 +332,14 @@ pub(crate) fn load_exec_elf(
         None => None,
         Some(bytes) => {
             let iinfo = validate_elf_for_isa(bytes, isa)?;
-            // Address space is cleared below, so only the main image constrains placement.
-            let floor = DEFAULT_MMAP_BASE.max(main_plan.end);
-            let base = choose_interp_base(
-                &SoftMmu::new(),
-                space,
-                floor,
-                image_span(&iinfo),
-                isa.addr_bits,
-            )?;
-            let ibias = base.wrapping_sub(iinfo.min_load_vaddr & !PAGE_MASK);
+            // Address space is cleared below, so only the main image (plus `brk` headroom)
+            // constrains placement.
+            let floor =
+                DEFAULT_MMAP_BASE.max(max_end.saturating_add(BRK_GAP + INTERP_BRK_HEADROOM));
+            let slot = interp_slot(&SoftMmu::new(), isa, &iinfo, floor, &main_plan)?;
             Some(InterpPlacement {
-                base,
-                plan: plan_elf_image(bytes, isa, ibias)?,
+                base: slot.base,
+                plan: plan_elf_image(bytes, isa, slot.bias)?,
             })
         }
     };
@@ -369,21 +365,32 @@ pub(crate) fn load_exec_elf(
         return Err(e);
     }
     mmu.record_code_space_invalidation(space);
-    Ok(match &interp_plan {
-        Some(placed) => LoadedExec {
-            entry: placed.plan.entry,
-            max_end,
-            auxv: info.to_dynamic_auxv_pairs(bias, placed.base),
-            thumb: placed.plan.thumb,
-            mmap_floor: DEFAULT_MMAP_BASE.max(placed.plan.end.next_multiple_of(PAGE_SIZE as u64)),
+    let start = interp_plan
+        .as_ref()
+        .map_or(&main_plan, |placed| &placed.plan);
+    let entry = match resolve_entry(mmu, isa, start.flags, start.entry) {
+        Ok(entry) => entry,
+        Err(e) => {
+            mmu.restore(&prev_mem);
+            return Err(e);
+        }
+    };
+    let mapped_end = interp_plan
+        .as_ref()
+        .map_or(main_plan.end, |placed| placed.plan.end);
+    Ok(LoadedExec {
+        entry,
+        max_end,
+        auxv: match &interp_plan {
+            Some(placed) => info
+                .to_dynamic_auxv_pairs(bias, placed.base)
+                .into_iter()
+                .map(|p| (p.key, p.value))
+                .collect(),
+            None => info.to_auxv_pairs(bias),
         },
-        None => LoadedExec {
-            entry: main_plan.entry,
-            max_end,
-            auxv: info.to_auxv_pairs(bias),
-            thumb: main_plan.thumb,
-            mmap_floor: DEFAULT_MMAP_BASE,
-        },
+        thumb: start.thumb,
+        mmap_floor: DEFAULT_MMAP_BASE.max(mapped_end.next_multiple_of(PAGE_SIZE as u64)),
     })
 }
 
@@ -394,21 +401,12 @@ struct InterpPlacement {
 }
 
 /// Reset architectural context for an `execve` target (preserving `icount`).
-pub(crate) fn reset_cpu_for_exec(cpu: &mut CpuState, isa: &IsaInfo, loaded: &LoadedExec) {
-    let icount = cpu.icount;
-    *cpu = CpuState::new(isa);
-    cpu.icount = icount;
-    let mut ctx = isa.default_context;
-    if matches!(isa.arch, ArchId::Arm | ArchId::Thumb) {
-        let _ok = isa.set_context_field(&mut ctx, "TMode", u64::from(loaded.thumb));
-    }
-    cpu.context = ctx;
-    cpu.pc = Address::new(isa.default_space, loaded.entry);
-    cpu.sync_pc_to_reg();
-}
-
-pub(crate) const fn enoent() -> i64 {
-    ENOENT
+pub(crate) fn reset_cpu_for_exec(
+    cpu: &mut CpuState,
+    isa: &IsaInfo,
+    loaded: &LoadedExec,
+) -> Result<(), i64> {
+    reset_cpu_for_entry(cpu, isa, loaded.entry, loaded.thumb)
 }
 
 pub(crate) struct SyscallAbi {
@@ -422,6 +420,8 @@ pub(crate) struct ResolvedSyscallAbi {
     pub ret_vn: gndli_core::Varnode,
     /// Extra Linux ABI (i386, MIPS, PPC64, LoongArch64) sharing the dispatch core, if any.
     pub ext: Option<ExtLinuxAbi>,
+    /// `true` when a stack-passed argument (MIPS O32 args 5/6) was unreadable (`EFAULT`).
+    pub stack_fault: bool,
 }
 
 /// Cached syscall ABI register varnodes for one [`IsaInfo`], avoiding 8 `RegisterMap` string
@@ -619,6 +619,7 @@ pub(crate) fn read_syscall_abi_cached(
     for (slot, &vn) in args.iter_mut().zip(c.args.iter()).take(c.reg_args) {
         *slot = read_one(vn)?;
     }
+    let mut stack_fault = false;
     if let (Some(sp_vn), Some(base_off)) = (
         c.stack_sp,
         c.ext.and_then(ExtLinuxAbi::o32_stack_arg_offset),
@@ -627,14 +628,11 @@ pub(crate) fn read_syscall_abi_cached(
         let word = u64::from(isa.addr_bits.min(u64::BITS) / u8::BITS);
         for (i, slot) in args.iter_mut().enumerate().skip(c.reg_args) {
             let off = base_off + (i - c.reg_args) as u64 * word;
-            // Unreadable stack slots read as `0` (the kernel would fault the syscall instead).
-            *slot = mmu
-                .read_int(
-                    Address::new(isa.default_space, sp.wrapping_add(off)),
-                    word as usize,
-                    isa.endian,
-                )
-                .map_or(0, |v| v as u64);
+            let at = Address::new(isa.default_space, sp.wrapping_add(off));
+            match mmu.read_int(at, word as usize, isa.endian) {
+                Ok(v) => *slot = v as u64,
+                Err(_fault) => stack_fault = true,
+            }
         }
     }
     Ok(ResolvedSyscallAbi {
@@ -644,6 +642,7 @@ pub(crate) fn read_syscall_abi_cached(
         },
         ret_vn: c.ret,
         ext: c.ext,
+        stack_fault,
     })
 }
 

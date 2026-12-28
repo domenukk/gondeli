@@ -19,11 +19,13 @@ pub mod interp;
 pub mod linux_abi_ext;
 pub mod linux_user;
 pub mod linux_user_config;
+mod linux_user_errno;
 mod linux_user_fs;
 mod linux_user_helpers;
 #[cfg(not(target_arch = "wasm32"))]
 mod linux_user_hostfs;
 mod linux_user_io;
+mod linux_user_mmap;
 mod linux_user_proc;
 mod linux_user_stack;
 mod linux_user_stat;
@@ -62,8 +64,8 @@ pub use alloc_wire::{
     guest_strnlen, read_call_arg, return_from_hook, validate_confined_preload_path,
     validate_preload_et_dyn,
 };
-pub use elf_auxv::{ElfAuxvInfo, ElfProgramHeader};
-pub use elf_interp::{AuxvEntry, ElfExecRequest, ElfLoadError, ElfLoadReport};
+pub use elf_auxv::{AuxvPair, ElfAuxvInfo, ElfProgramHeader};
+pub use elf_interp::{ElfExecRequest, ElfLoadError, ElfLoadReport};
 pub use error::{EmuError, EmuExit, MemAccessFault, MemFaultKind, SanitizerKind};
 pub use float_ops::{FloatEvalResult, eval_fcos, eval_float_op, eval_fscale, eval_fsin};
 pub use interp::{

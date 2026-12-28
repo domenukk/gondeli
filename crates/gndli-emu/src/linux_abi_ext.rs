@@ -174,7 +174,10 @@ impl ExtLinuxAbi {
         match isa.arch {
             ArchId::X86 => return Some(Self::I386),
             ArchId::Mips32 => return Some(Self::MipsO32),
-            ArchId::Mips64 => return Some(Self::MipsN64),
+            // N64 only: Ghidra `64-32addr` (N32) languages have 32-bit addresses and use the
+            // unsupported 6000-based N32 table, so they fail closed instead of misdecoding.
+            ArchId::Mips64 if isa.addr_bits == ADDR_BITS_64 => return Some(Self::MipsN64),
+            ArchId::Mips64 => return None,
             _ => {}
         }
         if isa.addr_bits != ADDR_BITS_64 {
@@ -667,8 +670,9 @@ const fn decode_loongarch64(num: u64) -> SysOp {
 ///
 /// For [`SyscallErrorConvention::NegatedReturn`] the value is passed through unchanged. For
 /// MIPS and PowerPC a result in `-4095..=-1` becomes the positive errno plus the error flag
-/// ([`MIPS_A3_ERROR`] / [`PPC_CR0_SO_MASK`]); any other result is returned unchanged with a
-/// zero flag.
+/// ([`MIPS_A3_ERROR`] / [`PPC_CR0_SO_MASK`]); MIPS errnos are additionally renumbered into the
+/// MIPS errno table (e.g. generic `ENOSYS` 38 becomes 89). Any other result is returned
+/// unchanged with a zero flag.
 #[must_use]
 pub const fn encode_syscall_result(conv: SyscallErrorConvention, ret: i64) -> ExtSyscallResult {
     let is_err = ret >= -MAX_ERRNO && ret < 0;
@@ -685,8 +689,12 @@ pub const fn encode_syscall_result(conv: SyscallErrorConvention, ret: i64) -> Ex
         SyscallErrorConvention::PpcCr0So => PPC_CR0_SO_MASK,
     };
     if is_err {
+        let value = match conv {
+            SyscallErrorConvention::MipsA3Flag => crate::linux_user_errno::mips_errno(errno),
+            SyscallErrorConvention::NegatedReturn | SyscallErrorConvention::PpcCr0So => errno,
+        };
         ExtSyscallResult {
-            value: errno,
+            value,
             err_flag: Some(err_value),
         }
     } else {
@@ -962,14 +970,15 @@ mod tests {
 
     #[test]
     fn encode_flag_conventions() {
-        for (conv, flag) in [
-            (SyscallErrorConvention::MipsA3Flag, MIPS_A3_ERROR),
-            (SyscallErrorConvention::PpcCr0So, PPC_CR0_SO_MASK),
+        // MIPS renumbers errnos above ERANGE: generic ENOSYS (38) is MIPS 89.
+        for (conv, flag, enosys) in [
+            (SyscallErrorConvention::MipsA3Flag, MIPS_A3_ERROR, 89),
+            (SyscallErrorConvention::PpcCr0So, PPC_CR0_SO_MASK, 38),
         ] {
             assert_eq!(
                 encode_syscall_result(conv, -38),
                 ExtSyscallResult {
-                    value: 38,
+                    value: enosys,
                     err_flag: Some(flag)
                 }
             );
@@ -1037,6 +1046,11 @@ mod tests {
             Some(ExtLinuxAbi::Ppc64)
         );
         assert_eq!(d("PowerPC:BE:32:default", ArchId::Custom(7), 32), None);
+        assert_eq!(
+            d("MIPS:BE:64:64-32addr", ArchId::Mips64, 32),
+            None,
+            "N32 fails closed"
+        );
         assert_eq!(
             d("Loongarch:LE:64:lp64d", ArchId::Custom(9), 64),
             Some(ExtLinuxAbi::LoongArch64)

@@ -11,8 +11,9 @@ use crate::linux_user_fs::{MAP_ANONYMOUS_GENERIC, normalize_mmap_flags};
 use crate::linux_user_proc::{
     ProcContext, build_fork_child, echild, finish_resumed_syscall, write_wait_status,
 };
-use crate::linux_user_stack::set_opt_reg;
-use crate::mem::SoftMmu;
+use crate::linux_user_stack::{align_up, set_opt_reg};
+use crate::linux_user_threads::CLONE_SETTLS;
+use crate::mem::{PAGE_SIZE, PagePerm, SoftMmu};
 use crate::state::CpuState;
 use crate::vmi::VmiEvent;
 
@@ -25,9 +26,21 @@ const USER_DESC_WORD: usize = 4;
 /// Offset of `user_desc.base_addr`.
 const USER_DESC_BASE_OFF: u64 = 4;
 /// i386 `set_thread_area` first TLS GDT slot (`GDT_ENTRY_TLS_MIN`).
-const I386_GDT_ENTRY_TLS_MIN: u64 = 12;
+const I386_GDT_ENTRY_TLS_MIN: u64 = 6;
+/// i386 last TLS GDT slot (`GDT_ENTRY_TLS_MAX`).
+const I386_GDT_ENTRY_TLS_MAX: u64 = 8;
 /// `user_desc.entry_number` value requesting automatic slot allocation.
 const USER_DESC_ENTRY_AUTO: u64 = 0xffff_ffff;
+/// Offset of the `user_desc` flag bitfield word.
+const USER_DESC_FLAGS_OFF: u64 = 12;
+/// `user_desc.seg_not_present` flag bit (clears the TLS descriptor).
+const USER_DESC_SEG_NOT_PRESENT: u64 = 1 << 5;
+/// Largest single `brk` growth step honoured.
+const MAX_BRK_STEP: u64 = 256 * 1024 * 1024;
+/// MIPS O32 `RLIM_INFINITY` (`0x7fffffff`, unlike the all-ones value of other ABIs).
+const MIPS_O32_RLIM_INFINITY: u64 = 0x7fff_ffff;
+/// MIPS second return register carrying the write end of `pipe`.
+const MIPS_PIPE_SECOND_REG: &str = "v1";
 const MAX_WRITEV_TOTAL: usize = 16 * 1024 * 1024;
 
 impl LinuxUserEnv {
@@ -356,6 +369,10 @@ impl LinuxUserEnv {
     }
 
     /// Handle i386 `set_thread_area(struct user_desc *)`: install the TLS base in `GS`.
+    ///
+    /// Only the GDT TLS slots (`entry_number` `-1` or `6..=8`) are accepted. MIPS
+    /// `set_thread_area` fails closed with `ENOSYS`: its `UserLocal` register (read through
+    /// `rdhwr $29`) is not modelled by the interpreter.
     pub(crate) fn handle_set_thread_area(
         &mut self,
         cpu: &mut CpuState,
@@ -369,14 +386,17 @@ impl LinuxUserEnv {
         let space = isa.default_space;
         let entry_addr = Address::new(space, desc_addr);
         let base_addr = Address::new(space, desc_addr.wrapping_add(USER_DESC_BASE_OFF));
-        let (Ok(entry), Ok(base)) = (
+        let flags_addr = Address::new(space, desc_addr.wrapping_add(USER_DESC_FLAGS_OFF));
+        let (Ok(entry), Ok(base), Ok(flags)) = (
             mmu.read_int(entry_addr, USER_DESC_WORD, isa.endian),
             mmu.read_int(base_addr, USER_DESC_WORD, isa.endian),
+            mmu.read_int(flags_addr, USER_DESC_WORD, isa.endian),
         ) else {
             return EFAULT;
         };
-        if entry as u64 == USER_DESC_ENTRY_AUTO
-            && mmu
+        let entry = entry as u64;
+        if entry == USER_DESC_ENTRY_AUTO {
+            if mmu
                 .write_int(
                     entry_addr,
                     u128::from(I386_GDT_ENTRY_TLS_MIN),
@@ -384,12 +404,76 @@ impl LinuxUserEnv {
                     isa.endian,
                 )
                 .is_err()
-        {
-            return EFAULT;
+            {
+                return EFAULT;
+            }
+        } else if !(I386_GDT_ENTRY_TLS_MIN..=I386_GDT_ENTRY_TLS_MAX).contains(&entry) {
+            return EINVAL;
         }
-        cpu.seg_bases.gs_base = base as u64;
-        set_opt_reg(cpu, isa, "GS_OFFSET", base as u64);
+        // A not-present descriptor clears the TLS slot.
+        let tls_base = if (flags as u64) & USER_DESC_SEG_NOT_PRESENT != 0 {
+            0
+        } else {
+            base as u64
+        };
+        cpu.seg_bases.gs_base = tls_base;
+        set_opt_reg(cpu, isa, "GS_OFFSET", tls_base);
         0
+    }
+
+    /// Handle `brk(req)`: grows only into unmapped, unreserved pages (never over an image,
+    /// interpreter, or fixed mapping) and unmaps pages released by a shrink.
+    pub(crate) fn handle_brk(&mut self, mmu: &mut SoftMmu, space: AddressSpaceId, req: u64) -> i64 {
+        if req == 0 || req < self.brk_base {
+            return self.brk_cur as i64;
+        }
+        let new_brk = align_up(req, PAGE_SIZE as u64);
+        if new_brk <= self.brk_cur {
+            let released = self.brk_cur - new_brk;
+            if released > 0
+                && mmu
+                    .unmap_range(Address::new(space, new_brk), released)
+                    .is_err()
+            {
+                return self.brk_cur as i64;
+            }
+            self.brk_cur = new_brk;
+            return req as i64;
+        }
+        let delta = new_brk - self.brk_cur;
+        if delta > MAX_BRK_STEP
+            || self.reserved.overlaps(self.brk_cur, new_brk)
+            || mmu.has_any_mapped_in_range(space, self.brk_cur, new_brk)
+            || mmu
+                .map_range(
+                    Address::new(space, self.brk_cur),
+                    delta,
+                    PagePerm::RW | PagePerm::INIT,
+                )
+                .is_err()
+        {
+            return self.brk_cur as i64;
+        }
+        self.brk_cur = new_brk;
+        req as i64
+    }
+
+    /// MIPS `pipe()`: return the read end in `v0` and the write end in `v1`.
+    pub(crate) fn handle_pipe_in_regs(
+        &mut self,
+        cpu: &mut CpuState,
+        isa: &IsaInfo,
+        addr: Address,
+    ) -> Result<i64, EmuExit> {
+        let rfd = self.next_fd;
+        let wfd = rfd.saturating_add(1);
+        cpu.set_reg(isa, MIPS_PIPE_SECOND_REG, u128::from(wfd as u32))
+            .map_err(|e| EmuExit::HostTrap(format!("{addr}: MIPS pipe: {e}")))?;
+        self.next_fd = wfd.saturating_add(1);
+        let _r = self.pipe_fds.insert(rfd);
+        let _w = self.pipe_fds.insert(wfd);
+        self.procs.alloc_pipe(rfd, wfd);
+        Ok(i64::from(rfd))
     }
 
     pub(crate) fn handle_pipe(
@@ -425,3 +509,44 @@ impl LinuxUserEnv {
         }
     }
 }
+
+/// Translate `clone(CLONE_SETTLS)` TLS arguments into the TLS base expected by the shared
+/// thread core: i386 passes a `struct user_desc *` (its `base_addr` becomes the `GS` base);
+/// MIPS TLS (`UserLocal`, read via `rdhwr $29`) is not modelled, so it fails closed.
+pub(crate) fn clone_tls_args(
+    mmu: &mut SoftMmu,
+    isa: &IsaInfo,
+    args: &[u64; 6],
+) -> Result<[u64; 6], i64> {
+    if args[0] & CLONE_SETTLS == 0 {
+        return Ok(*args);
+    }
+    let mut out = *args;
+    match ExtLinuxAbi::detect(isa) {
+        Some(ExtLinuxAbi::I386) => {
+            let desc = args[CLONE_BACKWARDS_TLS_ARG];
+            let at = Address::new(isa.default_space, desc.wrapping_add(USER_DESC_BASE_OFF));
+            let base = mmu
+                .read_int(at, USER_DESC_WORD, isa.endian)
+                .map_err(|_fault| EFAULT)?;
+            out[CLONE_BACKWARDS_TLS_ARG] = base as u64;
+            Ok(out)
+        }
+        Some(ExtLinuxAbi::MipsO32 | ExtLinuxAbi::MipsN64) => Err(ENOSYS),
+        _ => Ok(out),
+    }
+}
+
+/// `RLIM_INFINITY` for the ISA's `struct rlimit` word width.
+pub(crate) fn rlim_infinity(isa: &IsaInfo, ext: Option<ExtLinuxAbi>) -> u64 {
+    if ext == Some(ExtLinuxAbi::MipsO32) {
+        MIPS_O32_RLIM_INFINITY
+    } else if isa.addr_bits <= 32 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    }
+}
+
+/// Argument index of the TLS value for `CLONE_BACKWARDS` ABIs (i386, MIPS, PPC, ARM).
+const CLONE_BACKWARDS_TLS_ARG: usize = 3;

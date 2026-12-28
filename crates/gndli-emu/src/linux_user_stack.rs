@@ -5,6 +5,7 @@ use gndli_core::{Address, ArchId};
 use gndli_sleigh::IsaInfo;
 
 use crate::error::EmuExit;
+use crate::linux_abi_ext::ExtLinuxAbi;
 use crate::linux_user::LinuxUserEnv;
 use crate::linux_user_proc::set_sp_reg;
 use crate::linux_user_threads::default_hwcap;
@@ -203,6 +204,19 @@ pub fn set_tls_pointer(cpu: &mut CpuState, isa: &IsaInfo, addr: u64) {
             set_opt_reg(cpu, isa, "tp", addr);
             set_opt_reg(cpu, isa, "x4", addr);
         }
-        _ => {}
+        ArchId::X86 => {
+            cpu.seg_bases.gs_base = addr;
+            set_opt_reg(cpu, isa, "GS_OFFSET", addr);
+        }
+        _ => match ExtLinuxAbi::detect(isa) {
+            Some(ExtLinuxAbi::Ppc64) => set_opt_reg(cpu, isa, "r13", addr),
+            Some(ExtLinuxAbi::LoongArch64) => {
+                set_opt_reg(cpu, isa, "tp", addr);
+                set_opt_reg(cpu, isa, "r2", addr);
+            }
+            // MIPS `UserLocal` (`rdhwr $29`) is not modelled; `clone(CLONE_SETTLS)` on MIPS
+            // fails closed with `ENOSYS` before reaching this point.
+            _ => {}
+        },
     }
 }

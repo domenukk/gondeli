@@ -314,6 +314,64 @@ fn streaming_stdio_sinks_and_stdin_source() {
     assert_eq!(read_mem(&mut h.mmu, DATA_BUF, 10), b"live-input");
     assert_eq!(h.sys(NR_READ, &[0, DATA_BUF, 16]), 0);
     let writer = gndli_emu::WriterSink::new(Vec::new());
-    assert!(!writer.failed());
+    assert_eq!(writer.error(), None);
     assert!(writer.into_inner().is_empty());
+}
+
+const X64_NR_MPROTECT: u64 = 10;
+const PROT_NONE: u64 = 0;
+const PROT_WRITE: u64 = 2;
+const MAP_SHARED: u64 = 1;
+const O_RDWR: u64 = 2;
+const EINVAL: i64 = -22;
+const EFBIG: i64 = -27;
+const SEEK_SET: u64 = 0;
+/// One byte past the largest guest file a writable descriptor may grow to.
+const GUEST_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
+#[test]
+fn file_mmap_prot_none_keeps_contents_and_rejects_unaligned_offsets() {
+    let mut env = LinuxUserEnv::new();
+    let mut lib = vec![0u8; 0x2000];
+    lib[0x1000..].fill(1);
+    env.register_guest_file("/lib/libbar.so", lib);
+    let mut h = Harness::new(env);
+    let fd = h.open("/lib/libbar.so", O_RDONLY) as u64;
+    assert_eq!(
+        h.sys(NR_MMAP, &[0, 0x1000, PROT_READ, MAP_PRIVATE, fd, 1]),
+        EINVAL
+    );
+    let shared_rw = h.sys(
+        NR_MMAP,
+        &[0, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0],
+    );
+    assert_eq!(shared_rw, EACCES, "writable MAP_SHARED of a read-only fd");
+    let base = h.sys(NR_MMAP, &[0, 0x2000, PROT_NONE, MAP_PRIVATE, fd, 0]);
+    assert!(base > 0, "PROT_NONE file mmap: {base}");
+    assert_eq!(h.sys(X64_NR_MPROTECT, &[base as u64, 0x2000, PROT_READ]), 0);
+    assert_eq!(read_mem(&mut h.mmu, base as u64 + 0x1000, 2), [1, 1]);
+}
+
+#[test]
+fn writable_descriptors_are_size_capped_and_wronly_is_not_mappable() {
+    let tmp = TempDir::new("cap");
+    let root = build_sysroot(&tmp);
+    let mut h = Harness::new(sysroot_env(&root, true));
+    let fd = h.open("/big.bin", O_RDWR | O_CREAT | O_TRUNC) as u64;
+    assert_eq!(
+        h.sys(NR_LSEEK, &[fd, GUEST_FILE_LIMIT, SEEK_SET]) as u64,
+        GUEST_FILE_LIMIT
+    );
+    mmu_put(&mut h.mmu, DATA_BUF, b"x");
+    assert_eq!(h.sys(NR_WRITE, &[fd, DATA_BUF, 1]), EFBIG);
+    assert_eq!(
+        std::fs::metadata(root.join("big.bin")).expect("meta").len(),
+        0,
+        "no sparse host growth"
+    );
+    let wfd = h.open("/etc/passwd-copy", O_WRONLY | O_CREAT) as u64;
+    assert_eq!(
+        h.sys(NR_MMAP, &[0, 0x1000, PROT_READ, MAP_PRIVATE, wfd, 0]),
+        EACCES
+    );
 }

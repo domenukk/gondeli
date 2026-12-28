@@ -19,6 +19,7 @@ const LOW_NIBBLE: u8 = 0x0f;
 /// Decimal value of hexadecimal digit `a`.
 const HEX_ALPHA_BASE: u8 = 10;
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Typed failure from the canonical text codecs.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CodecError {
@@ -45,6 +46,7 @@ pub enum CodecError {
     },
 }
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Parse an [`ArchId`] from a case-insensitive name.
 ///
 /// Accepts `x86`/`i386`/`i686`/`ia32`, `x86_64`/`x86-64`/`amd64`/`x64`,
@@ -81,6 +83,7 @@ pub fn parse_arch(raw: &str) -> Result<ArchId, CodecError> {
     Ok(arch)
 }
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Parse an [`Endianness`] from a case-insensitive name (`le`/`little`/`little-endian`/
 /// `little_endian` or `be`/`big`/`big-endian`/`big_endian`).
 ///
@@ -95,6 +98,7 @@ pub fn parse_endian(raw: &str) -> Result<Endianness, CodecError> {
     }
 }
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Encode `bytes` as lowercase hexadecimal without a `0x` prefix.
 #[must_use]
 pub fn encode_hex(bytes: &[u8]) -> String {
@@ -106,6 +110,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Decode a hexadecimal string (optional leading `0x`/`0X`; ASCII whitespace ignored).
 ///
 /// # Errors
@@ -115,6 +120,7 @@ pub fn decode_hex(input: &str) -> Result<Vec<u8>, CodecError> {
     decode_hex_bounded(input, usize::MAX)
 }
 
+// PUBLIC-SDK: canonical codec for the CLI/agent/web/FFI front ends to delegate to.
 /// Like [`decode_hex`], but fails with [`CodecError::HexTooLarge`] once the decoded output
 /// would exceed `max_bytes`.
 ///

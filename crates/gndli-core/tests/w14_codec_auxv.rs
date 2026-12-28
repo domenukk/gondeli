@@ -8,8 +8,8 @@ use gndli_core::elf_auxv::{
     AT_BASE, AT_ENTRY, AT_FLAGS, AT_PHDR, AT_PHENT, AT_PHNUM, PT_INTERP, PT_LOAD, PT_PHDR,
 };
 use gndli_core::{
-    ArchId, CodecError, ElfAuxvInfo, Endianness, decode_hex, decode_hex_bounded, encode_hex,
-    parse_arch, parse_endian,
+    ArchId, AuxvPair, CodecError, ElfAuxvInfo, Endianness, decode_hex, decode_hex_bounded,
+    encode_hex, parse_arch, parse_endian,
 };
 
 #[test]
@@ -172,14 +172,15 @@ fn elf_auxv_info_parses_elf32_be_interp_and_builds_dynamic_auxv() {
     assert_eq!(
         dynamic,
         vec![
-            (AT_PHDR, bias + EHDR32 as u64),
-            (AT_PHENT, PHDR32 as u64),
-            (AT_PHNUM, 3),
-            (AT_BASE, 0x7700_0000),
-            (AT_FLAGS, 0),
-            (AT_ENTRY, bias + 0x400),
+            AuxvPair::new(AT_PHDR, bias + EHDR32 as u64),
+            AuxvPair::new(AT_PHENT, PHDR32 as u64),
+            AuxvPair::new(AT_PHNUM, 3),
+            AuxvPair::new(AT_BASE, 0x7700_0000),
+            AuxvPair::new(AT_FLAGS, 0),
+            AuxvPair::new(AT_ENTRY, bias + 0x400),
         ]
     );
+    assert_eq!(info.flags, 0);
     // Legacy pairs keep the historical gndli-emu semantics.
     let legacy = info.to_auxv_pairs(bias);
     assert_eq!(legacy.last(), Some(&(AT_BASE, bias)));

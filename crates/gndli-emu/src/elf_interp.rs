@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use gndli_core::elf_auxv::{ElfAuxvInfo, PF_R, PF_W, PF_X, PT_LOAD};
+use gndli_core::elf_auxv::{AuxvPair, ElfAuxvInfo, PF_R, PF_W, PF_X, PT_LOAD};
 use gndli_core::{Address, AddressSpaceId, ArchId, Endianness};
 use gndli_sleigh::IsaInfo;
 
@@ -31,8 +31,6 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2MSB: u8 = 2;
 const EI_CLASS: usize = 4;
 const EI_DATA: usize = 5;
-const EM_386: u16 = 3;
-const EM_MIPS: u16 = 8;
 const EM_ARM: u16 = 40;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
@@ -51,6 +49,18 @@ pub(crate) const EXEC_STACK_SIZE: u64 = 2 * 1024 * 1024;
 pub(crate) const EXEC_STACK_HEADROOM: u64 = 0x1000;
 /// Maximum mapped virtual bytes per ELF image.
 const MAX_IMAGE_MEM_BYTES: u64 = 256 * 1024 * 1024;
+/// Address-space limit (exclusive) for 32-bit guests.
+const ADDR_LIMIT_32: u64 = 1 << 32;
+/// Headroom reserved for `brk` growth between the main image and the interpreter.
+pub(crate) const INTERP_BRK_HEADROOM: u64 = 0x100_0000;
+/// PPC64 `e_flags` mask selecting the ELF ABI version (`1` = ELFv1, `2` = ELFv2).
+const EF_PPC64_ABI_MASK: u32 = 3;
+/// PPC64 `e_flags` ABI value for ELFv2.
+const EF_PPC64_ABI_V2: u32 = 2;
+/// PPC64 `e_flags` ABI value meaning "unspecified" (ELFv1 on BE, ELFv2 on LE).
+const EF_PPC64_ABI_UNSPECIFIED: u32 = 0;
+/// Bytes per PPC64 function-descriptor word (`entry`, `toc`).
+const PPC64_DESC_WORD: usize = 8;
 
 /// Typed failure from [`LinuxUserEnv::load_elf_executable`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -93,15 +103,6 @@ pub struct ElfExecRequest<'a> {
     pub envp: &'a [&'a str],
 }
 
-/// One `auxv` entry placed on the initial stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AuxvEntry {
-    /// `AT_*` key.
-    pub key: u64,
-    /// Value.
-    pub value: u64,
-}
-
 /// Result of a successful [`LinuxUserEnv::load_elf_executable`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElfLoadReport {
@@ -122,7 +123,7 @@ pub struct ElfLoadReport {
     /// Initial program break.
     pub brk_base: u64,
     /// Explicit `auxv` entries supplied to the stack builder (defaults are appended).
-    pub auxv: Vec<AuxvEntry>,
+    pub auxv: Vec<AuxvPair>,
 }
 
 /// One `PT_LOAD` file-to-memory copy.
@@ -137,6 +138,8 @@ struct SegmentCopy {
 #[derive(Clone, Debug)]
 pub(crate) struct ElfLoadPlan {
     pub entry: u64,
+    /// Raw `e_flags` of the image (selects the PPC64 entry ABI).
+    pub flags: u32,
     pub end: u64,
     pub thumb: bool,
     page_perms: BTreeMap<u64, PagePerm>,
@@ -146,11 +149,11 @@ pub(crate) struct ElfLoadPlan {
 const fn expected_machine(isa: &IsaInfo) -> Option<u16> {
     match isa.arch {
         ArchId::X86_64 => Some(EM_X86_64),
-        ArchId::X86 => Some(EM_386),
+        ArchId::X86 => Some(ExtLinuxAbi::I386.elf_machine()),
         ArchId::Aarch64 => Some(EM_AARCH64),
         ArchId::Arm | ArchId::Thumb => Some(EM_ARM),
         ArchId::Riscv64 | ArchId::Riscv32 => Some(EM_RISCV),
-        ArchId::Mips32 | ArchId::Mips64 => Some(EM_MIPS),
+        ArchId::Mips32 | ArchId::Mips64 => Some(ExtLinuxAbi::MipsO32.elf_machine()),
         ArchId::Custom(_) => None,
     }
 }
@@ -163,11 +166,11 @@ pub(crate) fn validate_elf_for_isa(image: &[u8], isa: &IsaInfo) -> Result<ElfAux
     if is_64 != (isa.addr_bits >= 64) || be != (isa.endian == Endianness::Big) {
         return Err(ENOEXEC);
     }
-    let want =
-        expected_machine(isa).or_else(|| ExtLinuxAbi::detect(isa).map(ExtLinuxAbi::elf_machine));
-    if let Some(want) = want
-        && info.machine != want
-    {
+    // Custom ISAs without a Linux ABI table have no defined `e_machine`: fail closed.
+    let want = expected_machine(isa)
+        .or_else(|| ExtLinuxAbi::detect(isa).map(ExtLinuxAbi::elf_machine))
+        .ok_or(ENOEXEC)?;
+    if info.machine != want {
         return Err(ENOEXEC);
     }
     Ok(info)
@@ -188,6 +191,10 @@ fn perm_of(p_flags: u32) -> PagePerm {
 }
 
 /// Build a bounds-checked mapping plan for `image` relocated by `bias`.
+///
+/// Pages shared by several `PT_LOAD` segments receive the union of their permissions (the
+/// historical `execve` loader semantics, kept so tightly packed images stay executable).
+/// Segments must fit the guest address width and may not overlap the initial stack window.
 pub(crate) fn plan_elf_image(image: &[u8], isa: &IsaInfo, bias: u64) -> Result<ElfLoadPlan, i64> {
     let info = validate_elf_for_isa(image, isa)?;
     let phdrs = ElfAuxvInfo::program_headers(image).ok_or(ENOEXEC)?;
@@ -208,6 +215,13 @@ pub(crate) fn plan_elf_image(image: &[u8], isa: &IsaInfo, bias: u64) -> Result<E
         }
         let vaddr = ph.p_vaddr.checked_add(bias).ok_or(ENOEXEC)?;
         let span_end = vaddr.checked_add(ph.p_memsz).ok_or(ENOMEM)?;
+        if isa.addr_bits <= 32 && span_end > ADDR_LIMIT_32 {
+            return Err(ENOEXEC);
+        }
+        let stack_lo = DEFAULT_STACK_TOP - EXEC_STACK_SIZE;
+        if vaddr < DEFAULT_STACK_TOP && span_end > stack_lo {
+            return Err(ENOMEM);
+        }
         let page_base = vaddr & !PAGE_MASK;
         let map_len = (span_end - page_base)
             .checked_add(PAGE_MASK)
@@ -239,11 +253,19 @@ pub(crate) fn plan_elf_image(image: &[u8], isa: &IsaInfo, bias: u64) -> Result<E
     let is_arm = matches!(isa.arch, ArchId::Arm | ArchId::Thumb);
     Ok(ElfLoadPlan {
         entry: if is_arm { raw_entry & !1 } else { raw_entry },
+        flags: info.flags,
         end,
         thumb: matches!(isa.arch, ArchId::Thumb) || (is_arm && (raw_entry & 1) != 0),
         page_perms,
         copies,
     })
+}
+
+impl ElfLoadPlan {
+    /// Return `true` when any page of this plan lies in `[lo, hi)`.
+    pub(crate) fn overlaps(&self, lo: u64, hi: u64) -> bool {
+        lo < hi && self.page_perms.range(lo & !PAGE_MASK..hi).next().is_some()
+    }
 }
 
 /// Virtual span (page aligned) occupied by `info`'s `PT_LOAD` segments.
@@ -360,29 +382,149 @@ struct PlacedInterp {
     bytes: Vec<u8>,
 }
 
+/// Interpreter load address and the bias applied to its `PT_LOAD` virtual addresses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InterpSlot {
+    pub base: u64,
+    pub bias: u64,
+}
+
+/// Place an interpreter: `ET_DYN` images go to the first free aligned slot at or above
+/// `floor`; `ET_EXEC` images are mapped at their link address (like the kernel) and fail with
+/// `ENOMEM` if that range collides with the main image or an existing mapping.
+pub(crate) fn interp_slot(
+    mmu: &SoftMmu,
+    isa: &IsaInfo,
+    info: &ElfAuxvInfo,
+    floor: u64,
+    main: &ElfLoadPlan,
+) -> Result<InterpSlot, i64> {
+    let span = image_span(info);
+    let link_base = info.min_load_vaddr & !PAGE_MASK;
+    if !info.is_pie {
+        let end = link_base.checked_add(span).ok_or(ENOMEM)?;
+        if main.overlaps(link_base, end)
+            || mmu.has_any_mapped_in_range(isa.default_space, link_base, end)
+        {
+            return Err(ENOMEM);
+        }
+        return Ok(InterpSlot {
+            base: link_base,
+            bias: 0,
+        });
+    }
+    let base = choose_interp_base(mmu, isa.default_space, floor, span, isa.addr_bits)?;
+    Ok(InterpSlot {
+        base,
+        bias: base.wrapping_sub(link_base),
+    })
+}
+
 /// Maximum candidate bases probed by [`choose_interp_base`].
 const INTERP_PROBE_LIMIT: usize = 4096;
 
+/// Initial PC plus the PPC64 ABI registers the kernel sets at an ELF entry point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EntryRegs {
+    /// Initial program counter.
+    pub pc: u64,
+    /// PPC64 ELFv1 TOC pointer loaded into `r2` from the entry function descriptor.
+    pub toc: Option<u64>,
+    /// PPC64 ELFv2 global entry address placed in `r12`.
+    pub r12: Option<u64>,
+}
+
+/// Resolve the initial PC for an image entry point (after the image is mapped).
+///
+/// PPC64 ELFv2 (and unspecified-ABI little-endian) images start at `entry` with `r12 = entry`;
+/// PPC64 ELFv1 images point `e_entry` at a function descriptor whose first two words hold the
+/// real entry PC and the TOC (`r2`). Every other ABI starts at `entry` unchanged.
+pub(crate) fn resolve_entry(
+    mmu: &mut SoftMmu,
+    isa: &IsaInfo,
+    flags: u32,
+    entry: u64,
+) -> Result<EntryRegs, i64> {
+    let plain = EntryRegs {
+        pc: entry,
+        ..EntryRegs::default()
+    };
+    if ExtLinuxAbi::detect(isa) != Some(ExtLinuxAbi::Ppc64) {
+        return Ok(plain);
+    }
+    let abi = flags & EF_PPC64_ABI_MASK;
+    let elf_v2 = abi == EF_PPC64_ABI_V2
+        || (abi == EF_PPC64_ABI_UNSPECIFIED && isa.endian == Endianness::Little);
+    if elf_v2 {
+        return Ok(EntryRegs {
+            r12: Some(entry),
+            ..plain
+        });
+    }
+    let space = isa.default_space;
+    let mut word = |at: u64| -> Result<u64, i64> {
+        mmu.read_int(Address::new(space, at), PPC64_DESC_WORD, isa.endian)
+            .map(|v| v as u64)
+            .map_err(|_fault| ENOEXEC)
+    };
+    let pc = word(entry)?;
+    let toc = word(entry.wrapping_add(PPC64_DESC_WORD as u64))?;
+    Ok(EntryRegs {
+        pc,
+        toc: Some(toc),
+        r12: None,
+    })
+}
+
+/// Reset `cpu` to a fresh architectural state (preserving `icount`) starting at `entry`.
+///
+/// Selects the ARM Thumb decoder mode when `thumb` is set and installs the PPC64 `r2`/`r12`
+/// entry registers. Fails with `ENOEXEC` if a required context field or register is missing.
+pub(crate) fn reset_cpu_for_entry(
+    cpu: &mut CpuState,
+    isa: &IsaInfo,
+    entry: EntryRegs,
+    thumb: bool,
+) -> Result<(), i64> {
+    let icount = cpu.icount;
+    *cpu = CpuState::new(isa);
+    cpu.icount = icount;
+    let mut ctx = isa.default_context;
+    if matches!(isa.arch, ArchId::Arm | ArchId::Thumb) {
+        isa.set_context_field(&mut ctx, "TMode", u64::from(thumb))
+            .map_err(|_missing| ENOEXEC)?;
+    }
+    cpu.context = ctx;
+    cpu.pc = Address::new(isa.default_space, entry.pc);
+    cpu.sync_pc_to_reg();
+    if let Some(toc) = entry.toc {
+        cpu.set_reg(isa, PPC64_TOC_REG, u128::from(toc))
+            .map_err(|_missing| ENOEXEC)?;
+    }
+    if let Some(global_entry) = entry.r12 {
+        cpu.set_reg(isa, PPC64_ENTRY_REG, u128::from(global_entry))
+            .map_err(|_missing| ENOEXEC)?;
+    }
+    Ok(())
+}
+
+/// PPC64 TOC pointer register.
+const PPC64_TOC_REG: &str = "r2";
+/// PPC64 ELFv2 global-entry register.
+const PPC64_ENTRY_REG: &str = "r12";
+
 impl LinuxUserEnv {
     /// Resolve an `execve` target: registered in-memory images first, then guest files /
-    /// the confined sysroot (when configured). `None` means `ENOENT`.
-    pub(crate) fn resolve_exec_image(&self, path: &str) -> Option<Vec<u8>> {
+    /// the confined sysroot (when configured). Errors are negated errnos (`ENOENT`, ...).
+    pub(crate) fn resolve_exec_image(&self, path: &str) -> Result<Vec<u8>, i64> {
         if let Some(image) = self.procs.exec_images.get(path) {
-            return Some(image.clone());
+            return Ok(image.clone());
         }
         if !self.fs.has_sources() {
-            return None;
+            return Err(ENOENT);
         }
-        match self
-            .fs
+        self.fs
             .read_whole_file(&format!("/{}", path.trim_start_matches('/')))
-        {
-            Ok(bytes) => Some(bytes),
-            Err(errno) => {
-                debug_assert!(errno < 0);
-                None
-            }
-        }
     }
 
     /// Resolve the `PT_INTERP` interpreter of an `execve` target (`Ok(None)` for static images).
@@ -405,7 +547,7 @@ impl LinuxUserEnv {
         mmu: &SoftMmu,
         isa: &IsaInfo,
         path: &str,
-        main_end: u64,
+        main: &ElfLoadPlan,
     ) -> Result<PlacedInterp, ElfLoadError> {
         let bytes = self.resolve_interpreter(path).map_err(|errno| {
             ElfLoadError::InterpreterUnavailable {
@@ -418,18 +560,18 @@ impl LinuxUserEnv {
             errno,
         };
         let info = validate_elf_for_isa(&bytes, isa).map_err(bad)?;
-        let floor = self.mmap_next.max(main_end);
-        let base = choose_interp_base(
-            mmu,
-            isa.default_space,
-            floor,
-            image_span(&info),
-            isa.addr_bits,
-        )
-        .map_err(bad)?;
-        let ibias = base.wrapping_sub(info.min_load_vaddr & !PAGE_MASK);
-        let plan = plan_elf_image(&bytes, isa, ibias).map_err(bad)?;
-        Ok(PlacedInterp { base, plan, bytes })
+        // Leave `brk` headroom above the main image so heap growth never meets `ld.so`.
+        let brk_floor = main.end.max(MIN_BRK_FLOOR).saturating_add(BRK_GAP);
+        let floor = self
+            .mmap_next
+            .max(brk_floor.saturating_add(INTERP_BRK_HEADROOM));
+        let slot = interp_slot(mmu, isa, &info, floor, main).map_err(bad)?;
+        let plan = plan_elf_image(&bytes, isa, slot.bias).map_err(bad)?;
+        Ok(PlacedInterp {
+            base: slot.base,
+            plan,
+            bytes,
+        })
     }
 
     /// Resolve the `PT_INTERP` interpreter bytes: registered `execve` images first, then
@@ -475,7 +617,7 @@ impl LinuxUserEnv {
             .map(|p| String::from_utf8_lossy(p).into_owned());
         let interp = match &interp_path {
             None => None,
-            Some(path) => Some(self.place_interpreter(mmu, isa, path, main_plan.end)?),
+            Some(path) => Some(self.place_interpreter(mmu, isa, path, &main_plan)?),
         };
         let map_err =
             |errno: i64| ElfLoadError::Map(format!("segment mapping failed (errno {errno})"));
@@ -494,29 +636,31 @@ impl LinuxUserEnv {
         }
         mmu.record_code_space_invalidation(space);
 
-        let auxv = match &interp {
+        let auxv: Vec<AuxvPair> = match &interp {
             Some(placed) => main_info.to_dynamic_auxv_pairs(bias, placed.base),
-            None => main_info.to_auxv_pairs(bias),
+            None => main_info
+                .to_auxv_pairs(bias)
+                .into_iter()
+                .map(|(key, value)| AuxvPair::new(key, value))
+                .collect(),
         };
         let brk_base = main_plan.end.max(MIN_BRK_FLOOR).saturating_add(BRK_GAP);
         self.set_brk_base(brk_base);
-        if let Some(placed) = &interp {
-            self.mmap_next = self
-                .mmap_next
-                .max(align_up(placed.plan.end, PAGE_SIZE as u64));
+        let mapped_end = interp
+            .as_ref()
+            .map_or(main_plan.end, |placed| placed.plan.end);
+        if mapped_end > self.mmap_next {
+            self.mmap_next = align_up(mapped_end, PAGE_SIZE as u64);
         }
         let start_plan = interp.as_ref().map_or(&main_plan, |placed| &placed.plan);
-        let (pc, thumb) = (start_plan.entry, start_plan.thumb);
-        let icount = cpu.icount;
-        *cpu = CpuState::new(isa);
-        cpu.icount = icount;
-        let mut ctx = isa.default_context;
-        if matches!(isa.arch, ArchId::Arm | ArchId::Thumb) {
-            let _tmode = isa.set_context_field(&mut ctx, "TMode", u64::from(thumb));
-        }
-        cpu.context = ctx;
-        cpu.pc = Address::new(space, pc);
-        cpu.sync_pc_to_reg();
+        let entry =
+            resolve_entry(mmu, isa, start_plan.flags, start_plan.entry).map_err(|errno| {
+                ElfLoadError::Map(format!("entry descriptor unreadable (errno {errno})"))
+            })?;
+        reset_cpu_for_entry(cpu, isa, entry, start_plan.thumb).map_err(|errno| {
+            ElfLoadError::Map(format!("entry register setup failed (errno {errno})"))
+        })?;
+        let raw_auxv: Vec<(u64, u64)> = auxv.iter().map(|p| (p.key, p.value)).collect();
         let sp = self
             .setup_initial_stack(
                 cpu,
@@ -525,7 +669,7 @@ impl LinuxUserEnv {
                 DEFAULT_STACK_TOP - EXEC_STACK_HEADROOM,
                 req.argv,
                 req.envp,
-                &auxv,
+                &raw_auxv,
             )
             .map_err(|e| ElfLoadError::Map(format!("initial stack setup failed: {e}")))?;
         Ok(ElfLoadReport {
@@ -534,13 +678,10 @@ impl LinuxUserEnv {
             interp_path,
             interp_base: interp.as_ref().map(|placed| placed.base),
             interp_entry: interp.as_ref().map(|placed| placed.plan.entry),
-            initial_pc: pc,
+            initial_pc: entry.pc,
             initial_sp: sp,
             brk_base: self.brk_base,
-            auxv: auxv
-                .into_iter()
-                .map(|(key, value)| AuxvEntry { key, value })
-                .collect(),
+            auxv,
         })
     }
 }

@@ -40,6 +40,9 @@ const ESPIPE: i64 = -29;
 const ENAMETOOLONG: i64 = -36;
 const ENOSYS: i64 = -38;
 const ERANGE: i64 = -34;
+const EFBIG: i64 = -27;
+/// Largest guest file size a writable descriptor may grow to (bounds the in-memory mirror).
+pub(crate) const MAX_GUEST_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Read-only filesystem errno (negated).
 pub(crate) const EROFS: i64 = -30;
 /// `AT_FDCWD` sentinel directory descriptor.
@@ -69,13 +72,10 @@ const DIRENT64_ALIGN: usize = 8;
 const MAX_PATH_LEN: usize = 4096;
 /// Maximum bytes moved by one `read`/`pread64`/`getdents64` call.
 const MAX_FS_IO_CHUNK: usize = 16 * 1024 * 1024;
-/// Guest page size used to scale `mmap2` page offsets.
-const MMAP2_PAGE_SHIFT: u32 = 12;
 /// Generic (`x86`/asm-generic) `MAP_ANONYMOUS` bit expected by the shared mmap core.
 pub(crate) const MAP_ANONYMOUS_GENERIC: u64 = 0x20;
 /// MIPS `MAP_ANONYMOUS` bit.
 const MAP_ANONYMOUS_MIPS: u64 = 0x800;
-const PROT_MASK: u64 = 7;
 
 /// ABI-specific `open(2)` flag bits.
 #[derive(Clone, Copy, Debug)]
@@ -392,8 +392,19 @@ impl LinuxUserEnv {
             SysOp::Fstat => self.sys_fstat(mmu, isa, fd0, args[1], false, false),
             SysOp::Fstat64 => self.sys_fstat(mmu, isa, fd0, args[1], true, false),
             SysOp::Statx => self.sys_statx(mmu, isa, args),
-            SysOp::Pread64 => self.sys_pread(mmu, space, fd0, args[1], args[2], args[3]),
-            SysOp::Lseek => self.sys_lseek(fd0, args[1], args[2]),
+            SysOp::Pread64 => {
+                let offset = pread_offset(isa, args);
+                self.sys_pread(mmu, space, fd0, args[1], args[2], offset)
+            }
+            SysOp::Lseek => {
+                // 32-bit ABIs pass a signed 32-bit `off_t`.
+                let offset = if isa.addr_bits <= 32 {
+                    i64::from(args[1] as u32 as i32) as u64
+                } else {
+                    args[1]
+                };
+                self.sys_lseek(fd0, offset, args[2])
+            }
             SysOp::Llseek => self.sys_llseek(mmu, isa, fd0, args),
             SysOp::Access => self.sys_faccessat(mmu, space, AT_FDCWD, args[0], args[1]),
             SysOp::Faccessat | SysOp::Faccessat2 => {
@@ -677,15 +688,18 @@ impl LinuxUserEnv {
         if file.append {
             file.pos = content.len() as u64;
         }
+        if file.pos.saturating_add(data.len() as u64) > MAX_GUEST_FILE_BYTES {
+            return Some(EFBIG);
+        }
+        let Ok(start) = usize::try_from(file.pos) else {
+            return Some(EFBIG);
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some(root), Some(host_path)) = (self.fs.host.as_ref(), file.host_path.as_ref())
             && let Err(e) = root.write_at(host_path, file.pos, data)
         {
             return Some(e);
         }
-        let Ok(start) = usize::try_from(file.pos) else {
-            return Some(EINVAL);
-        };
         let buf = Arc::make_mut(content);
         let end = start.saturating_add(data.len());
         if buf.len() < end {
@@ -902,66 +916,6 @@ impl LinuxUserEnv {
             }
         }
     }
-
-    /// Map a file-backed `mmap`/`mmap2` of guest descriptor `fd`. Returns `None` when `fd` is not
-    /// a guest file (so the caller falls back to the anonymous-only core).
-    pub(crate) fn guest_file_mmap(
-        &mut self,
-        mmu: &mut SoftMmu,
-        isa: &IsaInfo,
-        args: &[u64; 6],
-        flags: u64,
-        is_mmap2: bool,
-    ) -> Option<i64> {
-        let fd = args[4] as i32;
-        let file = self.fs.files.get(&fd)?;
-        let NodeData::File(data) = &file.data else {
-            return Some(crate::linux_user_helpers::ENODEV);
-        };
-        let data = Arc::clone(data);
-        let offset = if is_mmap2 {
-            args[5].checked_shl(MMAP2_PAGE_SHIFT).unwrap_or(u64::MAX)
-        } else {
-            args[5]
-        };
-        let ret = crate::linux_user_helpers::handle_mmap(
-            mmu,
-            isa.default_space,
-            isa.addr_bits,
-            args[0],
-            args[1],
-            args[2],
-            flags | MAP_ANONYMOUS_GENERIC,
-            u64::MAX,
-            0,
-            &mut self.mmap_next,
-            &mut self.mmap_high_next,
-            &mut self.reserved,
-        );
-        if ret < 0 || args[2] & PROT_MASK == 0 {
-            return Some(ret);
-        }
-        let base = ret as u64;
-        let Ok(start) = usize::try_from(offset) else {
-            return Some(ret);
-        };
-        if start < data.len() {
-            let len = usize::try_from(args[1]).unwrap_or(usize::MAX);
-            let end = start.saturating_add(len).min(data.len());
-            if mmu
-                .write_bytes_raw(
-                    Address::new(isa.default_space, base),
-                    &data[start..end],
-                    true,
-                )
-                .is_err()
-            {
-                return Some(EFAULT);
-            }
-            mmu.record_code_space_invalidation(isa.default_space);
-        }
-        Some(ret)
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1050,5 +1004,30 @@ fn write_cwd(mmu: &mut SoftMmu, space: AddressSpaceId, buf: u64, size: u64) -> i
         EFAULT
     } else {
         CWD.len() as i64
+    }
+}
+
+/// Extract the 64-bit file offset of `pread64` for the ISA's argument convention.
+///
+/// 64-bit ABIs pass it in `args[3]`. i386 passes it as a low/high pair in `args[3..5]`. ARM EABI
+/// and MIPS O32 align 64-bit arguments to an even register pair, so `args[3]` is padding and the
+/// pair lives in `args[4..6]` (high word first on big-endian targets).
+pub(crate) fn pread_offset(isa: &IsaInfo, args: &[u64; 6]) -> u64 {
+    let lo32 = |v: u64| v & u64::from(u32::MAX);
+    let pair = |lo: u64, hi: u64| (lo32(hi) << u32::BITS) | lo32(lo);
+    let big_endian = isa.endian == gndli_core::Endianness::Big;
+    let aligned_pair = || {
+        if big_endian {
+            pair(args[5], args[4])
+        } else {
+            pair(args[4], args[5])
+        }
+    };
+    match ExtLinuxAbi::detect(isa) {
+        Some(ExtLinuxAbi::I386) => pair(args[3], args[4]),
+        Some(ExtLinuxAbi::MipsO32) => aligned_pair(),
+        Some(_) => args[3],
+        None if matches!(isa.arch, ArchId::Arm | ArchId::Thumb) => aligned_pair(),
+        None => args[3],
     }
 }

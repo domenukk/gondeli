@@ -40,7 +40,7 @@ pub use bytes::{
 };
 pub use codec::{CodecError, decode_hex, decode_hex_bounded, encode_hex, parse_arch, parse_endian};
 pub use db::{ProgramDb, ProgramView};
-pub use elf_auxv::{ElfAuxvInfo, ElfProgramHeader};
+pub use elf_auxv::{AuxvPair, ElfAuxvInfo, ElfProgramHeader};
 pub use entities::{
     Annotation, CallFixupRef, ContextPaint, Function, IndirectEdge, Relocation, Symbol, SymbolKind,
 };

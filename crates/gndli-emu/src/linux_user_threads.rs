@@ -37,7 +37,7 @@ const MAX_SYNC_TRACKED_ADDRS: usize = 4_096;
 
 pub(crate) const CLONE_VM: u64 = 0x0000_0100;
 pub(crate) const CLONE_THREAD: u64 = 0x0001_0000;
-const CLONE_SETTLS: u64 = 0x0008_0000;
+pub(crate) const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;

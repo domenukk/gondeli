@@ -132,7 +132,7 @@ pub trait GuestInputSource: Send {
 /// [`GuestOutputSink`] adapter forwarding every guest write to a [`std::io::Write`].
 pub struct WriterSink<W: std::io::Write + Send> {
     writer: W,
-    failed: bool,
+    error: Option<std::io::ErrorKind>,
 }
 
 impl<W: std::io::Write + Send> WriterSink<W> {
@@ -140,14 +140,15 @@ impl<W: std::io::Write + Send> WriterSink<W> {
     pub const fn new(writer: W) -> Self {
         Self {
             writer,
-            failed: false,
+            error: None,
         }
     }
 
-    /// Return `true` if any forwarded write failed (later writes are skipped).
+    /// Return the kind of the first failed forwarded write, if any (later writes are skipped;
+    /// the guest still sees its write succeed because the buffered capture is authoritative).
     #[must_use]
-    pub const fn failed(&self) -> bool {
-        self.failed
+    pub const fn error(&self) -> Option<std::io::ErrorKind> {
+        self.error
     }
 
     /// Consume the adapter and return the wrapped writer.
@@ -158,7 +159,7 @@ impl<W: std::io::Write + Send> WriterSink<W> {
 
 impl<W: std::io::Write + Send> GuestOutputSink for WriterSink<W> {
     fn on_guest_output(&mut self, _fd: i32, data: &[u8]) {
-        if self.failed {
+        if self.error.is_some() {
             return;
         }
         if let Err(err) = self
@@ -166,8 +167,7 @@ impl<W: std::io::Write + Send> GuestOutputSink for WriterSink<W> {
             .write_all(data)
             .and_then(|()| self.writer.flush())
         {
-            self.failed = true;
-            debug_assert!(!err.to_string().is_empty());
+            self.error = Some(err.kind());
         }
     }
 }
@@ -176,19 +176,41 @@ impl<W: std::io::Write + Send> GuestOutputSink for WriterSink<W> {
 /// [`GuestInputSource`] adapter pulling guest `stdin` from a [`std::io::Read`].
 pub struct ReaderSource<R: std::io::Read + Send> {
     reader: R,
+    error: Option<std::io::ErrorKind>,
 }
 
 impl<R: std::io::Read + Send> ReaderSource<R> {
     /// Wrap `reader`.
     pub const fn new(reader: R) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            error: None,
+        }
+    }
+
+    /// Return the kind of the read error that ended the input stream, if any.
+    #[must_use]
+    pub const fn error(&self) -> Option<std::io::ErrorKind> {
+        self.error
     }
 }
 
 impl<R: std::io::Read + Send> GuestInputSource for ReaderSource<R> {
     fn read_guest_input(&mut self, buf: &mut [u8]) -> usize {
-        // Read errors are reported to the guest as end-of-input (`0`), like a closed pipe.
-        self.reader.read(buf).unwrap_or_default()
+        if self.error.is_some() {
+            return 0;
+        }
+        loop {
+            match self.reader.read(buf) {
+                Ok(n) => return n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    // A failed source ends guest input like a closed pipe; the cause is kept.
+                    self.error = Some(err.kind());
+                    return 0;
+                }
+            }
+        }
     }
 }
 

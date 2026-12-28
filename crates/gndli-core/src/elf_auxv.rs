@@ -72,10 +72,35 @@ const MAX_PHDRS: u64 = 4096;
 const E_TYPE_OFF: usize = 16;
 const E_MACHINE_OFF: usize = 18;
 
+/// One Linux auxiliary-vector entry (`AT_*` key and value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuxvPair {
+    /// `AT_*` key.
+    pub key: u64,
+    /// Entry value.
+    pub value: u64,
+}
+
+impl AuxvPair {
+    /// Construct an entry.
+    #[must_use]
+    pub const fn new(key: u64, value: u64) -> Self {
+        Self { key, value }
+    }
+}
+
+/// File placement of the `PT_INTERP` path.
+#[derive(Clone, Copy, Debug)]
+struct InterpSegment {
+    offset: u64,
+    size: u64,
+}
+
 /// Header field offsets for one ELF class.
 struct ClassLayout {
     entry: usize,
     phoff: usize,
+    flags: usize,
     phentsize: usize,
     phnum: usize,
     min_phent: u64,
@@ -84,6 +109,7 @@ struct ClassLayout {
 const LAYOUT32: ClassLayout = ClassLayout {
     entry: 24,
     phoff: 28,
+    flags: 36,
     phentsize: 42,
     phnum: 44,
     min_phent: PHDR32_MIN_LEN,
@@ -92,6 +118,7 @@ const LAYOUT32: ClassLayout = ClassLayout {
 const LAYOUT64: ClassLayout = ClassLayout {
     entry: 24,
     phoff: 32,
+    flags: 48,
     phentsize: 54,
     phnum: 56,
     min_phent: PHDR64_MIN_LEN,
@@ -146,6 +173,8 @@ pub struct ElfAuxvInfo {
     pub big_endian: bool,
     /// Raw `e_machine` value (`EM_*`).
     pub machine: u16,
+    /// Raw processor-specific `e_flags` (e.g. the PPC64 ELF ABI version).
+    pub flags: u32,
 }
 
 impl ElfAuxvInfo {
@@ -157,13 +186,18 @@ impl ElfAuxvInfo {
         let mut load_phdr_vaddr: Option<u64> = None;
         let mut min_load: Option<u64> = None;
         let mut max_end = 0u64;
-        let mut interp: Option<(u64, u64)> = None;
+        let mut interp: Option<InterpSegment> = None;
         if hdr.phentsize >= hdr.layout.min_phent {
             for i in 0..hdr.phnum.min(MAX_PHDRS) {
                 let ph = hdr.phdr(bytes, i)?;
                 match ph.p_type {
                     PT_PHDR => pt_phdr_vaddr = Some(ph.p_vaddr),
-                    PT_INTERP => interp = Some((ph.p_offset, ph.p_filesz)),
+                    PT_INTERP => {
+                        interp = Some(InterpSegment {
+                            offset: ph.p_offset,
+                            size: ph.p_filesz,
+                        });
+                    }
                     PT_LOAD => {
                         min_load = Some(min_load.map_or(ph.p_vaddr, |m| m.min(ph.p_vaddr)));
                         max_end = max_end.max(ph.p_vaddr.saturating_add(ph.p_memsz));
@@ -183,7 +217,6 @@ impl ElfAuxvInfo {
         let phdr_vaddr = pt_phdr_vaddr
             .or(load_phdr_vaddr)
             .unwrap_or_else(|| min_load_vaddr.wrapping_add(hdr.phoff));
-        let (interp_offset, interp_size) = interp.unwrap_or((0, 0));
         Some(Self {
             is_pie: hdr.e_type == ET_DYN,
             has_interp: interp.is_some(),
@@ -193,11 +226,12 @@ impl ElfAuxvInfo {
             entry: hdr.entry,
             min_load_vaddr,
             max_load_end: max_end,
-            interp_offset,
-            interp_size,
+            interp_offset: interp.map_or(0, |seg| seg.offset),
+            interp_size: interp.map_or(0, |seg| seg.size),
             is_64: hdr.is_64,
             big_endian: hdr.be,
             machine: hdr.machine,
+            flags: hdr.flags,
         })
     }
 
@@ -242,14 +276,14 @@ impl ElfAuxvInfo {
     /// Emits `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE = interp_base`, `AT_FLAGS = 0`, and
     /// `AT_ENTRY = main entry` (the remaining keys are populated by the stack builder).
     #[must_use]
-    pub fn to_dynamic_auxv_pairs(self, load_bias: u64, interp_base: u64) -> Vec<(u64, u64)> {
+    pub fn to_dynamic_auxv_pairs(self, load_bias: u64, interp_base: u64) -> Vec<AuxvPair> {
         alloc::vec![
-            (AT_PHDR, self.phdr_vaddr.wrapping_add(load_bias)),
-            (AT_PHENT, self.phent),
-            (AT_PHNUM, self.phnum),
-            (AT_BASE, interp_base),
-            (AT_FLAGS, 0),
-            (AT_ENTRY, self.entry.wrapping_add(load_bias)),
+            AuxvPair::new(AT_PHDR, self.phdr_vaddr.wrapping_add(load_bias)),
+            AuxvPair::new(AT_PHENT, self.phent),
+            AuxvPair::new(AT_PHNUM, self.phnum),
+            AuxvPair::new(AT_BASE, interp_base),
+            AuxvPair::new(AT_FLAGS, 0),
+            AuxvPair::new(AT_ENTRY, self.entry.wrapping_add(load_bias)),
         ]
     }
 
@@ -277,6 +311,7 @@ struct ElfHeader {
     be: bool,
     e_type: u16,
     machine: u16,
+    flags: u32,
     entry: u64,
     phoff: u64,
     phentsize: u64,
@@ -311,6 +346,7 @@ impl ElfHeader {
             be,
             e_type: r16(bytes, E_TYPE_OFF, be)?,
             machine: r16(bytes, E_MACHINE_OFF, be)?,
+            flags: r32(bytes, layout.flags, be)?,
             entry: word(layout.entry)?,
             phoff: word(layout.phoff)?,
             phentsize: u64::from(r16(bytes, layout.phentsize, be)?),

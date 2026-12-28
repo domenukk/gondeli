@@ -14,6 +14,8 @@ const ENOENT: i64 = -2;
 const ENOSYS: i64 = -38;
 
 const MAX_COMMIT_MMAP: u64 = 256 * 1024 * 1024;
+/// Maximum page-aligned skips the anonymous `mmap` cursor takes past occupied ranges.
+const MAX_MMAP_CURSOR_PROBES: usize = 4096;
 
 const AT_EMPTY_PATH: u64 = 0x1000;
 const POLLIN: u16 = 0x0001;
@@ -178,21 +180,32 @@ pub(crate) fn handle_poll(
     ready
 }
 
-/// Handle 32-bit `ugetrlimit(resource, rlim)`: writes `8 MiB` soft, `RLIM_INFINITY` (`u32::MAX`) hard.
+/// Default soft resource limit reported by `getrlimit`/`ugetrlimit` (8 MiB stack).
+const DEFAULT_SOFT_RLIMIT: u128 = 8 * 1024 * 1024;
+
+/// Handle `ugetrlimit`/`getrlimit(resource, rlim)` for a `struct rlimit` of two `word`-byte
+/// fields: writes an `8 MiB` soft limit and `rlim_infinity` as the hard limit.
 pub(crate) fn handle_ugetrlimit(
     mmu: &mut SoftMmu,
     space: AddressSpaceId,
     endian: Endianness,
     rlim_addr: u64,
+    word: usize,
+    rlim_infinity: u64,
 ) -> i64 {
     if rlim_addr == 0 {
         return EFAULT;
     }
-    let ok1 = mmu.write_int(Address::new(space, rlim_addr), 8 * 1024 * 1024, 4, endian);
+    let ok1 = mmu.write_int(
+        Address::new(space, rlim_addr),
+        DEFAULT_SOFT_RLIMIT,
+        word,
+        endian,
+    );
     let ok2 = mmu.write_int(
-        Address::new(space, rlim_addr + 4),
-        u128::from(u32::MAX),
-        4,
+        Address::new(space, rlim_addr.wrapping_add(word as u64)),
+        u128::from(rlim_infinity),
+        word,
         endian,
     );
     if ok1.is_ok() && ok2.is_ok() {
@@ -362,6 +375,22 @@ pub(crate) fn handle_mmap(
             };
             b = jumped;
             e = je;
+        }
+        // Never hand out pages that already back an image or an earlier fixed mapping.
+        let mut probes = 0usize;
+        while !range_free(b, e, mmu, reserved) {
+            probes += 1;
+            let Some(nb) = align_up_checked(e, page) else {
+                return ENOMEM;
+            };
+            let Some(ne) = nb.checked_add(len) else {
+                return ENOMEM;
+            };
+            if probes > MAX_MMAP_CURSOR_PROBES {
+                return ENOMEM;
+            }
+            b = nb;
+            e = ne;
         }
         if !is_64 && e > 0xf000_0000 {
             return ENOMEM;

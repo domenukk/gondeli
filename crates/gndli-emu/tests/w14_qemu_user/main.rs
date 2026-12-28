@@ -14,20 +14,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gndli_core::{Address, AddressSpaceId, AddressSpaceKind, ArchId, Endianness};
 use gndli_emu::{
     AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR,
-    AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, AuxvEntry, CpuState, DefaultUserOpHandler,
-    ElfAuxvInfo, ElfExecRequest, ElfLoadError, EmuExit, Emulator, GuestOutputSink, HostFsMode,
-    HostFsPolicy, LinuxUserConfig, LinuxUserConfigError, LinuxUserEnv, NondetSource, PagePerm,
-    SoftMmu, SyscallHandler, SyscallKind, UserOpContext, UserOpHandler, UserOpOutcome, Value,
+    AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, AuxvPair, CpuState, DEFAULT_BRK_BASE,
+    DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, DefaultUserOpHandler, ElfAuxvInfo, ElfExecRequest,
+    ElfLoadError, EmuExit, Emulator, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxUserConfig,
+    LinuxUserConfigError, LinuxUserEnv, NondetSource, PagePerm, SoftMmu, SyscallHandler,
+    SyscallKind, UserOpContext, UserOpHandler, UserOpOutcome, Value,
 };
 use gndli_sleigh::{
     CompiledIsa, ContextState, IsaInfo, RegisterDef, RegisterMap, SpaceDef, UserOpId,
 };
 
-#[path = "w14_qemu_user/ext_abi.rs"]
 mod ext_abi;
-#[path = "w14_qemu_user/live.rs"]
+mod hardening;
 mod live;
-#[path = "w14_qemu_user/sysroot.rs"]
 mod sysroot;
 
 const RAM: AddressSpaceId = AddressSpaceId(0);
@@ -290,31 +289,63 @@ struct Phdr {
     memsz: u64,
 }
 
-/// Build a little-endian `x86_64` ELF64 image with the given program headers and payload
-/// appended after the header table.
-fn make_elf64(e_type: u16, phdrs: &[Phdr], payload: &[u8], entry: u64) -> Vec<u8> {
+/// ELF64 header fields varied by the tests.
+struct ElfSpec {
+    e_type: u16,
+    machine: u16,
+    big_endian: bool,
+    flags: u32,
+    entry: u64,
+}
+
+/// `EM_X86_64`.
+const EM_X86_64: u16 = 62;
+
+/// Build an ELF64 image with the given header fields, program headers, and payload appended
+/// after the header table.
+fn make_elf64_for(spec: &ElfSpec, phdrs: &[Phdr], payload: &[u8]) -> Vec<u8> {
+    let be = spec.big_endian;
+    let w16 = |v: u16| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+    let w32 = |v: u32| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+    let w64 = |v: u64| if be { v.to_be_bytes() } else { v.to_le_bytes() };
     let mut buf = vec![0u8; EHDR64 + phdrs.len() * PHDR64];
     buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
     buf[4] = 2;
-    buf[5] = 1;
+    buf[5] = if be { 2 } else { 1 };
     buf[6] = 1;
-    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
-    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
-    buf[24..32].copy_from_slice(&entry.to_le_bytes());
-    buf[32..40].copy_from_slice(&(EHDR64 as u64).to_le_bytes());
-    buf[54..56].copy_from_slice(&(PHDR64 as u16).to_le_bytes());
-    buf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+    buf[16..18].copy_from_slice(&w16(spec.e_type));
+    buf[18..20].copy_from_slice(&w16(spec.machine));
+    buf[24..32].copy_from_slice(&w64(spec.entry));
+    buf[32..40].copy_from_slice(&w64(EHDR64 as u64));
+    buf[48..52].copy_from_slice(&w32(spec.flags));
+    buf[54..56].copy_from_slice(&w16(PHDR64 as u16));
+    buf[56..58].copy_from_slice(&w16(phdrs.len() as u16));
     for (i, ph) in phdrs.iter().enumerate() {
         let p = EHDR64 + i * PHDR64;
-        buf[p..p + 4].copy_from_slice(&ph.p_type.to_le_bytes());
-        buf[p + 4..p + 8].copy_from_slice(&ph.flags.to_le_bytes());
-        buf[p + 8..p + 16].copy_from_slice(&ph.off.to_le_bytes());
-        buf[p + 16..p + 24].copy_from_slice(&ph.vaddr.to_le_bytes());
-        buf[p + 32..p + 40].copy_from_slice(&ph.filesz.to_le_bytes());
-        buf[p + 40..p + 48].copy_from_slice(&ph.memsz.to_le_bytes());
+        buf[p..p + 4].copy_from_slice(&w32(ph.p_type));
+        buf[p + 4..p + 8].copy_from_slice(&w32(ph.flags));
+        buf[p + 8..p + 16].copy_from_slice(&w64(ph.off));
+        buf[p + 16..p + 24].copy_from_slice(&w64(ph.vaddr));
+        buf[p + 32..p + 40].copy_from_slice(&w64(ph.filesz));
+        buf[p + 40..p + 48].copy_from_slice(&w64(ph.memsz));
     }
     buf.extend_from_slice(payload);
     buf
+}
+
+/// Build a little-endian `x86_64` ELF64 image.
+fn make_elf64(e_type: u16, phdrs: &[Phdr], payload: &[u8], entry: u64) -> Vec<u8> {
+    make_elf64_for(
+        &ElfSpec {
+            e_type,
+            machine: EM_X86_64,
+            big_endian: false,
+            flags: 0,
+            entry,
+        },
+        phdrs,
+        payload,
+    )
 }
 
 const INTERP_PATH: &str = "/lib64/ld-gondeli-test.so.1";
@@ -384,7 +415,7 @@ fn interp_image() -> Vec<u8> {
 /// Decoded `argc` and `auxv` of an initial SysV stack frame.
 struct InitialFrame {
     argc: u64,
-    auxv: Vec<AuxvEntry>,
+    auxv: Vec<AuxvPair>,
 }
 
 fn read_auxv(mmu: &mut SoftMmu, sp: u64) -> InitialFrame {
@@ -402,7 +433,7 @@ fn read_auxv(mmu: &mut SoftMmu, sp: u64) -> InitialFrame {
     loop {
         let key = word(mmu, cur);
         let value = word(mmu, cur + 8);
-        auxv.push(AuxvEntry { key, value });
+        auxv.push(AuxvPair { key, value });
         cur += 16;
         if key == AT_NULL {
             break;
@@ -485,7 +516,7 @@ fn pt_interp_parse_and_full_dynamic_auxv() {
     assert_eq!(read_mem(&mut mmu, execfn, 13), b"/bin/dyn-test");
     assert_eq!(
         frame.auxv.last(),
-        Some(&AuxvEntry {
+        Some(&AuxvPair {
             key: AT_NULL,
             value: 0
         })

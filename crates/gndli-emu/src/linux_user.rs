@@ -13,11 +13,13 @@ use gndli_sleigh::IsaInfo;
 
 use crate::elf_interp::{BRK_GAP, EXEC_STACK_HEADROOM};
 use crate::error::EmuExit;
+use crate::linux_abi_ext::ExtLinuxAbi;
 use crate::linux_user_config::{HostFsMode, StdioHooks};
 use crate::linux_user_fs::GuestFs;
+use crate::linux_user_io::{clone_tls_args, rlim_infinity};
 use crate::linux_user_proc::{
-    CachedSyscallAbi, ProcState, WaitSpec, echild, enoent, is_wnohang, load_exec_elf,
-    read_execve_args, read_syscall_abi_cached, reset_cpu_for_exec, set_sp_reg, write_wait_status,
+    CachedSyscallAbi, ProcState, WaitSpec, echild, is_wnohang, load_exec_elf, read_execve_args,
+    read_syscall_abi_cached, reset_cpu_for_exec, set_sp_reg, write_wait_status,
 };
 pub use crate::linux_user_stack::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
@@ -29,7 +31,7 @@ use crate::linux_user_threads::{
     CLONE_THREAD, CLONE_VM, CoopStep, EAGAIN, HIGH_MMAP_BASE_64, ReservationSet, SwitchSyncInfo,
     ThreadState, handle_sched_getaffinity, write_ext_ret, write_ret as write_syscall_ret,
 };
-use crate::mem::{PAGE_SIZE, PagePerm, SoftMmu};
+use crate::mem::{PAGE_SIZE, SoftMmu};
 use crate::overlay_handlers::{NondetSource, SyscallHandler, SyscallKind, splitmix64};
 use crate::state::CpuState;
 use crate::user_sanitizers::UserSanitizerSuite;
@@ -354,11 +356,16 @@ impl SyscallHandler for LinuxUserEnv {
         nondet: Option<&mut dyn NondetSource>,
     ) -> Result<Option<i32>, EmuExit> {
         let resolved = read_syscall_abi_cached(&mut self.abi_cache, cpu, mmu, isa, addr)?;
-        let (abi, ret_vn, ext) = (resolved.abi, resolved.ret_vn, resolved.ext);
+        let (ret_vn, ext) = (resolved.ret_vn, resolved.ext);
+        let abi = &resolved.abi;
         let op = match ext {
             Some(ext_abi) => ext_abi.decode(abi.num),
             None => crate::linux_user_helpers::decode_syscall_num(isa.arch, abi.num),
         };
+        if resolved.stack_fault {
+            write_syscall_ret(cpu, isa, EFAULT, addr)?;
+            return Ok(None);
+        }
         let space = isa.default_space;
         let ptr_size: usize = if isa.addr_bits <= 32 { 4 } else { 8 };
         let endian = isa.endian;
@@ -407,34 +414,7 @@ impl SyscallHandler for LinuxUserEnv {
             SysOp::Read => {
                 self.handle_read(mmu, space, abi.args[0] as i32, abi.args[1], abi.args[2])
             }
-            SysOp::Brk => {
-                let req = abi.args[0];
-                if req == 0 || req < self.brk_base {
-                    self.brk_cur as i64
-                } else {
-                    let new_brk = align_up(req, PAGE_SIZE as u64);
-                    if new_brk > self.brk_cur {
-                        let delta = new_brk - self.brk_cur;
-                        if delta > 256 * 1024 * 1024
-                            || mmu
-                                .map_range(
-                                    Address::new(space, self.brk_cur),
-                                    delta,
-                                    PagePerm::RW | PagePerm::INIT,
-                                )
-                                .is_err()
-                        {
-                            self.brk_cur as i64
-                        } else {
-                            self.brk_cur = new_brk;
-                            req as i64
-                        }
-                    } else {
-                        self.brk_cur = new_brk;
-                        req as i64
-                    }
-                }
-            }
+            SysOp::Brk => self.handle_brk(mmu, space, abi.args[0]),
             SysOp::Mmap | SysOp::Mmap2 | SysOp::OldMmap => {
                 self.dispatch_mmap(op, mmu, isa, &abi.args)
             }
@@ -545,6 +525,9 @@ impl SyscallHandler for LinuxUserEnv {
                     }
                 }
             }
+            SysOp::Pipe if matches!(ext, Some(ExtLinuxAbi::MipsO32 | ExtLinuxAbi::MipsN64)) => {
+                self.handle_pipe_in_regs(cpu, isa, addr)?
+            }
             SysOp::Pipe | SysOp::Pipe2 => self.handle_pipe(mmu, space, endian, abi.args[0]),
             SysOp::Open
             | SysOp::Openat
@@ -579,9 +562,14 @@ impl SyscallHandler for LinuxUserEnv {
             SysOp::Poll | SysOp::Ppoll => {
                 crate::linux_user_helpers::handle_poll(mmu, space, endian, abi.args[0], abi.args[1])
             }
-            SysOp::Ugetrlimit => {
-                crate::linux_user_helpers::handle_ugetrlimit(mmu, space, endian, abi.args[1])
-            }
+            SysOp::Ugetrlimit => crate::linux_user_helpers::handle_ugetrlimit(
+                mmu,
+                space,
+                endian,
+                abi.args[1],
+                ptr_size,
+                rlim_infinity(isa, ext),
+            ),
             SysOp::RiscvHwprobe => crate::linux_user_helpers::handle_riscv_hwprobe(
                 mmu,
                 space,
@@ -788,16 +776,21 @@ impl SyscallHandler for LinuxUserEnv {
                 if (abi.args[0] & (CLONE_VM | CLONE_THREAD)) == 0 {
                     self.handle_fork_proc(cpu, mmu, isa, addr)?
                 } else {
-                    let parent_tid = self.tid;
-                    let res = self
-                        .threads
-                        .handle_clone(cpu, mmu, isa, addr, &abi.args, set_sp_reg)?;
-                    if let Ok(child_tid) = u32::try_from(res)
-                        && child_tid > 0
-                    {
-                        self.notify_tsan_thread_create(parent_tid, child_tid);
+                    match clone_tls_args(mmu, isa, &abi.args) {
+                        Err(e) => e,
+                        Ok(args) => {
+                            let parent_tid = self.tid;
+                            let res = self
+                                .threads
+                                .handle_clone(cpu, mmu, isa, addr, &args, set_sp_reg)?;
+                            if let Ok(child_tid) = u32::try_from(res)
+                                && child_tid > 0
+                            {
+                                self.notify_tsan_thread_create(parent_tid, child_tid);
+                            }
+                            res
+                        }
                     }
-                    res
                 }
             }
             SysOp::Fork | SysOp::Vfork => self.handle_fork_proc(cpu, mmu, isa, addr)?,
@@ -837,9 +830,12 @@ impl SyscallHandler for LinuxUserEnv {
             SysOp::Execve => match read_execve_args(mmu, space, isa, &abi.args) {
                 Err(e) => e,
                 Ok((path, argv, envp)) => {
-                    let Some(image) = self.resolve_exec_image(&path) else {
-                        write_syscall_ret(cpu, isa, enoent(), addr)?;
-                        return Ok(None);
+                    let image = match self.resolve_exec_image(&path) {
+                        Ok(image) => image,
+                        Err(e) => {
+                            write_syscall_ret(cpu, isa, e, addr)?;
+                            return Ok(None);
+                        }
                     };
                     let interp = match self.resolve_exec_interp(&image) {
                         Ok(interp) => interp,
@@ -853,7 +849,12 @@ impl SyscallHandler for LinuxUserEnv {
                     match load_exec_elf(&image, interp.as_deref(), mmu, space, isa) {
                         Err(e) => e,
                         Ok(loaded) => {
-                            reset_cpu_for_exec(cpu, isa, &loaded);
+                            if let Err(e) = reset_cpu_for_exec(cpu, isa, &loaded) {
+                                *cpu = prev_cpu;
+                                mmu.restore(&prev_mem);
+                                write_syscall_ret(cpu, isa, e, addr)?;
+                                return Ok(None);
+                            }
                             let argv_owned = if argv.is_empty() { vec![path] } else { argv };
                             let argv_refs: Vec<&str> =
                                 argv_owned.iter().map(String::as_str).collect();

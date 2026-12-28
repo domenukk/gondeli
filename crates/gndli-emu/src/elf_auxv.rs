@@ -4,4 +4,4 @@
 //! The implementation lives in `gndli-core` (`#![no_std]` + `alloc`) so `gndli-emu` and
 //! `gndli-loader` share a single bounds-checked parser.
 
-pub use gndli_core::elf_auxv::{ElfAuxvInfo, ElfProgramHeader};
+pub use gndli_core::elf_auxv::{AuxvPair, ElfAuxvInfo, ElfProgramHeader};

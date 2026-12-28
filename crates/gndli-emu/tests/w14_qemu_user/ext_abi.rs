@@ -26,6 +26,11 @@ fn run_abi_probe(probe: &AbiProbe<'_>) {
     let mut cpu = CpuState::new(isa);
     let mut mmu = scratch_mmu();
     mmu_put(&mut mmu, DATA_BUF, b"hi");
+    // A valid user stack: MIPS O32 always loads syscall args 5/6 from it (EFAULT otherwise).
+    if isa.registers.by_name("sp").is_some() {
+        cpu.set_reg(isa, "sp", u128::from(SCRATCH + 0x8000))
+            .expect("sp");
+    }
     let call = |env: &mut LinuxUserEnv, cpu: &mut CpuState, mmu: &mut SoftMmu, nr, args: &[u64]| {
         syscall(env, cpu, mmu, isa, &probe.regs, nr, args)
     };
