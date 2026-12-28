@@ -275,9 +275,7 @@ fn qemu_oracle_is_rejected_under_secure() {
     );
 }
 
-// `FidIndex` / BSim / lifted-block migration and payload transform-chain wiring (A2.2/A2.3/A2.6).
-#[path = "w14_wire/diff.rs"]
+// FidIndex / BSim / block-mapped migration and transform-chain wiring (A2.2/A2.3/A2.6).
 mod diff;
-// `SourceMount` tiers, overlay enrichment, and `SocWorkspace` wiring (A3.2/A4.5/A4.6).
-#[path = "w14_wire/source_tiers.rs"]
+// SourceMount tiers, overlay enrichment, and SocWorkspace wiring (A3.2/A4.5/A4.6).
 mod source_tiers;

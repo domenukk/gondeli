@@ -258,7 +258,7 @@ fn collect_source_hints(
     if *files_scanned >= MAX_AUDIT_SOURCE_FILES {
         return Ok(());
     }
-    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         if *files_scanned >= MAX_AUDIT_SOURCE_FILES {

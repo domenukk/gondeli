@@ -203,9 +203,7 @@ fn cpg_slice_and_dynamic_rungs_end_to_end() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-// `gndli diff/load --fid-db` and `gndli unpack --transform` CLI wiring (A2.2/A2.6).
-#[path = "w14_wire_cli/diff.rs"]
+// FidIndex / BSim / block-mapped migration and transform-chain wiring (A2.2/A2.3/A2.6).
 mod diff;
-// `gndli project source-audit` tiers and `gndli project workspace` CLI wiring (A3.2/A4.6).
-#[path = "w14_wire_cli/source_tiers.rs"]
+// SourceMount tiers, overlay enrichment, and SocWorkspace wiring (A3.2/A4.5/A4.6).
 mod source_tiers;

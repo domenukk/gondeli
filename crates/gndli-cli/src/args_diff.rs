@@ -95,7 +95,7 @@ pub(crate) fn parse_unpack(
             let (flag, inline) = split_flag(arg);
             match flag {
                 "--out" | "-o" => out = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
-                "--transform" | "-t" => {
+                "--transform" => {
                     let raw = take_val(flag, inline, &mut iter)?;
                     let spec = take_transform_spec(raw, &transforms)?;
                     transforms.push(spec);

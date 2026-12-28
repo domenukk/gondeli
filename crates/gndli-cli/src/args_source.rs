@@ -82,10 +82,14 @@ impl SourceTierCliOpts {
             ));
         }
         if self.scope == SourceAuditScope::Binary
-            && (self.tier_a.is_some() || self.allow_tier_b || !self.align.is_empty())
+            && (self.tier_a.is_some()
+                || self.allow_tier_b
+                || !self.align.is_empty()
+                || self.layouts.is_some()
+                || self.jni.is_some())
         {
             return Err(CliError::usage(
-                "--scope binary excludes source stages; drop --tier-a/--align/--allow-tier-b or use --scope source|both",
+                "--scope binary excludes source stages; drop --tier-a/--align/--layouts/--jni/--allow-tier-b or use --scope source|both",
             ));
         }
         Ok(())

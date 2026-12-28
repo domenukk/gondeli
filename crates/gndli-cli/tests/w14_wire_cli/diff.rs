@@ -125,7 +125,7 @@ fn parse_fid_db_and_transform_flags() {
         "out",
         "--transform",
         "xor:5a",
-        "-t",
+        "--transform",
         "slice:offset=1,len=5",
     ])
     .expect("unpack");

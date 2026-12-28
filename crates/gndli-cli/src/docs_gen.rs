@@ -71,7 +71,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
         ),
         Some("unpack") => concat!(
             "Usage: gndli unpack <input> --out <output> [--transform NAME[:ARG]]... [--secure] [--json]\n",
-            "  --transform, -t   Apply an ordered payload transform stage (repeatable, max 16; without it UPX auto-unpack runs)\n",
+            "  --transform       Apply an ordered payload transform stage (repeatable, max 16; without it UPX auto-unpack runs)\n",
             "                    NAME: upx|xor|zlib|gzip|slice|ihex|srec|uf2|uimage|esp_idf|fit|emulate_unpack|lua\n",
             "                    ARG:  key=value[,key=value] (e.g. slice:offset=16,len=256); xor:HEXKEY and fit:IMAGE shorthands\n",
             "                    Example: --transform xor:5a --transform zlib --transform uimage\n",

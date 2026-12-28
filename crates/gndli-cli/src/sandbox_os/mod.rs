@@ -554,6 +554,9 @@ fn collect_sandbox_io(
                         | "--layouts"
                         | "--jni"
                         | "--compile-commands"
+                        | "--fid-db"
+                        | "--f4-orig"
+                        | "--f4-cand"
                 ) || (matches!(cmd, CliCommand::Spec(_))
                     && flag == "--base")
                     || (matches!(cmd, CliCommand::Rehost(_)) && flag == "--profile")
@@ -687,6 +690,7 @@ fn collect_sandbox_io(
             let default_dir = match action {
                 ProjectAction::Vcs(v) => Some(v.project.as_path()),
                 ProjectAction::Check(c) => Some(c.project.as_path()),
+                ProjectAction::Workspace(w) => Some(w.project.as_path()),
                 ProjectAction::Index(ix) => match &ix.cmd {
                     crate::args_vcs::IndexSubcmd::Build { project, .. } => Some(project.as_path()),
                     crate::args_vcs::IndexSubcmd::Query { .. } => None,
@@ -1147,6 +1151,12 @@ const VALUE_FLAG_GROUPS: &[&[&str]] = &[
     &["--target", "-b", "--architecture", "--adjust-vma"],
     &["--tier-a", "--layouts", "--jni", "--compile-commands"],
     &["--scope", "--align", "--label"],
+    &["--fid-db", "--f4-orig", "--f4-cand", "--transform"],
+    &["--cpg-slice", "--dir", "--direction", "--max-hops"],
+    &["--max-nodes", "--max-edges", "--f3-input"],
+    &["--f4-checkpoint", "--oracle-bin", "--qemu"],
+    &["--oracle-case", "--prune-older-than"],
+    &["--oracle-timeout-ms"],
 ];
 
 pub(crate) fn flag_takes_value(flag: &str) -> bool {

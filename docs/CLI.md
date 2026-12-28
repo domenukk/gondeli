@@ -271,7 +271,7 @@ gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--fid-db PATH] [--secure[=BOOL]] 
 Unpack a UPX-packed ELF using the pure-Rust NRV2B/2D/2E unpacker.
 
 ```text
-gndli unpack <input> -o|--out <output> [--transform|-t NAME[:ARG]]... [--secure[=BOOL]] [--json]
+gndli unpack <input> -o|--out <output> [--transform NAME[:ARG]]... [--secure[=BOOL]] [--json]
 ```
 
 - `--transform` (repeatable, at most 16 stages) runs an ordered payload transform chain through `ProjectSession::run_payload_transform_chain` instead of UPX auto-unpacking. `NAME` is one of `upx`, `xor`, `zlib`, `gzip`, `slice`, `ihex`, `srec`, `uf2`, `uimage`, `esp_idf`, `fit`, `emulate_unpack`, or `lua`; `ARG` is `key=value[,key=value]` (e.g. `slice:offset=16,len=256`) with `xor:HEXKEY` and `fit:IMAGE` shorthands (e.g. `--transform xor:5a --transform zlib --transform uimage`). Emulation and Lua stages are rejected under `--secure`.

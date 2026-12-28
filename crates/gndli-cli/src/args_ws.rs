@@ -82,12 +82,21 @@ fn reject_flag(sub: &str, is_set: bool, flag: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Reject `add-target`-only metadata flags on `init` / `resolve`.
+fn reject_target_meta(sub: &str, f: &WorkspaceFlags) -> Result<(), CliError> {
+    reject_flag(sub, f.label.is_some(), "--label")?;
+    reject_flag(sub, f.role.is_some(), "--role")?;
+    reject_flag(sub, f.base.is_some(), "--base")?;
+    reject_flag(sub, f.entry.is_some(), "--entry")
+}
+
 fn build_subcmd(sub: &str, f: WorkspaceFlags) -> Result<WorkspaceSubcmd, CliError> {
     match sub {
         "init" => {
             reject_flag(sub, f.id.is_some(), "--id")?;
             reject_flag(sub, f.binary.is_some(), "--binary")?;
             reject_flag(sub, f.addr.is_some(), "--addr")?;
+            reject_target_meta(sub, &f)?;
             Ok(WorkspaceSubcmd::Init { name: f.name })
         }
         "add-target" => {
@@ -112,6 +121,7 @@ fn build_subcmd(sub: &str, f: WorkspaceFlags) -> Result<WorkspaceSubcmd, CliErro
             reject_flag(sub, f.name.is_some(), "--name")?;
             reject_flag(sub, f.id.is_some(), "--id")?;
             reject_flag(sub, f.binary.is_some(), "--binary")?;
+            reject_target_meta(sub, &f)?;
             let addr = f.addr.ok_or_else(|| {
                 CliError::usage("project workspace resolve requires --addr TARGET:ADDR")
             })?;
