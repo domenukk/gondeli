@@ -359,7 +359,9 @@ fn auth_origin_secure_rate_size_and_slow_consumer_gates() {
             max_payload: 128,
             rate_limit_per_sec: 3,
             rate_limit_burst: 3,
-            max_send_queue: 3,
+            // Keep well above the 8-frame rate-limit burst below so a delayed writer pump
+            // cannot turn this check into a 1008 slow-consumer close (tested in step 5).
+            max_send_queue: 32,
             ..CollabConfig::default()
         },
     )

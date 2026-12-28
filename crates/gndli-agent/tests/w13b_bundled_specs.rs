@@ -152,7 +152,8 @@ fn session_auto_loads_bundled_isa_without_host_specs_or_writes() {
 
 #[test]
 fn explicit_invalid_sleigh_dir_still_fails_without_bundled_fallback() {
-    let missing = temp_dir("missing").join("does_not_exist");
+    let base = temp_dir("missing");
+    let missing = base.join("does_not_exist");
     let session = ProjectSession::with_paths(Some(missing), None);
     let (_report, isa_loaded, note) = session
         .load_binary_bytes(&[0xc3], &raw_opts(ArchId::X86_64), true)
@@ -161,4 +162,5 @@ fn explicit_invalid_sleigh_dir_still_fails_without_bundled_fallback() {
     let note = note.expect("missing-dir note");
     assert!(note.contains("does not exist"), "note={note}");
     assert!(session.ensure_isa().is_err());
+    fs::remove_dir_all(&base).expect("cleanup");
 }

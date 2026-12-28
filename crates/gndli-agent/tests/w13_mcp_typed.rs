@@ -361,12 +361,14 @@ fn mcp_prompts_resources_effects_and_async_stdio() {
         assert!(tcp_err.to_string().contains("sandbox violation"));
         #[cfg(unix)]
         {
-            let sock = make_temp_dir("sock").join("mcp.sock");
+            let sock_dir = make_temp_dir("sock");
+            let sock = sock_dir.join("mcp.sock");
             let unix_err = sec_srv
                 .listen_unix(&sock)
                 .await
                 .expect_err("secure listen_unix must fail");
             assert!(unix_err.to_string().contains("sandbox violation"));
+            std::fs::remove_dir_all(&sock_dir).expect("cleanup sock temp dir");
         }
     });
 }
