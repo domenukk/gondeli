@@ -5,8 +5,10 @@
 //! equality. Rows modelling `gndli-core` call the real `gndli-core` public API. Rows modelling
 //! spans in other crates (`gndli-ir` masks, `gndli-emu` packed shadow cells, `gndli-jit` `0x84`
 //! smear lattice, `gndli-sys` KASAN granules) cannot be called from here, so they are replayed
-//! against verbatim reference copies of those spans in [`reference`]; `formal/lean4/manifest.toml`
-//! pins every such span by BLAKE3 and `formal/verify_lean.py` fails if the Rust source drifts.
+//! against hand-maintained, semantically equivalent copies of those spans in [`reference`].
+//! `formal/lean4/manifest.toml` pins every original span by BLAKE3 (`[[span]]`) and the
+//! [`reference`] module itself (`[[harness]]`), so `formal/verify_lean.py` fails if either the
+//! Rust source or a copy changes without a reviewed re-pin.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -37,7 +39,7 @@ const PROBE_FLOAT_BITS: u32 = 64;
 /// JSON key of the serialized `TypeStore` id counter.
 const NEXT_ID_KEY: &str = "\"next_id\":";
 
-/// Verbatim reference copies of hash-pinned spans outside `gndli-core` (see module docs).
+/// Semantically equivalent copies of hash-pinned spans outside `gndli-core` (see module docs).
 mod reference {
     /// `gndli-emu/src/vmi.rs` `ASAN_POISON_BIT`.
     pub const ASAN_POISON_BIT: u8 = 0x80;

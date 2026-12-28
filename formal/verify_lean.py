@@ -60,6 +60,7 @@ REQUIRED_PROOF_MODULES = (
 DEFAULT_MIN_THEOREMS = 205
 MANIFEST_SCHEMA = 1
 MANIFEST_KEYS = ("lean_module", "rust_file", "symbol", "anchor", "coverage", "blake3")
+HARNESS_KEYS = ("rust_file", "symbol", "anchor", "blake3")
 COVERAGE_KINDS = frozenset({"core", "reference", "pinned"})
 VECTORS_DIR = "vectors"
 DUMP_EXE = "dump_vectors"
@@ -528,8 +529,46 @@ def rust_item_end(text: str, pos: int) -> int | None:
     return None
 
 
+def _attr_balance(text: str) -> int:
+    return text.count("[") - text.count("]")
+
+
+def leading_attributes(text: str, start: int) -> str:
+    """Return the outer `#[...]` attribute lines (single- or multi-line) directly above the
+    line starting at `start`, skipping interleaved `//` comments (which are not hashed)."""
+    lines = text[:start].split("\n")[:-1]
+    attrs: list[str] = []
+    i = len(lines) - 1
+    while i >= 0:
+        s = lines[i].strip()
+        if s.startswith("//"):
+            i -= 1
+            continue
+        if s.startswith("#[") and _attr_balance(s) == 0:
+            attrs.append(lines[i])
+            i -= 1
+            continue
+        if not s.endswith("]"):
+            break
+        j = i - 1
+        while j >= 0:
+            t = lines[j].strip()
+            if t.startswith("#["):
+                break
+            if not t or t.startswith("//") or t.endswith((";", "{", "}")):
+                j = -1
+                break
+            j -= 1
+        if j < 0 or _attr_balance("\n".join(lines[j : i + 1])) != 0:
+            break
+        attrs.extend(reversed(lines[j : i + 1]))
+        i = j - 1
+    return "\n".join(reversed(attrs))
+
+
 def extract_span(repo_root: Path, rust_file: str, anchor: str) -> tuple[str | None, str]:
-    """Return `(span_text, error)` for the unique item introduced by `anchor`."""
+    """Return `(span_text, error)` for the unique item introduced by `anchor`, prefixed by its
+    outer attributes (`#[derive]`, `#[repr]`, `#[cfg]`, ...) so attribute drift is detected."""
     rel = Path(rust_file)
     if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".rs":
         return None, f"`{rust_file}`: must be a relative `.rs` path without `..`"
@@ -547,7 +586,8 @@ def extract_span(repo_root: Path, rust_file: str, anchor: str) -> tuple[str | No
     end = rust_item_end(text, pos)
     if end is None:
         return None, f"`{rust_file}`: item at anchor {anchor!r} is unterminated"
-    return text[start:end], ""
+    attrs = leading_attributes(text, start)
+    return (attrs + "\n" if attrs else "") + text[start:end], ""
 
 
 def toml_str(value: str) -> str:
@@ -638,6 +678,29 @@ def check_manifest(project_dir: Path, repo_root: Path, update: bool) -> tuple[in
                 "re-pin with `--update-manifest`"
             )
 
+    harness = data.get("harness")
+    if not isinstance(harness, list) or not harness:
+        errors.append("manifest.toml: no `[[harness]]` entries pinning lean_diff.rs reference copies")
+        harness = []
+    for idx, pin in enumerate(harness, start=1):
+        where = f"manifest.toml harness #{idx}"
+        if not isinstance(pin, dict) or set(pin) != set(HARNESS_KEYS):
+            errors.append(f"{where}: keys must be exactly {sorted(HARNESS_KEYS)}")
+            continue
+        text, err = extract_span(repo_root, pin["rust_file"], pin["anchor"])
+        if text is None:
+            errors.append(f"{where} ({pin['symbol']}): {err}")
+            continue
+        digest = blake3_hex(text.encode("utf-8"))
+        if update:
+            pin["blake3"] = digest
+        elif digest != pin["blake3"]:
+            errors.append(
+                f"HARNESS DRIFT: `{pin['rust_file']}` :: {pin['symbol']} changed: blake3 {digest} "
+                f"!= pinned {pin['blake3']}; re-check the copies against the pinned Rust spans, "
+                "then re-pin with `--update-manifest`"
+            )
+
     cited = readme_module_files(project_dir / "README.md")
     for mod in REQUIRED_PROOF_MODULES:
         want = cited.get(mod)
@@ -655,13 +718,19 @@ def check_manifest(project_dir: Path, repo_root: Path, update: bool) -> tuple[in
             "# proof module. Regenerate hashes ONLY after re-checking the Lean model against the",
             "# changed Rust: `python3 formal/verify_lean.py --update-manifest`.",
             "# coverage: core = replayed against gndli-core by lean_diff.rs; reference = replayed",
-            "# against a verbatim copy in lean_diff.rs; pinned = proof-only (hash-pinned).",
+            "# against a hand-maintained, semantically equivalent copy in lean_diff.rs (itself",
+            "# pinned below as [[harness]]); pinned = proof-only (hash-pinned).",
+            "# Each hash covers the item's outer attributes plus its brace-balanced body.",
             f"schema = {MANIFEST_SCHEMA}",
         ]
         for span in spans:
             lines.append("")
             lines.append("[[span]]")
             lines.extend(f"{k} = {toml_str(span[k])}" for k in MANIFEST_KEYS)
+        for pin in harness:
+            lines.append("")
+            lines.append("[[harness]]")
+            lines.extend(f"{k} = {toml_str(pin[k])}" for k in HARNESS_KEYS)
         manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(spans), errors
 

@@ -29,7 +29,7 @@ python3 formal/verify_lean.py
 
 - `manifest.toml` pins every modelled Rust item as `(lean_module, rust_file, symbol, anchor,
   coverage, blake3)`. The verifier locates each item by its unique `anchor`, extracts the
-  brace-balanced item, and compares its BLAKE3 hash; any Rust edit without a matching
+  brace-balanced item together with its outer `#[...]` attributes, and compares its BLAKE3 hash; any Rust edit without a matching
   manifest update fails loudly. Every Rust file cited in the table above must be pinned.
   After re-checking the Lean model against a Rust change, re-pin with
   `python3 formal/verify_lean.py --update-manifest`.
@@ -41,7 +41,8 @@ python3 formal/verify_lean.py
   `next_nonzero_u64`, `put_with_id` traces). The committed `vectors/*.tsv` must match a fresh
   dump byte-for-byte (`--bless-vectors` regenerates them).
 - `crates/gndli-core/tests/lean_diff.rs` replays every vector bit-for-bit: `coverage = "core"`
-  rows against the real `gndli-core` API, `coverage = "reference"` rows against verbatim
-  copies of the hash-pinned spans in other crates; `coverage = "pinned"` items are proof-only.
+  rows against the real `gndli-core` API, `coverage = "reference"` rows against hand-maintained,
+  semantically equivalent copies of the hash-pinned spans in other crates (the copies are pinned
+  too, as `[[harness]]`); `coverage = "pinned"` items are proof-only.
 - `leanchecker` (when installed; mandatory with `--require-leanchecker`) re-checks every proof
   module in a fresh kernel environment.

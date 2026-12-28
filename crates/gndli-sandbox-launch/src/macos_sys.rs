@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Minimal `unsafe` macOS boundary for the Seatbelt launcher.
 //!
-//! Lowers `RLIMIT_CORE` to zero, closes inherited non-stdio descriptors, and replaces the
+//! Lowers `RLIMIT_CORE` to zero, marks inherited non-stdio descriptors close-on-exec, and replaces the
 //! current process with `/usr/bin/sandbox-exec -p <generated SBPL> -- <program> [args...]` in a
 //! sanitized environment (no `DYLD_*`/`LD_*`). This is the ONLY macOS module containing `unsafe`.
 
@@ -24,14 +24,18 @@ use crate::seatbelt::{SANDBOX_EXEC_PATH, generate_sbpl, sandbox_exec_args};
 const RLIMIT_CORE_RESOURCE: c_int = 4;
 /// Darwin `RLIMIT_NOFILE` resource identifier (`<sys/resource.h>`).
 const RLIMIT_NOFILE_RESOURCE: c_int = 8;
-/// Lowest file descriptor closed before exec (`3`, preserving stdio `0..=2`).
+/// Lowest file descriptor marked close-on-exec before exec (`3`, preserving stdio `0..=2`).
 const FIRST_NON_STDIO_FD: c_int = 3;
 /// Default upper fd bound used when `getrlimit(RLIMIT_NOFILE)` fails.
 const DEFAULT_FALLBACK_MAX_FD: c_int = 4_096;
-/// Minimum upper fd bound swept by the `close(2)` loop.
+/// Minimum upper fd bound swept by the `FD_CLOEXEC` loop.
 const MIN_FALLBACK_MAX_FD: u64 = 1_024;
-/// Maximum upper fd bound swept by the `close(2)` loop to keep exec latency bounded.
+/// Maximum upper fd bound swept by the `FD_CLOEXEC` loop to keep exec latency bounded.
 const MAX_FALLBACK_MAX_FD: u64 = 65_536;
+/// Darwin `F_SETFD` `fcntl` command (`<fcntl.h>`).
+const F_SETFD_CMD: c_int = 2;
+/// Darwin `FD_CLOEXEC` descriptor flag (`<fcntl.h>`).
+const FD_CLOEXEC_FLAG: c_int = 1;
 /// Separator between `PATH` entries.
 const PATH_LIST_SEPARATOR: char = ':';
 
@@ -42,12 +46,12 @@ struct Rlimit {
     rlim_max: u64,
 }
 
-// SAFETY: These are the standard libSystem prototypes from `<sys/resource.h>` and `<unistd.h>`;
+// SAFETY: These are the standard libSystem prototypes from `<sys/resource.h>` and `<fcntl.h>`;
 // all arguments are plain integers or pointers to caller-owned `#[repr(C)]` storage.
 unsafe extern "C" {
     fn setrlimit(resource: c_int, rlp: *const Rlimit) -> c_int;
     fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
-    fn close(fd: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
 
 /// Irreversibly set `RLIMIT_CORE` soft and hard limits to zero.
@@ -65,8 +69,10 @@ fn disable_core_dumps() -> io::Result<()> {
     }
 }
 
-/// Close every inherited descriptor `>= 3` up to a bounded `RLIMIT_NOFILE`-derived limit.
-fn close_inherited_fds() {
+/// Mark every inherited descriptor `>= 3` (up to a bounded `RLIMIT_NOFILE`-derived limit)
+/// close-on-exec, so nothing leaks into `sandbox-exec` while a failed `exec` leaves every
+/// std-owned descriptor intact (preserving Rust I/O safety).
+fn mark_inherited_fds_cloexec() {
     let mut limit = Rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -82,9 +88,9 @@ fn close_inherited_fds() {
         DEFAULT_FALLBACK_MAX_FD
     };
     for fd in FIRST_NON_STDIO_FD..=max_fd {
-        // SAFETY: Closing arbitrary non-stdio integer fds (`>= 3`) is safe; closed or invalid
-        // descriptors simply return `EBADF`, which is intentionally ignored.
-        let _rc = unsafe { close(fd) };
+        // SAFETY: `F_SETFD` only sets the close-on-exec flag and never closes or invalidates the
+        // descriptor (so owners stay valid); unused descriptors return `EBADF`, which is ignored.
+        let _rc = unsafe { fcntl(fd, F_SETFD_CMD, FD_CLOEXEC_FLAG) };
     }
 }
 
@@ -190,7 +196,7 @@ pub(crate) fn exec_seatbelt(spec: &LaunchSpec) -> SandboxError {
             source,
         };
     }
-    close_inherited_fds();
+    mark_inherited_fds_cloexec();
     let source = cmd.exec();
     SandboxError::Exec {
         program: PathBuf::from(SANDBOX_EXEC_PATH),

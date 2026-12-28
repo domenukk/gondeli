@@ -8,10 +8,17 @@
 //! `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` value (always disabling legacy extension points and
 //! remote/low-label image loads, plus `PROHIBIT_DYNAMIC_CODE_ALWAYS_ON` under `no_rwx`). The raw
 //! FFI executing it lives in `windows_sys.rs` (Windows only).
+//!
+//! Every launch uses a fresh AppContainer profile name (`<prefix><pid>.<nonce>`), so its SID is
+//! never shared with an earlier, later, or concurrent launch: a DACL grant left behind by an
+//! aborted run (Ctrl+C, `TerminateProcess`, crash) names a SID that no other process will ever
+//! run under, and one launch's revocation never strips another launch's grants.
 
 #![forbid(unsafe_code)]
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::LaunchSpec;
 use crate::error::SandboxError;
@@ -58,8 +65,46 @@ pub const RO_GRANT_RIGHTS: u32 = FILE_GENERIC_READ_RIGHTS | FILE_GENERIC_EXECUTE
 pub const RW_GRANT_RIGHTS: u32 =
     FILE_GENERIC_READ_RIGHTS | FILE_GENERIC_WRITE_RIGHTS | DELETE_RIGHT;
 
-/// AppContainer profile name used for every sandboxed launch.
-pub const APP_CONTAINER_PROFILE_NAME: &str = "gndli.sandbox.launch";
+/// Prefix of the per-launch AppContainer profile name (`<prefix><pid>.<nonce>`).
+pub const APP_CONTAINER_PROFILE_PREFIX: &str = "gndli.sandbox.launch.";
+/// Maximum AppContainer profile name length accepted by `CreateAppContainerProfile`.
+pub const MAX_APP_CONTAINER_NAME_CHARS: usize = 64;
+const _: () = assert!(
+    APP_CONTAINER_PROFILE_PREFIX.len()
+        + PROFILE_PID_HEX_DIGITS
+        + PROFILE_SEPARATOR_CHARS
+        + PROFILE_NONCE_HEX_DIGITS
+        <= MAX_APP_CONTAINER_NAME_CHARS
+);
+/// Length of the `.` separating pid and nonce in the profile name.
+const PROFILE_SEPARATOR_CHARS: usize = 1;
+/// Hex digits used for the launcher pid in the profile name.
+const PROFILE_PID_HEX_DIGITS: usize = 8;
+/// Hex digits used for the random nonce in the profile name.
+const PROFILE_NONCE_HEX_DIGITS: usize = 16;
+
+/// Per-launch AppContainer profile name: unique per `(pid, nonce)`, so the derived SID is never
+/// shared across launches (see the module docs).
+#[must_use]
+pub fn app_container_profile_name(pid: u32, nonce: u64) -> String {
+    format!(
+        "{APP_CONTAINER_PROFILE_PREFIX}{pid:0pw$x}.{nonce:0nw$x}",
+        pw = PROFILE_PID_HEX_DIGITS,
+        nw = PROFILE_NONCE_HEX_DIGITS
+    )
+}
+
+/// Fresh per-launch nonce mixing OS-seeded [`RandomState`] keys, the pid, and the wall clock.
+#[must_use]
+pub fn launch_nonce() -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    hasher.write_u128(nanos);
+    hasher.finish()
+}
 
 /// Parent environment variables forwarded to the child on Windows when present.
 pub const WINDOWS_FORWARDED_ENV_KEYS: &[&str] = &["SystemRoot", "SystemDrive", "windir", "TZ"];
@@ -111,7 +156,7 @@ pub struct WindowsSandboxPlan {
     pub mitigation_policy: u64,
     /// DACL grants for the AppContainer SID (revoked after the child exits).
     pub grants: Vec<PathGrant>,
-    /// NUL-terminated UTF-16 AppContainer profile name.
+    /// NUL-terminated UTF-16 per-launch AppContainer profile name (deleted after the launch).
     pub app_container_name: Vec<u16>,
 }
 
@@ -285,7 +330,10 @@ pub fn build_windows_plan(
         active_process_limit: SANDBOX_ACTIVE_PROCESS_LIMIT,
         mitigation_policy,
         grants,
-        app_container_name: to_wide_nul(APP_CONTAINER_PROFILE_NAME),
+        app_container_name: to_wide_nul(&app_container_profile_name(
+            std::process::id(),
+            launch_nonce(),
+        )),
     })
 }
 
@@ -369,6 +417,16 @@ mod tests {
             ..SandboxPolicy::default()
         };
         assert!(build_windows_plan(&spec(no_exec), &[]).is_err());
+        let again = build_windows_plan(&spec(SandboxPolicy::default()), &[]).unwrap();
+        assert_ne!(plain.app_container_name, again.app_container_name);
+        let name = String::from_utf16(&again.app_container_name).unwrap();
+        let name = name.trim_end_matches('\u{0}');
+        assert!(name.starts_with(APP_CONTAINER_PROFILE_PREFIX));
+        assert!(name.len() <= MAX_APP_CONTAINER_NAME_CHARS);
+        assert_eq!(
+            app_container_profile_name(0x1234, 0xabcd),
+            "gndli.sandbox.launch.00001234.000000000000abcd"
+        );
         assert_eq!(
             windows_safe_path(DEFAULT_SYSTEM_ROOT),
             "C:\\Windows\\System32;C:\\Windows"

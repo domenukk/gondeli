@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Minimal `unsafe` Windows boundary executing a [`WindowsSandboxPlan`].
 //!
-//! Creates (or reopens) a zero-capability AppContainer profile, grants its SID access to the
-//! planned paths, creates a Job Object with the planned limits, and launches the target suspended
-//! via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`,
-//! `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`, and a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limited to
-//! stdio. The process is assigned to the job before its first instruction runs, then resumed and
-//! awaited; the DACL grants are revoked after it exits. This is the ONLY Windows module
+//! Creates a fresh, per-launch zero-capability AppContainer profile (failing closed if the unique
+//! name already exists), grants its SID access to the planned paths, creates a Job Object with the
+//! planned limits, and launches the target suspended via `CreateProcessW` with
+//! `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`, and a
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limited to stdio. The process is assigned to the job before
+//! its first instruction runs, then resumed and awaited; the DACL grants are revoked and the
+//! profile is deleted on every return path. Because the SID is unique per launch, grants left
+//! behind by an abnormally terminated launcher name a SID no other process ever runs under.
+//!
+//! DACL edits operate on a handle opened once per grant path (`FILE_FLAG_OPEN_REPARSE_POINT` when
+//! symlinks are rejected), so the reparse-point check, the grant, and the revocation all apply to
+//! the same file object with no path re-resolution in between. This is the ONLY Windows module
 //! containing `unsafe`; it uses raw `extern "system"` declarations (no new dependencies).
 
 use core::ffi::c_void;
@@ -92,6 +98,22 @@ const ERROR_SUCCESS: u32 = 0;
 const S_OK: Hresult = 0;
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
 const HRESULT_ALREADY_EXISTS: Hresult = i32::from_ne_bytes(0x8007_00B7_u32.to_ne_bytes());
+/// `READ_CONTROL` standard access right (read the security descriptor).
+const READ_CONTROL: u32 = 0x0002_0000;
+/// `WRITE_DAC` standard access right (modify the DACL).
+const WRITE_DAC: u32 = 0x0004_0000;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (never block the child or others).
+const FILE_SHARE_ALL: u32 = 0x0000_0007;
+/// `OPEN_EXISTING` creation disposition.
+const OPEN_EXISTING: u32 = 3;
+/// `FILE_FLAG_BACKUP_SEMANTICS` (required to open directory handles).
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (open a symlink/junction itself instead of its target).
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_ATTRIBUTE_DIRECTORY`.
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// Win32 `STARTUPINFOW`.
 #[repr(C)]
@@ -177,6 +199,28 @@ struct SecurityCapabilities {
     reserved: u32,
 }
 
+/// Win32 `FILETIME`.
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+/// Win32 `BY_HANDLE_FILE_INFORMATION`.
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
 /// Win32 `TRUSTEE_W`.
 #[repr(C)]
 struct TrusteeW {
@@ -239,6 +283,16 @@ unsafe extern "system" {
     fn GetStdHandle(which: u32) -> RawHandle;
     fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> Bool;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share_mode: u32,
+        security_attributes: *const c_void,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: RawHandle,
+    ) -> RawHandle;
+    fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandleFileInformation) -> Bool;
 }
 
 // SAFETY: Prototypes match the documented `userenv.dll` exports (`userenv.h`).
@@ -252,7 +306,7 @@ unsafe extern "system" {
         capability_count: u32,
         sid: *mut Psid,
     ) -> Hresult;
-    fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut Psid) -> Hresult;
+    fn DeleteAppContainerProfile(name: *const u16) -> Hresult;
 }
 
 // SAFETY: Prototypes match the documented `advapi32.dll` exports (`securitybaseapi.h`,
@@ -260,8 +314,8 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn FreeSid(sid: Psid) -> *mut c_void;
-    fn GetNamedSecurityInfoW(
-        name: *const u16,
+    fn GetSecurityInfo(
+        handle: RawHandle,
         object_type: i32,
         info: u32,
         owner: *mut Psid,
@@ -276,8 +330,8 @@ unsafe extern "system" {
         old_acl: Pacl,
         new_acl: *mut Pacl,
     ) -> u32;
-    fn SetNamedSecurityInfoW(
-        name: *mut u16,
+    fn SetSecurityInfo(
+        handle: RawHandle,
         object_type: i32,
         info: u32,
         owner: Psid,
@@ -302,11 +356,17 @@ fn win32_err(mechanism: &'static str, code: u32) -> SandboxError {
     )
 }
 
-/// AppContainer SID owned by this process (released with `FreeSid`).
-struct AppContainerSid(Psid);
+/// Per-launch AppContainer profile: its SID is released with `FreeSid` and the profile itself
+/// is deleted with `DeleteAppContainerProfile` when dropped.
+struct AppContainerProfile {
+    sid: Psid,
+    name: Vec<u16>,
+}
 
-impl AppContainerSid {
-    fn create_or_open(name: &[u16]) -> Result<Self, SandboxError> {
+impl AppContainerProfile {
+    /// Create the uniquely named profile, failing closed if it already exists (a reused name
+    /// would share its SID, and therefore any stale DACL grants, with another launch).
+    fn create(name: &[u16]) -> Result<Self, SandboxError> {
         let mut sid: Psid = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated UTF-16 that outlives the call; the display name and
         // description reuse it; zero capabilities are passed; `&mut sid` receives a new SID.
@@ -321,42 +381,51 @@ impl AppContainerSid {
             )
         };
         if hr == HRESULT_ALREADY_EXISTS {
-            // SAFETY: `name` is NUL-terminated UTF-16; `&mut sid` receives a new SID.
-            let derived =
-                unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-            if derived != S_OK {
-                return Err(platform_err(
-                    "DeriveAppContainerSidFromAppContainerName",
-                    io::Error::other(format!("HRESULT {derived:#010x}")),
-                ));
-            }
-        } else if hr != S_OK {
+            return Err(platform_err(
+                "CreateAppContainerProfile",
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "per-launch AppContainer profile name already exists",
+                ),
+            ));
+        }
+        if hr != S_OK {
             return Err(platform_err(
                 "CreateAppContainerProfile",
                 io::Error::other(format!("HRESULT {hr:#010x}")),
             ));
         }
-        if sid.is_null() {
+        let profile = Self {
+            sid,
+            name: name.to_vec(),
+        };
+        if profile.sid.is_null() {
             return Err(platform_err(
                 "CreateAppContainerProfile",
                 io::Error::other("null AppContainer SID"),
             ));
         }
-        Ok(Self(sid))
+        Ok(profile)
     }
 }
 
-impl Drop for AppContainerSid {
+impl Drop for AppContainerProfile {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a SID returned by `CreateAppContainerProfile` or
-        // `DeriveAppContainerSidFromAppContainerName`, freed exactly once here.
-        let _previous = unsafe { FreeSid(self.0) };
+        if !self.sid.is_null() {
+            // SAFETY: `self.sid` was returned by `CreateAppContainerProfile` and is freed
+            // exactly once here.
+            let _previous = unsafe { FreeSid(self.sid) };
+        }
+        // Best-effort: a failed deletion cannot be surfaced from `Drop`; the unique name keeps a
+        // leftover profile from ever being reused by another launch.
+        // SAFETY: `self.name` is the NUL-terminated UTF-16 name this profile was created with.
+        let _hr = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
     }
 }
 
-/// Apply (`GRANT_ACCESS`) or remove (`REVOKE_ACCESS`) an ACE for `sid` on `path`.
+/// Apply (`GRANT_ACCESS`) or remove (`REVOKE_ACCESS`) an ACE for `sid` on the open `file`.
 fn edit_dacl(
-    path: &mut [u16],
+    file: &OwnedHandle,
     sid: Psid,
     access_mode: i32,
     access_mask: u32,
@@ -364,11 +433,11 @@ fn edit_dacl(
 ) -> Result<(), SandboxError> {
     let mut old_dacl: Pacl = ptr::null_mut();
     let mut descriptor: *mut c_void = ptr::null_mut();
-    // SAFETY: `path` is NUL-terminated UTF-16; out-pointers reference live locals; the returned
-    // security descriptor is released with `LocalFree` below.
+    // SAFETY: `file` is a live handle opened with `READ_CONTROL`; out-pointers reference live
+    // locals; the returned security descriptor is released with `LocalFree` below.
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            path.as_ptr(),
+        GetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
@@ -379,7 +448,7 @@ fn edit_dacl(
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(win32_err("GetNamedSecurityInfoW", status));
+        return Err(win32_err("GetSecurityInfo", status));
     }
     let entry = ExplicitAccessW {
         access_permissions: access_mask,
@@ -400,10 +469,10 @@ fn edit_dacl(
     let status =
         unsafe { SetEntriesInAclW(SINGLE_EXPLICIT_ENTRY, &entry, old_dacl, &mut new_dacl) };
     let result = if status == ERROR_SUCCESS {
-        // SAFETY: `path` is NUL-terminated mutable UTF-16 and `new_dacl` is a valid ACL.
+        // SAFETY: `file` is a live handle opened with `WRITE_DAC` and `new_dacl` is a valid ACL.
         let set = unsafe {
-            SetNamedSecurityInfoW(
-                path.as_mut_ptr(),
+            SetSecurityInfo(
+                file.as_raw_handle(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
@@ -415,7 +484,7 @@ fn edit_dacl(
         if set == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(win32_err("SetNamedSecurityInfoW", set))
+            Err(win32_err("SetSecurityInfo", set))
         }
     } else {
         Err(win32_err("SetEntriesInAclW", status))
@@ -428,49 +497,111 @@ fn edit_dacl(
     result
 }
 
-/// DACL grant that is revoked when dropped (after the sandboxed child exits).
-struct GrantGuard<'sid> {
-    path: Vec<u16>,
-    sid: &'sid AppContainerSid,
+/// DACL grant that is revoked (through the same handle) when dropped.
+struct GrantGuard<'profile> {
+    file: OwnedHandle,
+    profile: &'profile AppContainerProfile,
 }
 
 impl Drop for GrantGuard<'_> {
     fn drop(&mut self) {
-        // Best-effort cleanup: a failed revocation cannot be surfaced from `Drop`, and the
-        // AppContainer SID is unique to this launcher, so a stale ACE grants nothing to others.
-        let _revoked = edit_dacl(&mut self.path, self.sid.0, REVOKE_ACCESS, 0, NO_INHERITANCE);
+        // Best-effort cleanup: a failed revocation cannot be surfaced from `Drop`. A leftover ACE
+        // names this launch's unique AppContainer SID, which no other process ever runs under.
+        let _revoked = edit_dacl(
+            &self.file,
+            self.profile.sid,
+            REVOKE_ACCESS,
+            0,
+            NO_INHERITANCE,
+        );
     }
 }
 
-fn apply_grant<'sid>(
-    grant: &PathGrant,
-    sid: &'sid AppContainerSid,
-    reject_symlinks: bool,
-) -> Result<GrantGuard<'sid>, SandboxError> {
-    let path = Path::new(&grant.path);
-    let meta = std::fs::symlink_metadata(path).map_err(|source| SandboxError::PathOpen {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if reject_symlinks && meta.file_type().is_symlink() {
-        return Err(SandboxError::SymlinkRejected {
-            path: path.to_path_buf(),
+/// Open `path` once for DACL editing, rejecting reparse points (symlinks, junctions) on the
+/// opened object itself when `reject_symlinks` is set (no check-then-use race).
+fn open_grant_target(path: &str, reject_symlinks: bool) -> Result<GrantTarget, SandboxError> {
+    let wide = to_wide_nul(path);
+    let flags = if reject_symlinks {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS
+    };
+    // SAFETY: `wide` is NUL-terminated UTF-16 that outlives the call; null security attributes
+    // and template handle are permitted; the result is checked against `INVALID_HANDLE_VALUE`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw as isize == INVALID_HANDLE_VALUE {
+        return Err(SandboxError::PathOpen {
+            path: Path::new(path).to_path_buf(),
+            source: io::Error::last_os_error(),
         });
     }
-    let inheritance = if meta.is_dir() {
+    // SAFETY: `CreateFileW` succeeded, returning a fresh uniquely owned handle.
+    let file = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: FileTime { low: 0, high: 0 },
+        last_access_time: FileTime { low: 0, high: 0 },
+        last_write_time: FileTime { low: 0, high: 0 },
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file` is live and `&mut info` is writable `BY_HANDLE_FILE_INFORMATION` storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_err("GetFileInformationByHandle"));
+    }
+    if reject_symlinks && info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(SandboxError::SymlinkRejected {
+            path: Path::new(path).to_path_buf(),
+        });
+    }
+    Ok(GrantTarget {
+        file,
+        is_dir: info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+    })
+}
+
+/// Handle opened by [`open_grant_target`] plus its directory flag.
+struct GrantTarget {
+    file: OwnedHandle,
+    is_dir: bool,
+}
+
+fn apply_grant<'profile>(
+    grant: &PathGrant,
+    profile: &'profile AppContainerProfile,
+    reject_symlinks: bool,
+) -> Result<GrantGuard<'profile>, SandboxError> {
+    let target = open_grant_target(&grant.path, reject_symlinks)?;
+    let inheritance = if target.is_dir {
         SUB_CONTAINERS_AND_OBJECTS_INHERIT
     } else {
         NO_INHERITANCE
     };
-    let mut wide = to_wide_nul(&grant.path);
     edit_dacl(
-        &mut wide,
-        sid.0,
+        &target.file,
+        profile.sid,
         GRANT_ACCESS,
         grant.access_mask,
         inheritance,
     )?;
-    Ok(GrantGuard { path: wide, sid })
+    Ok(GrantGuard {
+        file: target.file,
+        profile,
+    })
 }
 
 fn create_job(plan: &WindowsSandboxPlan) -> Result<OwnedHandle, SandboxError> {
@@ -626,10 +757,10 @@ fn terminate(process: &OwnedHandle) {
 
 /// Launch the plan and wait for the child, returning its exit code.
 fn run_plan(plan: &WindowsSandboxPlan, reject_symlinks: bool) -> Result<u32, SandboxError> {
-    let sid = AppContainerSid::create_or_open(&plan.app_container_name)?;
+    let profile = AppContainerProfile::create(&plan.app_container_name)?;
     let mut grants = Vec::with_capacity(plan.grants.len());
     for grant in &plan.grants {
-        grants.push(apply_grant(grant, &sid, reject_symlinks)?);
+        grants.push(apply_grant(grant, &profile, reject_symlinks)?);
     }
     let job = create_job(plan)?;
     let handles = inheritable_stdio()?;
@@ -642,7 +773,7 @@ fn run_plan(plan: &WindowsSandboxPlan, reject_symlinks: bool) -> Result<u32, San
         size_of::<u64>(),
     )?;
     let caps = SecurityCapabilities {
-        app_container_sid: sid.0,
+        app_container_sid: profile.sid,
         capabilities: ptr::null_mut(),
         capability_count: 0,
         reserved: 0,

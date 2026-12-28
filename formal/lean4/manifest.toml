@@ -2,7 +2,9 @@
 # proof module. Regenerate hashes ONLY after re-checking the Lean model against the
 # changed Rust: `python3 formal/verify_lean.py --update-manifest`.
 # coverage: core = replayed against gndli-core by lean_diff.rs; reference = replayed
-# against a verbatim copy in lean_diff.rs; pinned = proof-only (hash-pinned).
+# against a hand-maintained, semantically equivalent copy in lean_diff.rs (itself
+# pinned below as [[harness]]); pinned = proof-only (hash-pinned).
+# Each hash covers the item's outer attributes plus its brace-balanced body.
 schema = 1
 
 [[span]]
@@ -11,7 +13,7 @@ rust_file = "crates/gndli-core/src/policy.rs"
 symbol = "DecompilePolicy"
 anchor = "pub enum DecompilePolicy {"
 coverage = "core"
-blake3 = "0d7061d9a9e62d130f4f28ef8104a0c8db8b7e00b39c6c6bfa6a1dba6375b6ce"
+blake3 = "228c965853c55b7e3654cd4099323930dcf511891d0eaa6fd07d7af585b8fc10"
 
 [[span]]
 lean_module = "Gondeli.Policy"
@@ -27,7 +29,7 @@ rust_file = "crates/gndli-core/src/policy.rs"
 symbol = "AnalysisPolicy"
 anchor = "pub struct AnalysisPolicy {"
 coverage = "core"
-blake3 = "87e77cd044d7a5c25ebf43232bab6907547d10b8b311b8ad8735d592482f615b"
+blake3 = "8ee60cbd8dbf0ee700a71d5bcbb3e4ad7847b1abb9a21eab4d55714969d48cf3"
 
 [[span]]
 lean_module = "Gondeli.Policy"
@@ -59,7 +61,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::is_poisoned"
 anchor = "pub fn is_poisoned(&self, addr: u64)"
 coverage = "reference"
-blake3 = "a09f094a507700e20f15852dba68eb5712469ca1448ffab21fdd76203c6d7d45"
+blake3 = "6ee7c36b40f2e5496586cc2a56fed7be9f3ab565a8691c871aa27cbe17bc1c1d"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -67,7 +69,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::load_taint"
 anchor = "pub fn load_taint(&self, addr: u64)"
 coverage = "reference"
-blake3 = "ac446b9d115e6b8efa33fc1b7371c57b1ba665d8e82a4bd2dd5751273aa8d937"
+blake3 = "f56e31cbad82e5604088f9d255fbb6bcb8023b735e5967e391111b2a44bbe2a0"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -75,7 +77,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::set_taint_preserving_asan"
 anchor = "pub fn set_taint_preserving_asan("
 coverage = "reference"
-blake3 = "23fcb977e9707bc8a3eb4f91d359d693d73454401aaf8103b645e3009494a00c"
+blake3 = "990b6fc387a246ae4d16c70c9005cb1bf5fefd9cf97a2ad56e049753732f74cd"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -83,7 +85,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::or_taint_preserving_asan"
 anchor = "pub fn or_taint_preserving_asan("
 coverage = "reference"
-blake3 = "f9946ff1ffe9c6b29eef5db5e6eac1e52ca75acb39b9421eab716283402bf512"
+blake3 = "2b0ee15338e8a9ff86a5a45058f565d125724962939545bc66110d73a0591e25"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -91,7 +93,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::clear_taint_preserving_asan"
 anchor = "pub fn clear_taint_preserving_asan("
 coverage = "reference"
-blake3 = "b0c7da63f5df9668582c2adc21d85cb01c6197325bf1df315a2ebd8191bf9b69"
+blake3 = "09e2982652447b37f883ff053f20cff0a2ad5ab2539b2f7fe57357068fa06dc3"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -99,7 +101,7 @@ rust_file = "crates/gndli-emu/src/vmi.rs"
 symbol = "AsanAndTaint::set_asan_poison_preserving_taint"
 anchor = "pub fn set_asan_poison_preserving_taint("
 coverage = "reference"
-blake3 = "8ae1bec66744fcfb180b39adbd218c52dd43beb184c5c9064021dbaf529fd81b"
+blake3 = "2086856cfc5c1f194b991ecf38482d588037e147deac36bc1cc258d0ae9d9cbd"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -115,7 +117,7 @@ rust_file = "crates/gndli-emu/src/shadow.rs"
 symbol = "ShadowState::normalize_tag"
 anchor = "const fn normalize_tag(&self, tag: u32)"
 coverage = "pinned"
-blake3 = "4bc72c29da72554635a86af5a8d7967689326d7f2e9ceb1e997f4e4043ac193a"
+blake3 = "94d9ba2c60501c05358d664e724ea3d215247a883f80e169e9fc892bcbd0dd2b"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -123,7 +125,7 @@ rust_file = "crates/gndli-core/src/modes.rs"
 symbol = "ShadowTagMode"
 anchor = "pub enum ShadowTagMode {"
 coverage = "core"
-blake3 = "8c1489822f8b866c0255358877f9a1b4618736ac68a69f14885c516b24d757df"
+blake3 = "27d7c5663b631eb2544a4d0d0396df00d12700290f33319e42cc03c3464e9b28"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -155,7 +157,7 @@ rust_file = "crates/gndli-jit/src/tier2_shadow_plan.rs"
 symbol = "mask_u8"
 anchor = "const fn mask_u8(size: u8) -> u8"
 coverage = "reference"
-blake3 = "bd66b5b751db8aed230fec49f31f5c4d29bb000e5c1961e9d9495b35ed2c5ae7"
+blake3 = "1bebd3fb4d00137fdb13465ec31b9cfd2d5c6659310a81e20fa69ff562bad2ab"
 
 [[span]]
 lean_module = "Gondeli.Shadow"
@@ -163,7 +165,7 @@ rust_file = "crates/gndli-jit/src/tier2_shadow_plan.rs"
 symbol = "smear_abs"
 anchor = "const fn smear_abs("
 coverage = "reference"
-blake3 = "580737d73d23fac5645bdd0369b6d666cf06436e4d0108b7da7bb753c84b86e2"
+blake3 = "5ac1588ed7c54fe589b7fb9812a6ae4d1a5e0304206bb769b00af76dc8515d62"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -203,7 +205,7 @@ rust_file = "crates/gndli-core/src/bytes.rs"
 symbol = "align_up_saturating"
 anchor = "pub const fn align_up_saturating("
 coverage = "core"
-blake3 = "3363e9ac682002a025b601a68e7c66e3e62e8e9a74f1685b11029652c8229971"
+blake3 = "797301e0c8b88de4bf9fb6cd2dd94f8cbf73910a0ac8469f42f8daaff26e4d9a"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -211,7 +213,7 @@ rust_file = "crates/gndli-core/src/id.rs"
 symbol = "Address"
 anchor = "pub struct Address {"
 coverage = "core"
-blake3 = "5dc0b242a86e6645890bd06b64ba04adb75b802d005030f6000b62028f75fdd4"
+blake3 = "ff3153da8ceae1bfe2740974bef8a1633d8e37e6489af1274927b583fb81e607"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -219,7 +221,7 @@ rust_file = "crates/gndli-core/src/id.rs"
 symbol = "AddrRange"
 anchor = "pub struct AddrRange {"
 coverage = "core"
-blake3 = "f05734e2054c15e602978a9d1ad21a13c80d24aa065829a74be6e1459abec5f1"
+blake3 = "e8b0a19bcff6c28aec7aaabb8612410cbaebbfaa2b7445ac01cb029c552a5118"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -235,7 +237,7 @@ rust_file = "crates/gndli-sys/src/sys_sanitizers.rs"
 symbol = "KasanShadowCheck::new (scale clamp)"
 anchor = "pub fn new(mut config: KasanConfig)"
 coverage = "reference"
-blake3 = "2ef7589dbca295b5fb81ad22843dfddc6fd4114c20cc538f68f7b16a82c46db7"
+blake3 = "5c4ab9d23966a3657f8a0c2e9ca91b977057f73b4d108336cc8759f0ba176fa3"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -243,7 +245,7 @@ rust_file = "crates/gndli-sys/src/sys_sanitizers.rs"
 symbol = "KasanShadowCheck::shadow_addr"
 anchor = "pub const fn shadow_addr(&self, addr: u64)"
 coverage = "reference"
-blake3 = "bd54ef830cdd77b23f3f3350d6de4808079cb369155c103c1f8930b3eda58957"
+blake3 = "ffd465a9f8152a0653caf87bacccef54203d0d9e8580a3b9956c3646802998d8"
 
 [[span]]
 lean_module = "Gondeli.Memory"
@@ -259,7 +261,7 @@ rust_file = "crates/gndli-ir/src/ir_ops.rs"
 symbol = "bit_mask"
 anchor = "pub const fn bit_mask(bits: u16)"
 coverage = "reference"
-blake3 = "f935e212af5b4339bf00e978705912f84c79e644ed4a2fb33097088694616902"
+blake3 = "98310f65ae65acae90cb7da28ca68b8845e2160585891caa56ee8847c3baeb67"
 
 [[span]]
 lean_module = "Gondeli.BitVec"
@@ -267,7 +269,7 @@ rust_file = "crates/gndli-ir/src/ir_ops.rs"
 symbol = "mask_u128"
 anchor = "pub const fn mask_u128("
 coverage = "reference"
-blake3 = "14498c8d7c40b89233ca4b76fdb5ebd92383b9a46e6bc487aa73903cfda742a4"
+blake3 = "316ac0ca2f68f2ada0684aa30a90134abd17fe900394d732bc6b903eca26df47"
 
 [[span]]
 lean_module = "Gondeli.BitVec"
@@ -275,7 +277,7 @@ rust_file = "crates/gndli-ir/src/ir_ops.rs"
 symbol = "sext_u128"
 anchor = "pub const fn sext_u128("
 coverage = "reference"
-blake3 = "bd6efdad18e45771562daa06ff64d50467d62013d685fda0db293930cb0cbf89"
+blake3 = "0af79eff683af7302bea2dbe2281dee0b893903484d9965f537a53e9579a220c"
 
 [[span]]
 lean_module = "Gondeli.BitVec"
@@ -283,7 +285,7 @@ rust_file = "crates/gndli-ir/src/opt_rules.rs"
 symbol = "eval_binary_const"
 anchor = "pub fn eval_binary_const("
 coverage = "pinned"
-blake3 = "24faa726d3cbc8781ea30f1fc28b4554f76212052bb1ea7934c56c9775ddd3af"
+blake3 = "06e09d18d849626cc4b8c5a04bc23c3a101c033e53273de3aa977c5e921c1389"
 
 [[span]]
 lean_module = "Gondeli.BitVec"
@@ -299,7 +301,7 @@ rust_file = "crates/gndli-ir/src/opt_idioms.rs"
 symbol = "verify_unsigned_magic"
 anchor = "pub fn verify_unsigned_magic("
 coverage = "pinned"
-blake3 = "ba9574c5b865045a6f23269300b16cd883c161c3c05dc823c57f089735f6b7bb"
+blake3 = "fa4dd57415ba2a307066f76c95f379598d84fa53bf3224c6b3f5b9fbe665c871"
 
 [[span]]
 lean_module = "Gondeli.TypeStore"
@@ -332,3 +334,9 @@ symbol = "merge_type_uids"
 anchor = "fn merge_type_uids("
 coverage = "pinned"
 blake3 = "b67f77a4e9193bd16e5b957bbe7e5c6dae74ec90737809e743672a9cf2b171ec"
+
+[[harness]]
+rust_file = "crates/gndli-core/tests/lean_diff.rs"
+symbol = "mod reference (copies of pinned non-gndli-core spans)"
+anchor = "mod reference {"
+blake3 = "e5c22ae37cccdda818f728ce9af7a92821b13b03fe91674475668a4ed47bcf25"
