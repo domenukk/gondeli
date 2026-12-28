@@ -602,3 +602,39 @@ fn et_exec_interpreter_maps_at_its_link_address_or_fails_closed() {
         Err(ElfLoadError::BadInterpreter { errno: -12, .. })
     ));
 }
+
+#[test]
+fn i386_clone_settls_requires_an_allocated_tls_slot() {
+    const I386_NR_CLONE: u64 = 120;
+    let isa = i386_isa();
+    let mut env = LinuxUserEnv::new();
+    let mut cpu = CpuState::new(&isa);
+    let mut mmu = scratch_mmu();
+    let desc = DATA_BUF + 0x200;
+    // entry_number = -1 (unallocated) is rejected for clone, unlike set_thread_area.
+    mmu_put(&mut mmu, desc, &u32::MAX.to_le_bytes());
+    mmu_put(&mut mmu, desc + 4, &0x2222_0000u32.to_le_bytes());
+    mmu_put(&mut mmu, desc + 12, &0u32.to_le_bytes());
+    let ret = syscall(
+        &mut env,
+        &mut cpu,
+        &mut mmu,
+        &isa,
+        &I386,
+        I386_NR_CLONE,
+        &[CLONE_VM_THREAD_SETTLS, 0, 0, desc, 0],
+    );
+    assert_eq!(ret, EINVAL);
+    // A valid slot spawns the thread (child TID returned to the parent).
+    mmu_put(&mut mmu, desc, &6u32.to_le_bytes());
+    let tid = syscall(
+        &mut env,
+        &mut cpu,
+        &mut mmu,
+        &isa,
+        &I386,
+        I386_NR_CLONE,
+        &[CLONE_VM_THREAD_SETTLS, 0, 0, desc, 0],
+    );
+    assert!(tid > 1000, "clone tid: {tid}");
+}

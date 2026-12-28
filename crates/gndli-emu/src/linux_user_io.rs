@@ -524,12 +524,26 @@ pub(crate) fn clone_tls_args(
     let mut out = *args;
     match ExtLinuxAbi::detect(isa) {
         Some(ExtLinuxAbi::I386) => {
+            // Like the kernel's `copy_thread` → `do_set_thread_area(.., can_allocate = 0)`:
+            // the descriptor must name an existing TLS slot; not-present clears the base.
             let desc = args[CLONE_BACKWARDS_TLS_ARG];
-            let at = Address::new(isa.default_space, desc.wrapping_add(USER_DESC_BASE_OFF));
-            let base = mmu
-                .read_int(at, USER_DESC_WORD, isa.endian)
-                .map_err(|_fault| EFAULT)?;
-            out[CLONE_BACKWARDS_TLS_ARG] = base as u64;
+            let word = |mmu: &mut SoftMmu, off: u64| -> Result<u64, i64> {
+                let at = Address::new(isa.default_space, desc.wrapping_add(off));
+                mmu.read_int(at, USER_DESC_WORD, isa.endian)
+                    .map(|v| v as u64)
+                    .map_err(|_fault| EFAULT)
+            };
+            let entry = word(mmu, 0)?;
+            let base = word(mmu, USER_DESC_BASE_OFF)?;
+            let flags = word(mmu, USER_DESC_FLAGS_OFF)?;
+            if !(I386_GDT_ENTRY_TLS_MIN..=I386_GDT_ENTRY_TLS_MAX).contains(&entry) {
+                return Err(EINVAL);
+            }
+            out[CLONE_BACKWARDS_TLS_ARG] = if flags & USER_DESC_SEG_NOT_PRESENT != 0 {
+                0
+            } else {
+                base
+            };
             Ok(out)
         }
         Some(ExtLinuxAbi::MipsO32 | ExtLinuxAbi::MipsN64) => Err(ENOSYS),
