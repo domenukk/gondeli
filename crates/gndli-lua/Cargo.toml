@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "gndli-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 4 sandboxed, JITted Lua 5.4 scripting engine powered by cit-lua."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+jit = ["cit-lua/jit", "gndli-jit/cit-runtime", "gndli-jit/cranelift"]
+
+[dependencies]
+cit-lua = { workspace = true, default-features = false }
+gndli-core.workspace = true
+gndli-emu.workspace = true
+gndli-jit = { workspace = true, default-features = false }
+gndli-sleigh.workspace = true
+gndli-sys = { workspace = true, default-features = false }
+serde.workspace = true
+thiserror.workspace = true

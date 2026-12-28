@@ -1,0 +1,39 @@
+[package]
+name = "gndli-loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 0 binary container loaders (ELF/PE/Mach-O/Raw), unpacker hooks, FID, and diffing."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+pdb = ["dep:pdb"]
+polyglot = ["dep:wasmparser", "dep:zip", "dep:ed25519-dalek", "dep:serde_json"]
+
+[dependencies]
+blake3.workspace = true
+cpp_demangle.workspace = true
+ed25519-dalek = { workspace = true, optional = true, features = ["fast", "zeroize"] }
+flate2.workspace = true
+gimli.workspace = true
+gndli-core.workspace = true
+object.workspace = true
+pdb = { workspace = true, optional = true }
+rustc-demangle.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+wasmparser = { workspace = true, optional = true, features = ["std"] }
+zip = { workspace = true, optional = true, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+serde_json.workspace = true

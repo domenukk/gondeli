@@ -1,0 +1,27 @@
+[package]
+name = "gndli-sleigh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 1 pure-Rust SLEIGH compiler, decoder, and system overlay specifications."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+flate2.workspace = true
+gndli-core.workspace = true
+postcard.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wazabin-sleigh = { workspace = true, features = ["unstable-introspect"] }
+
+[dev-dependencies]
+serde_json.workspace = true

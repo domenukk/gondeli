@@ -1,0 +1,680 @@
+//! Pre-JIT P-Code lowering helper, constant folding, undo-slot collection, and byte-level
+//! dead-store elimination passes (split from [`crate::pcode_opt`] for readability).
+
+use gndli_core::{FastMap, new_fast_map};
+
+use gndli_core::{AddressSpaceId, AddressSpaceKind, Varnode};
+use gndli_sleigh::{IsaInfo, PcodeInst, PcodeOp};
+
+use crate::pcode_opt::{
+    BranchTarget, MAX_UNDO_SLOTS, OptDest, OptOp, OptOperand, UndoSlot, UniqueComponent,
+    is_scalar_size, map_dest, map_operand, sext_to_i64, width_mask,
+};
+
+pub(crate) use crate::direct_ram::simd_callother::apply_x86_shift_of_fixup;
+pub(crate) use crate::direct_ram::wide16::is_jit_noop_callother_for_mode;
+
+pub(crate) struct InstLowerCtx<'a> {
+    pub(crate) op_count: usize,
+    pub(crate) inst_pc: u64,
+    pub(crate) inst_next: u64,
+    pub(crate) code_space: AddressSpaceId,
+    pub(crate) isa: &'a IsaInfo,
+    pub(crate) comps: &'a [UniqueComponent],
+    pub(crate) addr_mask: u64,
+    pub(crate) is_last: bool,
+    pub(crate) is_arm: bool,
+    pub(crate) allow_div_rem: bool,
+}
+
+pub(crate) fn lower_one_op(
+    ctx: &InstLowerCtx<'_>,
+    op_idx: usize,
+    pinst: &PcodeInst,
+    min_regs: &mut usize,
+) -> Result<OptOp, &'static str> {
+    let op = pinst.op;
+    match op {
+        PcodeOp::Copy
+        | PcodeOp::Int2Comp
+        | PcodeOp::IntNegate
+        | PcodeOp::IntZExt
+        | PcodeOp::IntSExt
+        | PcodeOp::BoolNegate
+        | PcodeOp::PopCount
+        | PcodeOp::LzCount => {
+            if pinst.inputs.len() != 1 {
+                return Err("unary op expects 1 input");
+            }
+            let dst_vn = pinst.output.ok_or("unary op missing output")?;
+            let dst = map_dest(dst_vn, ctx.isa, ctx.comps, min_regs)?;
+            let lhs = map_operand(pinst.inputs[0], ctx.isa, ctx.comps, min_regs)?;
+            Ok(OptOp::Alu {
+                op,
+                dst,
+                lhs,
+                rhs: None,
+            })
+        }
+        PcodeOp::IntAdd
+        | PcodeOp::IntSub
+        | PcodeOp::IntAnd
+        | PcodeOp::IntOr
+        | PcodeOp::IntXor
+        | PcodeOp::IntEqual
+        | PcodeOp::IntNotEqual
+        | PcodeOp::IntLess
+        | PcodeOp::IntLessEqual
+        | PcodeOp::IntSLess
+        | PcodeOp::IntSLessEqual
+        | PcodeOp::IntCarry
+        | PcodeOp::IntSCarry
+        | PcodeOp::IntSBorrow
+        | PcodeOp::IntLeft
+        | PcodeOp::IntRight
+        | PcodeOp::IntSRight
+        | PcodeOp::IntMult
+        | PcodeOp::BoolXor
+        | PcodeOp::BoolAnd
+        | PcodeOp::BoolOr
+        | PcodeOp::Piece => {
+            if pinst.inputs.len() != 2 {
+                return Err("binary op expects 2 inputs");
+            }
+            let dst_vn = pinst.output.ok_or("binary op missing output")?;
+            let dst = map_dest(dst_vn, ctx.isa, ctx.comps, min_regs)?;
+            let lhs = map_operand(pinst.inputs[0], ctx.isa, ctx.comps, min_regs)?;
+            let rhs = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            Ok(OptOp::Alu {
+                op,
+                dst,
+                lhs,
+                rhs: Some(rhs),
+            })
+        }
+        PcodeOp::IntDiv | PcodeOp::IntSDiv | PcodeOp::IntRem | PcodeOp::IntSRem => {
+            if !ctx.allow_div_rem {
+                return Err("div/rem disabled");
+            }
+            if pinst.inputs.len() != 2 {
+                return Err("div/rem expects 2 inputs");
+            }
+            let dst_vn = pinst.output.ok_or("div/rem missing output")?;
+            let dst = map_dest(dst_vn, ctx.isa, ctx.comps, min_regs)?;
+            let lhs = map_operand(pinst.inputs[0], ctx.isa, ctx.comps, min_regs)?;
+            let rhs = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            Ok(OptOp::DivRem { op, dst, lhs, rhs })
+        }
+        PcodeOp::SubPiece => {
+            if pinst.inputs.len() != 2 {
+                return Err("SubPiece expects 2 inputs");
+            }
+            let dst_vn = pinst.output.ok_or("SubPiece missing output")?;
+            let off_vn = pinst.inputs[1];
+            if off_vn.space != ctx.isa.const_space {
+                return Err("SubPiece offset must be constant");
+            }
+            let src_vn = pinst.inputs[0];
+            let byte_off = match u8::try_from(off_vn.offset) {
+                Ok(v) => v,
+                Err(_err) => return Err("SubPiece offset exceeds u8"),
+            };
+            let dst = map_dest(dst_vn, ctx.isa, ctx.comps, min_regs)?;
+            if is_scalar_size(src_vn.size) {
+                let src = map_operand(src_vn, ctx.isa, ctx.comps, min_regs)?;
+                Ok(OptOp::SubPiece {
+                    dst,
+                    src,
+                    byte_offset: byte_off,
+                })
+            } else {
+                // Allow slicing a scalar lane directly out of a wide LE register/unique varnode.
+                let slice_end = u64::from(byte_off).saturating_add(u64::from(dst_vn.size));
+                if slice_end <= u64::from(src_vn.size)
+                    && (src_vn.space == ctx.isa.register_space
+                        || src_vn.space == ctx.isa.unique_space)
+                {
+                    let slice_vn = Varnode {
+                        space: src_vn.space,
+                        offset: src_vn.offset.saturating_add(u64::from(byte_off)),
+                        size: dst_vn.size,
+                    };
+                    let src = map_operand(slice_vn, ctx.isa, ctx.comps, min_regs)?;
+                    Ok(OptOp::Alu {
+                        op: PcodeOp::Copy,
+                        dst,
+                        lhs: src,
+                        rhs: None,
+                    })
+                } else {
+                    Err("SubPiece of wide varnode out of bounds")
+                }
+            }
+        }
+        PcodeOp::Load => {
+            if pinst.inputs.len() != 2 {
+                return Err("Load expects 2 inputs");
+            }
+            let space = pinst.target_space.ok_or("Load missing target_space")?;
+            let dst_vn = pinst.output.ok_or("Load missing output")?;
+            let dst = map_dest(dst_vn, ctx.isa, ctx.comps, min_regs)?;
+            let addr = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            let wordsize = ctx.isa.space(space).map_or(1, |sp| sp.wordsize);
+            if space == ctx.isa.default_space && wordsize == 1 {
+                Ok(OptOp::LoadRam { dst, addr })
+            } else {
+                Ok(OptOp::LoadSpace { dst, space, addr })
+            }
+        }
+        PcodeOp::Store => {
+            if pinst.inputs.len() != 3 {
+                return Err("Store expects 3 inputs");
+            }
+            let space = pinst.target_space.ok_or("Store missing target_space")?;
+            let addr = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            let val = map_operand(pinst.inputs[2], ctx.isa, ctx.comps, min_regs)?;
+            let wordsize = ctx.isa.space(space).map_or(1, |sp| sp.wordsize);
+            if space == ctx.isa.default_space && wordsize == 1 {
+                Ok(OptOp::StoreRam { addr, val })
+            } else {
+                Ok(OptOp::StoreSpace { space, addr, val })
+            }
+        }
+        PcodeOp::Branch => {
+            let target_vn = *pinst.inputs.first().ok_or("Branch missing target")?;
+            let target = resolve_branch_target(ctx, op_idx, target_vn)?;
+            Ok(OptOp::Branch { target })
+        }
+        PcodeOp::CBranch => {
+            if pinst.inputs.len() < 2 {
+                return Err("CBranch missing condition");
+            }
+            let target = resolve_branch_target(ctx, op_idx, pinst.inputs[0])?;
+            let cond = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            Ok(OptOp::CBranch { target, cond })
+        }
+        PcodeOp::Call => {
+            if !ctx.is_last {
+                return Err("mid-block Call");
+            }
+            let target_vn = *pinst.inputs.first().ok_or("Call missing target")?;
+            if target_vn.space != ctx.code_space {
+                return Err("Call target outside code space");
+            }
+            Ok(OptOp::Branch {
+                target: BranchTarget::ExternalPc(target_vn.offset & ctx.addr_mask),
+            })
+        }
+        PcodeOp::BranchInd | PcodeOp::CallInd | PcodeOp::Return => {
+            if !ctx.is_last {
+                return Err("mid-block indirect transfer");
+            }
+            if ctx.is_arm {
+                return Err("ARM/Thumb interworking indirect transfer");
+            }
+            let target_vn = *pinst
+                .inputs
+                .first()
+                .ok_or("indirect branch missing target")?;
+            let target = map_operand(target_vn, ctx.isa, ctx.comps, min_regs)?;
+            Ok(OptOp::BranchInd { target })
+        }
+        PcodeOp::CallOther => Err("CallOther userop"),
+        PcodeOp::Insert | PcodeOp::ZPull | PcodeOp::SPull => Err("bitfield op"),
+        _ => Err("floating-point or unsupported op"),
+    }
+}
+
+fn resolve_branch_target(
+    ctx: &InstLowerCtx<'_>,
+    op_idx: usize,
+    target_vn: Varnode,
+) -> Result<BranchTarget, &'static str> {
+    let is_const = ctx
+        .isa
+        .space(target_vn.space)
+        .is_some_and(|sp| sp.kind == AddressSpaceKind::Constant)
+        || target_vn.space == ctx.isa.const_space;
+    if is_const {
+        let bits = target_vn.size.clamp(1, 8) * 8;
+        let delta = if bits == 64 {
+            target_vn.offset as i64
+        } else {
+            let shift = 64 - bits;
+            ((target_vn.offset << shift) as i64) >> shift
+        };
+        let resolved = i128::from(op_idx as u64) + i128::from(delta);
+        if resolved <= i128::from(op_idx as u64) || resolved > i128::from(ctx.op_count as u64) {
+            return Err("backward or out-of-range intra-op branch");
+        }
+        return Ok(BranchTarget::IntraOp(resolved as usize));
+    }
+    if target_vn.space != ctx.code_space {
+        return Err("branch target outside code space");
+    }
+    let pc = target_vn.offset & ctx.addr_mask;
+    // Handle SLEIGH intra-instruction `goto inst_next` (e.g. x86 `cmovcc`, ARM `IT`).
+    if op_idx + 1 < ctx.op_count && pc == ctx.inst_next {
+        return Ok(BranchTarget::IntraOp(ctx.op_count));
+    }
+    if op_idx + 1 < ctx.op_count && pc == ctx.inst_pc {
+        return Err("intra-instruction loop to inst_start");
+    }
+    if !ctx.is_last {
+        return Err("mid-block external branch");
+    }
+    Ok(BranchTarget::ExternalPc(pc))
+}
+
+/// Evaluates a scalar P-Code ALU op on constant operands for constant folding.
+#[must_use]
+pub fn eval_const_alu(
+    op: PcodeOp,
+    dst_size: u8,
+    lhs: u64,
+    lhs_size: u8,
+    rhs: Option<(u64, u8)>,
+) -> Option<u64> {
+    let dmask = width_mask(dst_size);
+    let lmask = width_mask(lhs_size);
+    let a = lhs & lmask;
+    let res = match op {
+        PcodeOp::Copy | PcodeOp::IntZExt => a & dmask,
+        PcodeOp::IntSExt => (sext_to_i64(a, lhs_size) as u64) & dmask,
+        PcodeOp::Int2Comp => a.wrapping_neg() & dmask,
+        PcodeOp::IntNegate => (!a) & dmask,
+        PcodeOp::BoolNegate => u64::from(a == 0) & dmask,
+        PcodeOp::PopCount => u64::from(a.count_ones()) & dmask,
+        PcodeOp::LzCount => {
+            let lbits = u32::from(lhs_size) * 8;
+            u64::from(a.leading_zeros().saturating_sub(64 - lbits)) & dmask
+        }
+        _ => {
+            let (rv, rsize) = rhs?;
+            let rmask = width_mask(rsize);
+            let b = rv & rmask;
+            let lbits = u32::from(lhs_size) * 8;
+            let sign = 1u64 << (lbits - 1);
+            match op {
+                PcodeOp::IntAdd => a.wrapping_add(b) & dmask,
+                PcodeOp::IntSub => a.wrapping_sub(b) & dmask,
+                PcodeOp::IntAnd => (a & b) & dmask,
+                PcodeOp::IntOr => (a | b) & dmask,
+                PcodeOp::IntXor => (a ^ b) & dmask,
+                PcodeOp::IntMult => a.wrapping_mul(b) & dmask,
+                PcodeOp::IntEqual => u64::from(a == b) & dmask,
+                PcodeOp::IntNotEqual => u64::from(a != b) & dmask,
+                PcodeOp::IntLess => u64::from(a < b) & dmask,
+                PcodeOp::IntLessEqual => u64::from(a <= b) & dmask,
+                PcodeOp::IntSLess => {
+                    u64::from(sext_to_i64(a, lhs_size) < sext_to_i64(b, rsize)) & dmask
+                }
+                PcodeOp::IntSLessEqual => {
+                    u64::from(sext_to_i64(a, lhs_size) <= sext_to_i64(b, rsize)) & dmask
+                }
+                PcodeOp::IntCarry => u64::from((a.wrapping_add(b) & lmask) < a) & dmask,
+                PcodeOp::IntSCarry => {
+                    let sum = a.wrapping_add(b) & lmask;
+                    u64::from(((a ^ sum) & (b ^ sum) & sign) != 0) & dmask
+                }
+                PcodeOp::IntSBorrow => {
+                    let diff = a.wrapping_sub(b) & lmask;
+                    u64::from(((a ^ b) & (a ^ diff) & sign) != 0) & dmask
+                }
+                PcodeOp::IntLeft => {
+                    if b >= u64::from(lbits) {
+                        0
+                    } else {
+                        (a << b) & dmask
+                    }
+                }
+                PcodeOp::IntRight => {
+                    if b >= u64::from(lbits) {
+                        0
+                    } else {
+                        (a >> b) & dmask
+                    }
+                }
+                PcodeOp::IntSRight => {
+                    let sa = sext_to_i64(a, lhs_size);
+                    if b >= u64::from(lbits) {
+                        if sa < 0 { dmask } else { 0 }
+                    } else {
+                        ((sa >> b) as u64) & dmask
+                    }
+                }
+                PcodeOp::BoolAnd => u64::from(a != 0 && b != 0) & dmask,
+                PcodeOp::BoolOr => u64::from(a != 0 || b != 0) & dmask,
+                PcodeOp::BoolXor => u64::from((a != 0) != (b != 0)) & dmask,
+                PcodeOp::Piece => {
+                    let shift = u32::from(rsize) * 8;
+                    if shift >= 64 {
+                        b & dmask
+                    } else {
+                        ((a << shift) | b) & dmask
+                    }
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some(res)
+}
+
+/// Folds trivial constant expressions over `unique` temporaries inside a single straight-line
+/// instruction (skipped whenever intra-instruction branches could merge values).
+pub(crate) fn fold_unique_constants(ops: &mut [OptOp], has_intra_branch: bool) {
+    if has_intra_branch {
+        return;
+    }
+    let mut consts: FastMap<(u32, u8), u64> = new_fast_map();
+    let subst = |operand: OptOperand, map: &FastMap<(u32, u8), u64>| -> OptOperand {
+        match operand {
+            OptOperand::Unique { offset, size } => map
+                .get(&(offset, size))
+                .map_or(operand, |&value| OptOperand::Const { value, size }),
+            other => other,
+        }
+    };
+    let kill_unique = |off: u32, sz: u8, map: &mut FastMap<(u32, u8), u64>| {
+        let end = off.saturating_add(u32::from(sz));
+        map.retain(|&(koff, ksz), _| {
+            let kend = koff.saturating_add(u32::from(ksz));
+            kend <= off || koff >= end
+        });
+    };
+
+    for op in ops.iter_mut() {
+        match op {
+            OptOp::Alu {
+                op: opcode,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                *lhs = subst(*lhs, &consts);
+                if let Some(r) = rhs.as_mut() {
+                    *r = subst(*r, &consts);
+                }
+                let folded = match (*lhs, *rhs) {
+                    (OptOperand::Const { value, size }, None) => {
+                        eval_const_alu(*opcode, dst.size(), value, size, None)
+                    }
+                    (
+                        OptOperand::Const {
+                            value: lv,
+                            size: ls,
+                        },
+                        Some(OptOperand::Const {
+                            value: rv,
+                            size: rs,
+                        }),
+                    ) => eval_const_alu(*opcode, dst.size(), lv, ls, Some((rv, rs))),
+                    _ => None,
+                };
+                if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                    if let Some(val) = folded {
+                        consts.insert((offset, size), val);
+                        *opcode = PcodeOp::Copy;
+                        *lhs = OptOperand::Const { value: val, size };
+                        *rhs = None;
+                    }
+                } else if let Some(val) = folded {
+                    *opcode = PcodeOp::Copy;
+                    *lhs = OptOperand::Const {
+                        value: val,
+                        size: dst.size(),
+                    };
+                    *rhs = None;
+                }
+            }
+            OptOp::SubPiece {
+                dst,
+                src,
+                byte_offset,
+            } => {
+                *src = subst(*src, &consts);
+                if let OptOperand::Const { value, size } = *src {
+                    let shift = u32::from(*byte_offset) * 8;
+                    let val = if shift >= 64 {
+                        0
+                    } else {
+                        ((value & width_mask(size)) >> shift) & width_mask(dst.size())
+                    };
+                    let d = *dst;
+                    *op = OptOp::Alu {
+                        op: PcodeOp::Copy,
+                        dst: d,
+                        lhs: OptOperand::Const {
+                            value: val,
+                            size: d.size(),
+                        },
+                        rhs: None,
+                    };
+                    if let OptDest::Unique { offset, size: dsz } = d {
+                        kill_unique(offset, dsz, &mut consts);
+                        consts.insert((offset, dsz), val);
+                    }
+                } else if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::LoadRam { dst, addr } | OptOp::LoadSpace { dst, addr, .. } => {
+                *addr = subst(*addr, &consts);
+                if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::LoadRamPair {
+                addr,
+                dst_lo,
+                dst_hi,
+            } => {
+                *addr = subst(*addr, &consts);
+                for d in [*dst_lo, *dst_hi] {
+                    if let OptDest::Unique { offset, size } = d {
+                        kill_unique(offset, size, &mut consts);
+                    }
+                }
+            }
+            OptOp::StoreRam { addr, val } | OptOp::StoreSpace { addr, val, .. } => {
+                *addr = subst(*addr, &consts);
+                *val = subst(*val, &consts);
+            }
+            OptOp::StoreRamPair { addr, lo, hi } => {
+                *addr = subst(*addr, &consts);
+                *lo = subst(*lo, &consts);
+                *hi = subst(*hi, &consts);
+            }
+            OptOp::StoreRamQuad { addr, words } => {
+                *addr = subst(*addr, &consts);
+                for w in words {
+                    *w = subst(*w, &consts);
+                }
+            }
+            OptOp::ZeroCacheLine { addr } | OptOp::StoreRamSpan { addr, .. } => {
+                *addr = subst(*addr, &consts);
+            }
+            OptOp::CBranch { cond, .. } => {
+                *cond = subst(*cond, &consts);
+            }
+            OptOp::BranchInd { target } => {
+                *target = subst(*target, &consts);
+            }
+            OptOp::ArmBranchInd { target, tmode, .. } => {
+                *target = subst(*target, &consts);
+                *tmode = subst(*tmode, &consts);
+            }
+            OptOp::UDiv128 {
+                dst_q,
+                dst_r,
+                lo,
+                hi,
+                div,
+            }
+            | OptOp::SDiv128 {
+                dst_q,
+                dst_r,
+                lo,
+                hi,
+                div,
+            } => {
+                *lo = subst(*lo, &consts);
+                *hi = subst(*hi, &consts);
+                *div = subst(*div, &consts);
+                for d in [*dst_q, *dst_r] {
+                    if let OptDest::Unique { offset, size } = d {
+                        kill_unique(offset, size, &mut consts);
+                    }
+                }
+            }
+            OptOp::BailIfNonZero { cond } => {
+                *cond = subst(*cond, &consts);
+            }
+            OptOp::DivRem { dst, lhs, rhs, .. } | OptOp::UMulHi { dst, lhs, rhs } => {
+                *lhs = subst(*lhs, &consts);
+                *rhs = subst(*rhs, &consts);
+                if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::Float { dst, lhs, rhs, .. } => {
+                *lhs = subst(*lhs, &consts);
+                if let Some(r) = rhs {
+                    *r = subst(*r, &consts);
+                }
+                if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::Branch { .. } => {}
+        }
+    }
+}
+
+/// Collects architectural register slices written before the last potentially faulting op inside
+/// a single instruction, so backends can roll them back atomically on fault or bailout.
+pub(crate) fn collect_undo_slots(
+    ops: &[OptOp],
+    has_intra_branch: bool,
+    min_regs: &mut usize,
+) -> Result<Vec<UndoSlot>, &'static str> {
+    let last_fault = ops.iter().rposition(|op| {
+        matches!(
+            op,
+            OptOp::LoadRam { .. }
+                | OptOp::LoadRamPair { .. }
+                | OptOp::StoreRam { .. }
+                | OptOp::LoadSpace { .. }
+                | OptOp::StoreSpace { .. }
+                | OptOp::StoreRamPair { .. }
+                | OptOp::StoreRamQuad { .. }
+                | OptOp::StoreRamSpan { .. }
+                | OptOp::ZeroCacheLine { .. }
+                | OptOp::DivRem { .. }
+                | OptOp::UDiv128 { .. }
+                | OptOp::SDiv128 { .. }
+                | OptOp::BailIfNonZero { .. }
+        ) || matches!(*op, OptOp::Float { op: fop, .. } if crate::tier2_float::float_may_bail(fop))
+    });
+    let Some(limit) = last_fault else {
+        return Ok(Vec::new());
+    };
+    let mut slots: Vec<UndoSlot> = Vec::new();
+    let _has_intra = has_intra_branch;
+    for op in &ops[..limit] {
+        let dests: [Option<OptDest>; 2] = match *op {
+            OptOp::Alu { dst, .. }
+            | OptOp::SubPiece { dst, .. }
+            | OptOp::LoadRam { dst, .. }
+            | OptOp::LoadSpace { dst, .. }
+            | OptOp::DivRem { dst, .. }
+            | OptOp::UMulHi { dst, .. }
+            | OptOp::Float { dst, .. } => [Some(dst), None],
+            OptOp::LoadRamPair { dst_lo, dst_hi, .. } => [Some(dst_lo), Some(dst_hi)],
+            OptOp::UDiv128 { dst_q, dst_r, .. } | OptOp::SDiv128 { dst_q, dst_r, .. } => {
+                [Some(dst_q), Some(dst_r)]
+            }
+            _ => [None, None],
+        };
+        for dest in dests.into_iter().flatten() {
+            if let OptDest::Reg { offset, size } = dest
+                && !slots
+                    .iter()
+                    .any(|s| s.reg_offset == offset && s.size == size)
+            {
+                if slots.len() >= MAX_UNDO_SLOTS {
+                    return crate::direct_ram::span_coalesce::collect_undo_slots_qword(
+                        &ops[..limit],
+                        min_regs,
+                    );
+                }
+                slots.push(UndoSlot {
+                    reg_offset: offset,
+                    size,
+                });
+            }
+        }
+    }
+    // Collapse bursts of narrow sub-qword undo entries (e.g. `ld1`/`ld4` byte lanes) into aligned
+    // 8-byte snapshots so backends avoid saving/restoring up to 16 separate byte slots.
+    if slots.len() >= 4 && slots.iter().any(|s| s.size < 4) {
+        let mut qwords = slots
+            .iter()
+            .map(|s| s.reg_offset >> 3)
+            .collect::<Vec<u32>>();
+        qwords.sort_unstable();
+        qwords.dedup();
+        if qwords.len() * 2 <= slots.len() {
+            return crate::direct_ram::span_coalesce::collect_undo_slots_qword(
+                &ops[..limit],
+                min_regs,
+            );
+        }
+    }
+    Ok(slots)
+}
+
+/// Returns `Some(guard_idx)` when `ops` contains strictly one branch op, at `guard_idx`, and it
+/// is a conditional skip to instruction end (`CBranch { target: IntraOp(ops.len()), .. }`) —
+/// e.g. ARM predicated instructions (`strlt`, `ldrgt`, `moveq`) and x86 `cmovcc`.
+#[must_use]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) fn single_guard_skip_idx(ops: &[OptOp]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for (idx, op) in ops.iter().enumerate() {
+        match *op {
+            OptOp::CBranch {
+                target: BranchTarget::IntraOp(t),
+                ..
+            } if t == ops.len() && found.is_none() => found = Some(idx),
+            OptOp::Branch { .. }
+            | OptOp::CBranch { .. }
+            | OptOp::BranchInd { .. }
+            | OptOp::ArmBranchInd { .. } => return None,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Returns `true` if `ops` contains any forward intra-instruction branch.
+#[must_use]
+pub(crate) fn is_inst_intra_branch(ops: &[OptOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            OptOp::Branch {
+                target: BranchTarget::IntraOp(_),
+            } | OptOp::CBranch {
+                target: BranchTarget::IntraOp(_),
+                ..
+            }
+        )
+    })
+}
+
+pub(crate) use crate::pcode_liveness::eliminate_dead_stores;
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) use crate::pcode_liveness::{compute_deferrable_ops, compute_local_dead_in};

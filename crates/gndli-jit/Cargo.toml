@@ -1,0 +1,37 @@
+[package]
+name = "gndli-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 3 multi-tier JIT runtime (native copy-and-patch, Cranelift, and Wasm JIT)."
+
+[lints]
+workspace = true
+
+[features]
+default = ["cit-runtime", "cranelift"]
+cit-runtime = ["dep:cit"]
+cranelift = [
+    "cit-runtime",
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-native",
+]
+
+[dependencies]
+cit = { workspace = true, optional = true }
+thiserror.workspace = true
+gndli-core.workspace = true
+gndli-sleigh.workspace = true
+gndli-lift.workspace = true
+gndli-emu.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }

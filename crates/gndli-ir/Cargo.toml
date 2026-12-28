@@ -1,0 +1,32 @@
+[package]
+name = "gndli-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 2 Mid-IR SSA, memory heritage, type solver, and bounded e-graph."
+
+[lints]
+workspace = true
+
+[features]
+default = ["egraph"]
+egraph = ["dep:egg"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-lift.workspace = true
+gndli-sleigh.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+egg = { workspace = true, optional = true }
+
+[dev-dependencies]
+gndli-loader.workspace = true
+serde_json.workspace = true

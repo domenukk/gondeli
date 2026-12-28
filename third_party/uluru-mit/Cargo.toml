@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "uluru"
+version = "3.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["The Gondeli Contributors"]
+license = "MIT OR Apache-2.0"
+description = "Clean-room, safe, no_std fixed-capacity LRU cache compatible with the uluru 3.1.0 public API"
+readme = "README.md"
+publish = false
+keywords = ["cache", "lru", "no-std"]
+categories = ["data-structures", "no-std", "no-std::no-alloc"]
+include = [
+    "src/**/*",
+    "Cargo.toml",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md",
+]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

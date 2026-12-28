@@ -1,0 +1,57 @@
+[package]
+name = "gndli-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 5 compact MCP v2 server, source overlay, and autonomous analysis agents."
+
+[lints]
+workspace = true
+
+[features]
+default = ["bundled-specs"]
+# Compiled-in Apache-2.0 Tier-1 Ghidra SLEIGH specs (`gndli-specs`) used as the zero-I/O
+# fallback when no `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or XDG specs directory is available.
+bundled-specs = ["dep:gndli-specs"]
+polyglot = ["gndli-loader/polyglot"]
+vcs-jj = ["dep:jj-lib", "dep:redb", "dep:toml", "dep:uuid"]
+dynamic-plugins = ["gndli-sys/dynamic-plugins"]
+lua = ["dep:gndli-lua"]
+lua-jit = ["lua", "gndli-lua/jit"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-loader.workspace = true
+gndli-sleigh.workspace = true
+gndli-specs = { workspace = true, optional = true }
+gndli-lift.workspace = true
+gndli-ir.workspace = true
+gndli-decomp.workspace = true
+gndli-emu.workspace = true
+gndli-jit = { workspace = true, features = ["cit-runtime", "cranelift"] }
+gndli-sys.workspace = true
+gndli-query.workspace = true
+gndli-lua = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+postcard.workspace = true
+tracing.workspace = true
+md-tmpl.workspace = true
+llm-tool.workspace = true
+schemars.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+llm-tool-mcp.workspace = true
+tokio.workspace = true
+jj-lib = { workspace = true, optional = true }
+redb = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true, features = ["v7", "serde", "std"] }

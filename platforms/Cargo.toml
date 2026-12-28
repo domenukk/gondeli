@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+authors = ["The Gondeli Contributors"]
+
+[workspace.dependencies]
+gndli-plat-sdk = { path = "crates/gndli-plat-sdk", version = "0.1.0-dev" }
+gndli-plat-loaders = { path = "crates/gndli-plat-loaders", version = "0.1.0-dev" }
+gndli-plat-chip8 = { path = "crates/gndli-plat-chip8", version = "0.1.0-dev" }
+gndli-plat-mos6502 = { path = "crates/gndli-plat-mos6502", version = "0.1.0-dev" }
+gndli-plat-sm83 = { path = "crates/gndli-plat-sm83", version = "0.1.0-dev" }
+gndli-plat-z80 = { path = "crates/gndli-plat-z80", version = "0.1.0-dev" }
+gndli-plat-arm7 = { path = "crates/gndli-plat-arm7", version = "0.1.0-dev" }
+gndli-plat-registry = { path = "crates/gndli-plat-registry", version = "0.1.0-dev" }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+thiserror = { version = "2", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+print_stderr = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

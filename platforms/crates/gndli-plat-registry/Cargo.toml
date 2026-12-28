@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "gndli-plat-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified 38-platform catalog, ROM detection facade, and honest machine factory for Gondeli."
+
+[dependencies]
+gndli-plat-arm7.workspace = true
+gndli-plat-chip8.workspace = true
+gndli-plat-loaders.workspace = true
+gndli-plat-mos6502.workspace = true
+gndli-plat-sdk.workspace = true
+gndli-plat-sm83.workspace = true
+gndli-plat-z80.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,135 @@
+[workspace]
+resolver = "2"
+exclude = ["fuzz", "platforms"]
+members = [
+    # Layer 0 — Core & Loading
+    "crates/gndli-core",
+    "crates/gndli-loader",
+    # Layer 1 — ISA & Lifting
+    "crates/gndli-specs",
+    "crates/gndli-sleigh",
+    "crates/gndli-lift",
+    # Layer 2 — IR & Decompilation
+    "crates/gndli-ir",
+    "crates/gndli-decomp",
+    # Layer 3 — Execution, JIT & System Emulation
+    "crates/gndli-emu",
+    "crates/gndli-jit",
+    "crates/gndli-sys",
+    # Layer 4 — Query & Verification
+    "crates/gndli-query",
+    "crates/gndli-lua",
+    # Layer 5 — Agent Platform & Thin Interfaces
+    "crates/gndli-agent",
+    "crates/gndli-cli",
+    "crates/gndli-web",
+    "crates/gndli-ffi",
+    "crates/gndli-sandbox-launch",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+authors = ["The Gondeli Contributors"]
+repository = "https://github.com/domenukk/gondeli"
+keywords = ["binary-analysis", "decompiler", "sleigh", "emulator", "jit"]
+categories = ["development-tools::debugging", "emulators", "compilers"]
+
+[workspace.dependencies]
+gndli-core = { path = "crates/gndli-core", version = "0.1.0-dev" }
+gndli-loader = { path = "crates/gndli-loader", version = "0.1.0-dev" }
+gndli-sleigh = { path = "crates/gndli-sleigh", version = "0.1.0-dev" }
+gndli-specs = { path = "crates/gndli-specs", version = "0.1.0-dev" }
+gndli-lift = { path = "crates/gndli-lift", version = "0.1.0-dev" }
+gndli-ir = { path = "crates/gndli-ir", version = "0.1.0-dev" }
+gndli-decomp = { path = "crates/gndli-decomp", version = "0.1.0-dev" }
+gndli-emu = { path = "crates/gndli-emu", version = "0.1.0-dev" }
+gndli-jit = { path = "crates/gndli-jit", version = "0.1.0-dev", default-features = false }
+gndli-sys = { path = "crates/gndli-sys", version = "0.1.0-dev" }
+gndli-query = { path = "crates/gndli-query", version = "0.1.0-dev" }
+gndli-lua = { path = "crates/gndli-lua", version = "0.1.0-dev", default-features = false }
+gndli-agent = { path = "crates/gndli-agent", version = "0.1.0-dev" }
+gndli-sandbox-launch = { path = "crates/gndli-sandbox-launch", version = "0.1.0-dev" }
+cit = "0.1.0"
+cit-lua = { version = "0.1.0", default-features = false }
+# Wave 1 shared permissive dependencies (MIT / Apache-2.0 / Zlib / CC0 / BSD / ISC)
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = { version = "2", default-features = false }
+blake3 = { version = "1", default-features = false }
+bitflags = { version = "2", features = ["serde"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+flate2 = "1"
+roxmltree = "0.21"
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
+gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
+wazabin-sleigh = "=0.1.15"
+# Wave 2 shared permissive dependencies (MIT / Apache-2.0 / Apache-2.0 WITH LLVM-exception)
+egg = { version = "0.11", features = ["deterministic"] }
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "0.138"
+cranelift-native = "0.138"
+rustc_apfloat = "0.2"
+# Wave 3 shared permissive dependencies (MIT / Apache-2.0 / ISC / 0BSD)
+gdbstub = { version = "0.7", default-features = false }
+libloading = "0.8"
+pdb = "0.8"
+# Wave v2-Apex shared permissive dependencies (MIT / Apache-2.0)
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+rustc-hash = { version = "2.1", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+cpp_demangle = { version = "0.4", default-features = false, features = ["alloc"] }
+rustc-demangle = "0.1"
+rayon = "1.10"
+# Wave 2 shared permissive dependencies (MIT / Apache-2.0 / BSD-3-Clause)
+jj-lib = { version = "0.47.1", default-features = false, features = ["git"] }
+redb = { version = "5.0.1", default-features = false, features = ["std"] }
+uuid = { version = "1.30.0", default-features = false }
+toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde"] }
+tracing = { version = "0.1", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+wasmparser = { version = "0.264", default-features = false }
+zip = { version = "9", default-features = false }
+ed25519-dalek = { version = "3", default-features = false }
+libc = { version = "0.2.192", default-features = false }
+# Wave 13 typed templates, MCP tool registry, and async MCP transport (MIT / Apache-2.0)
+md-tmpl = { version = "0.10.9", default-features = false, features = ["std", "serde", "macros"] }
+llm-tool = { version = "0.10.8", default-features = false, features = ["std"] }
+llm-tool-mcp = "0.10.8"
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "net", "macros", "sync"] }
+
+[patch.crates-io]
+wazabin-sleigh = { path = "third_party/wazabin-sleigh" }
+uluru = { path = "third_party/uluru-mit" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+print_stderr = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+strip = "symbols"
+codegen-units = 1

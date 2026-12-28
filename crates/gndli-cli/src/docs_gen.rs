@@ -1,0 +1,192 @@
+//! Deterministic CLI subcommand documentation generator and help strings supporting
+//! `GNDLI_UPDATE_CLI_DOCS=1`.
+
+use std::fmt::Write as _;
+
+use crate::args::ALL_SUBCOMMANDS;
+
+/// Return formatted help text for the CLI or a specific subcommand.
+#[must_use]
+pub fn usage(topic: Option<&str>) -> &'static str {
+    match topic {
+        Some("info") => {
+            "Usage: gndli info <binary> [--base HEX] [--arch NAME] [--scan-pattern PAT]... [--json]\n"
+        }
+        Some("load") => {
+            "Usage: gndli load <binary> [--wal PATH] [--base HEX] [--arch NAME] [--type-archive PATH] [--json]\n"
+        }
+        Some("disasm") => concat!(
+            "Usage: gndli disasm <binary> [--func NAME|ADDR] [--arch NAME] [--count N] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--json]\n",
+            "       gndli disasm --arch NAME|LANG_ID (--hex HEX | --stdin) [--addr HEX] [--count N] [--syntax sleigh|intel|att] [--mode arm|thumb|16|32|64|le|be] [--detail] [--pcode] [--skip-data] [--sleigh-dir DIR] [--cache DIR] [--json]\n",
+        ),
+        Some("ir") => {
+            "Usage: gndli ir <binary> [--func NAME|ADDR|all] [--raw|--opt|--pcode] [--count N] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--json]\n"
+        }
+        Some("decompile") => {
+            "Usage: gndli decompile <binary> [--func NAME|ADDR|all] [--format c|rs|json|export-c|export-rs] [--static-stdlib-mode keep|extern|idiomatic] [--out DIR] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--type-archive PATH] [--prefix P]\n"
+        }
+        Some("emu") => concat!(
+            "Usage: gndli emu <binary> [--entry HEX] [--max-insns N] [--jit] [--gdb HOST:PORT]\n",
+            "         [--strace[=raw|decode|summary]] [--trace-blocks] [--drcov PATH] [--jit-stats] [--jit-debug]\n",
+            "         [--record-ttd] [--taint] [--taint-reg REG]... [--taint-sink-reg REG]...\n",
+            "         [--sanitize asan|msan|mte|scs|tsan|ubsan|lsan[,...]]\n",
+            "         [--alloc-mode native|redzone|guard|guard-underflow] [--deep-alloc-detect] [--alloc-fn SPEC]...\n",
+            "         [--ubsan-align] [--ubsan-trap]\n",
+            "         [--ltrace] [--frontiers] [--dump-blocks]\n",
+            "         [--attack none|rowhammer|weakmem|glitch|ct|spectre|dma-toctou|stale-iotlb|revizor]\n",
+            "         [--env KEY=VAL]... [--lua-script PATH | --lua-path PATH] [--lua-fuel N]\n",
+            "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json] [-- ARGS...]\n",
+        ),
+        Some("sys") => concat!(
+            "Usage: gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit] [--gdb HOST:PORT]\n",
+            "         [--el2] [--smp N] [--exec-mode el1|el2] [--kernel PATH] [--initrd PATH] [--cmdline STR] [--dtb PATH]\n",
+            "         [--plugin PATH[@HEX_ADDR]]... [--workbench-ws HOST:PORT]\n",
+            "         [--interactive] [--display WxH] [--simplefb]\n",
+            "         [--attack none|glitch|rowhammer|weakmem|spectre|dma-toctou|stale-iotlb|revizor]\n",
+            "         [--lua-script PATH | --lua-path PATH] [--lua-fuel N]\n",
+            "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
+            "Boards: aarch64_virt, aarch64_virt_el2, arm_virt, riscv64_virt, cortex_m33_tz, dual_chip_soc, x86_64_pc\n",
+        ),
+        Some("world") => crate::args_world::WORLD_USAGE,
+        Some("query") => concat!(
+            "Usage: gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay] | --taint-concolic [--target-addr HEX] | --fleet DIR [--expr E | --cwe-scan]) [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3|--bitwuzla] [--secure] [--json]\n",
+            "  --promote-f3      Promote --cwe-scan findings from F1 to F2/F3 using PltStubHandler + SinkOracle\n",
+            "  --taint-concolic  Run taint-guided concolic exploration with LUT auto-concretization\n",
+            "  --fleet DIR       Query a persisted read-only FleetIndex directory (<binary> is omitted)\n",
+            "  --format          Output format: text, json, or sarif (SARIF 2.1.0 requires --cwe-scan)\n",
+            "  --z3              Use external z3 SMT solver for --symbex-target/--taint-concolic or --cwe-scan --promote-f3 (plain static GNDQL/CWE queries do not invoke SMT)\n",
+        ),
+        Some("verify") => {
+            "Usage: gndli verify <binary> [--rungs f0,f1] [--func NAME|ADDR] [--candidate NAME|ADDR] [--z3] [--recomp [--profile faithful|c11|rust2024] [--unverified-source]] [--sleigh-dir DIR] [--cache DIR] [--secure] [--no-decompile] [--json]\n"
+        }
+        Some("diff") => {
+            "Usage: gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--secure] [--json]\n"
+        }
+        Some("unpack") => "Usage: gndli unpack <input> --out <output> [--secure] [--json]\n",
+        Some("patch") => concat!(
+            "Usage: gndli patch <input> [--out <output>] (--at HEX (--hex HEX | --asm \"...\" | --nop-len N | --detour HEX) | --apply PATCH | --inject NAME (--hex HEX | --payload-file PATH) [--perms r|rw|rx|rwx] | --caves)\n",
+            "         [--bps-out PATH] [--ips-out PATH] [--patch-mode in-place|grow-segment] [--file-offset] [--fat-slice IDX]\n",
+            "         [--dry-run] [--expected-blake3 HEX] [--backup] [--verify] [--min-len N] [--arch NAME] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
+        ),
+        Some("asm") => {
+            "Usage: gndli asm --arch <NAME|LANG_ID> [--addr HEX] [--file PATH|-] [--format hex|raw|c|py|json] [--sleigh-asm[=BOOL]] [--verify[=BOOL]] [--sleigh-dir DIR] [--cache DIR] [\"<insn>\"] [--secure] [--json]\n"
+        }
+        Some("fuzz") => {
+            "Usage: gndli fuzz <binary> [--engine builtin|libafl] [--entry HEX] [--at HEX] [--run-until HEX] [--from-snapshot FILE] [--stop-at HEX] [--input-at HEX] [--input-len-reg REG] [--input-max-len N] [--max-iters N] [--max-insns N] [--seed N] [--jit] [--no-calibration] [--no-cmplog] [--colorization] [--no-tokens] [--no-splice] [--power-schedule fast|explore|exploit] [--stop-on-crash] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
+        }
+        Some("rehost") => {
+            "Usage: gndli rehost <binary> [--board aarch64_virt|aarch64_virt_el2|arm_virt|riscv64_virt|cortex_m33_tz|dual_chip_soc|x86_64_pc] [--profile FILE] [--load-addr HEX] [--entry HEX] [--uart-base HEX] [--max-rounds N] [--steps-per-round N] [--target-output STR] [--out PATH] [--profile-format json|toml] [--fuzz-config-out PATH] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
+        }
+        Some("serve") => {
+            "Usage: gndli serve <mcp|collab|web|daemon> [ARGS...]\n  Note: `gndli serve mcp` defaults to --profile v2 (16 compact tools); `gndli mcp` defaults to --profile full (31 tools).\n"
+        }
+        Some("project") => concat!(
+            "Usage: gndli project <info|source-mount|source-list|source-unmount|source-audit|check-docs|annotate|vcs|index|check> [ARGS...]\n",
+            "  info <binary> [--base HEX] [--arch NAME] [--json]\n",
+            "  source-mount <binary> --root DIR [--id ID] [--role ROLE] [--license LIC] [--path-remap FROM=TO]... [--project DIR] [--json]\n",
+            "  source-list --project DIR [--exclude-source-role ROLE]... [--json]\n",
+            "  source-unmount --project DIR --id ID [--json]\n",
+            "  source-audit <binary> --root DIR [--func FN] [--path-remap FROM=TO]... [--exclude-source-role ROLE] [--r8-mapping PATH] [--supply-chain PATH] [--sleigh-dir DIR] [--cache DIR] [--json]\n",
+            "  check-docs [--path docs/CLI.md] [--update] [--secure] [--json]\n",
+        ),
+        Some("mcp") => {
+            "Usage: gndli mcp [--profile v2|full|ghidra-compat] [--tools core,static,decomp,dynamic,query,patch,agents] [--max-bytes N] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--secure] [--no-decompile]\n"
+        }
+        Some("collab") => {
+            "Usage: gndli collab [--bind 127.0.0.1:8765] [--max-clients 32] [--project DIR] [--token SECRET] [--allow-origin ORIGIN]... [--require-origin] [--allow-non-loopback] [--max-payload BYTES] [--rate-limit-per-sec N] [--secure] [--json]\n"
+        }
+        Some("web") => {
+            "Usage: gndli web [--bind 127.0.0.1:8080] [--static-dir crates/gndli-web/web] [--wasm PATH] [--isa-dir DIR] [--isa-cache-dir DIR] [--kernels-dir DIR] [--allow-non-loopback] [--no-decompile] [--secure] [--json]\n"
+        }
+        Some("debug") => {
+            "Usage: gndli debug rca <binary> [--crash-addr HEX] [--entry HEX] [--max-insns N] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
+        }
+        Some("spec") => concat!(
+            "Usage: gndli spec <validate|check-frozen|render> <model.json> [--probe PROBE.json] [--base BASE.json] [--out PATH] [--secure] [--json]\n",
+            "       gndli spec install <src-dir> [--dest DIR] [--expected-blake3 HEX] [--json]\n",
+            "       gndli spec install-bins [--dest DIR] [--mode symlink|hardlink|copy] [--force] [--dry-run] [--json]\n",
+        ),
+        Some("objdump") => concat!(
+            "Usage: gndli objdump [-d|-D|--disassemble[=SYM]] [-f] [-h] [-p] [-s] [-t] [-T] [-r] [-C] [-S] [-x] [-w] [-z] [--no-show-raw-insn] [--prefix-addresses]\n",
+            "         [-j SEC|--section=SEC]... [-M intel|att|sleigh] [-b binary -m ARCH] [--adjust-vma=HEX] [--start-address HEX] [--stop-address HEX] [--max-insns N] [--rust]\n",
+            "         [--sleigh-dir DIR] [--cache DIR] <binary>...\n",
+        ),
+        _ => concat!(
+            "gndli — Gondeli reverse-engineering CLI\n\n",
+            "Usage:\n  gndli [OPTIONS] <COMMAND> [ARGS]\n\n",
+            "Global options:\n",
+            "  -h, --help             Show help text\n",
+            "  -V, --version          Show version\n",
+            "      --json                Emit structured JSON output\n",
+            "      --format FMT          Global output format (table|json|jsonl|sarif)\n",
+            "      --secure[=BOOL]       Enable fail-closed sandbox mode (true|false)\n",
+            "      --secure-os[=BOOL]    Re-exec inside Linux bubblewrap (bwrap) namespace sandbox (implies --secure)\n",
+            "      --no-decompile[=BOOL] Forbid C/Rust decompilation and export (monotonic; allows disasm/ir/pcode)\n\n",
+            "Commands:\n",
+            "  info       Inspect binary format, architecture, counts, and byte patterns\n",
+            "  load       Load a binary into ProgramDb (optional WAL)\n",
+            "  disasm     Disassemble instructions (binary or standalone Capstone-style --hex/--stdin)\n",
+            "  ir         Emit raw/optimized Mid-IR or flat SLEIGH P-Code\n",
+            "  decompile  Decompile to C11, Rust, JSON, export-c, or export-rs\n",
+            "  emu        Run user-mode emulation (--jit, --gdb, --drcov, --sanitize)\n",
+            "  sys        Boot a full-system board preset (--el2, --smp, --kernel, --jit, --gdb)\n",
+            "  world      Run, inspect, or serve a multi-machine deterministic world\n",
+            "  query      Run a GNDQL query or built-in CWE scan (--format sarif)\n",
+            "  verify     Evaluate fidelity verification rungs\n",
+            "  diff       Deterministically diff two binaries\n",
+            "  unpack     Unpack a UPX (NRV2B/2D/2E) binary via pure-Rust loader\n",
+            "  patch      Patch a binary on disk, emit BPS1 deltas, or find code caves\n",
+            "  asm        Assemble instructions via two-tier MiniAssembler / SleighAssembler\n",
+            "  fuzz       Run deterministic coverage-guided fuzzing (builtin or libafl)\n",
+            "  rehost     Run autonomous iterative firmware rehosting or replay a saved profile\n",
+            "  serve      Run mcp (default v2 profile), collab, or web server\n",
+            "  project    Inspect project metadata or external SourceMount overlays\n",
+            "  mcp        Serve stdio MCP v2 JSON-RPC (default full profile)\n",
+            "  collab     Run the RFC 6455 loopback WebSocket relay\n",
+            "  web        Run the loopback static web workbench server\n",
+            "  debug      Run deterministic crash root-cause analysis (`debug rca`)\n",
+            "  spec       Validate, render, or install SLEIGH specs and multi-call `gndli-*` links\n",
+            "  objdump    Drop-in GNU objdump-compatible disassembler and binary inspector\n\n",
+            "Environment:\n",
+            "  GONDELI_SLEIGH_DIR      Directory containing SLEIGH processor specs\n",
+            "  GONDELI_GHIDRA_SLA_DIR  Fallback Ghidra Processors SLEIGH directory\n",
+            "  XDG_DATA_HOME           Optional base for offline $XDG_DATA_HOME/gndli/specs (skipped in --secure)\n",
+            "  GNDLI_COLLAB_TOKEN   Optional shared bearer token for `gndli collab` (used if --token omitted)\n",
+            "  GNDLI_WORLD_TOKEN    Optional shared bearer token for `gndli world serve` (used if --token omitted)\n",
+            "  RUST_LOG             Optional tracing filter emitted strictly to stderr (default: warn)\n",
+        ),
+    }
+}
+
+/// Render a canonical markdown appendix section covering any subcommand missing from `existing`.
+#[must_use]
+pub fn missing_subcommand_sections(existing: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for &sub in ALL_SUBCOMMANDS {
+        let heading = format!("### `{sub}`");
+        if !existing.contains(&heading) {
+            let mut block = String::new();
+            let _w1 = writeln!(block, "\n### `{sub}`\n");
+            let _w2 = writeln!(block, "```text\n{}```", usage(Some(sub)));
+            out.push((sub, block));
+        }
+    }
+    out
+}
+
+/// Synchronize `existing` `docs/CLI.md` content by appending any missing `ALL_SUBCOMMANDS`
+/// heading blocks deterministically (returns `(updated_text, added_count)`).
+#[must_use]
+pub fn sync_cli_docs(existing: &str) -> (String, usize) {
+    let missing = missing_subcommand_sections(existing);
+    if missing.is_empty() {
+        return (existing.to_string(), 0);
+    }
+    let mut out = existing.trim_end().to_string();
+    let count = missing.len();
+    for (_sub, block) in missing {
+        out.push_str(&block);
+    }
+    out.push('\n');
+    (out, count)
+}

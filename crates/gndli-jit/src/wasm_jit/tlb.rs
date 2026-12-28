@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Direct-mapped 256-entry (`4 KiB`) linear-memory software TLB for Wasm-in-Wasm JIT modules.
+
+#![cfg(feature = "cit-runtime")]
+
+use cit::wasm::{BlockType, Instruction, mem_arg_unaligned};
+
+use super::emit::{
+    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A, LOC_VAL,
+};
+use super::wasm_ctx_off;
+
+/// Number of slots in the direct-mapped Wasm inline software TLB (`256`, power of two).
+pub const WASM_TLB_ENTRIES: usize = 256;
+
+/// Bitmask mapping a guest virtual page number (`addr >> 12`) to a slot index (`255`).
+pub const WASM_TLB_MASK: u64 = 255;
+
+/// Byte size of a single [`WasmTlbEntry`] (`16` bytes).
+pub const WASM_TLB_ENTRY_SIZE: usize = 16;
+
+/// Total byte size of the full `[WasmTlbEntry; 256]` table (`4096` bytes).
+pub const WASM_TLB_BYTES: usize = 4096;
+
+/// Permission bit allowing inline TLB-accelerated guest reads.
+pub const WASM_TLB_PERM_READ: u32 = 1 << 0;
+
+/// Permission bit allowing inline TLB-accelerated guest writes.
+pub const WASM_TLB_PERM_WRITE: u32 = 1 << 1;
+
+const MAX_VALID_VPN: u64 = u64::MAX >> 12;
+const PAGE_SIZE: u32 = 4096;
+const PAGE_OFFSET_MASK: i32 = 0xfff;
+const TAG_VPN_OFF: u64 = 0;
+const HOST_DELTA_OFF: u64 = 8;
+const PERM_FLAGS_OFF: u64 = 12;
+
+/// One direct-mapped `4 KiB` guest page slot stored in shared Wasm linear memory.
+///
+/// The host packs `[WasmTlbEntry; 256]` at `wasm_ctx_off::TLB_BASE` (or passes `0` to disable the
+/// inline TLB). Valid entries encode `tag_vpn = (vpn << 1) | 1` so an all-zero slot is always a
+/// miss even for guest VPN `0`.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WasmTlbEntry {
+    /// Encoded valid tag `(vpn << 1) | 1`, or `0` when invalid.
+    pub tag_vpn: u64,
+    /// Wrapping offset `host_page_base.wrapping_sub((vpn << 12) as u32)` added to `addr as u32`.
+    pub host_delta: u32,
+    /// Permission bitmask combining [`WASM_TLB_PERM_READ`] and [`WASM_TLB_PERM_WRITE`].
+    pub perm_flags: u32,
+}
+
+impl WasmTlbEntry {
+    /// All-zero sentinel representing an empty/invalid TLB slot.
+    pub const INVALID: Self = Self {
+        tag_vpn: 0,
+        host_delta: 0,
+        perm_flags: 0,
+    };
+
+    /// Encodes a guest virtual page number into a valid `tag_vpn`, returning `0` if `vpn` exceeds
+    /// the 52-bit range `u64::MAX >> 12`.
+    #[inline]
+    #[must_use]
+    pub const fn make_tag(vpn: u64) -> u64 {
+        if vpn > MAX_VALID_VPN {
+            0
+        } else {
+            (vpn << 1) | 1
+        }
+    }
+
+    /// Returns the direct-mapped slot index (`0..256`) for `vpn`.
+    #[inline]
+    #[must_use]
+    pub const fn slot_index(vpn: u64) -> usize {
+        (vpn & WASM_TLB_MASK) as usize
+    }
+
+    /// Builds a `perm_flags` bitmask from `readable` and `writable` booleans.
+    #[inline]
+    #[must_use]
+    pub const fn perm_flags_from_rw(readable: bool, writable: bool) -> u32 {
+        let r = if readable { WASM_TLB_PERM_READ } else { 0 };
+        let w = if writable { WASM_TLB_PERM_WRITE } else { 0 };
+        r | w
+    }
+
+    /// Constructs a TLB entry mapping guest page `vpn` to linear-memory address `host_page_base`.
+    ///
+    /// Returns [`Self::INVALID`] when `vpn > u64::MAX >> 12`, when `host_page_base + 4096`
+    /// overflows `u32`, or when neither [`WASM_TLB_PERM_READ`] nor [`WASM_TLB_PERM_WRITE`] is set.
+    #[inline]
+    #[must_use]
+    pub const fn from_page(vpn: u64, host_page_base: u32, perm_flags: u32) -> Self {
+        let perms = perm_flags & (WASM_TLB_PERM_READ | WASM_TLB_PERM_WRITE);
+        if vpn > MAX_VALID_VPN || host_page_base.checked_add(PAGE_SIZE).is_none() || perms == 0 {
+            return Self::INVALID;
+        }
+        Self {
+            tag_vpn: Self::make_tag(vpn),
+            host_delta: host_page_base.wrapping_sub((vpn << 12) as u32),
+            perm_flags: perms,
+        }
+    }
+}
+
+/// Loads `LOC_TLB_BASE = i32.load(ctx_base + TLB_BASE)` once at function entry.
+pub(super) fn emit_load_tlb_base(state: &mut EmitState) {
+    state.insn(&Instruction::LocalGet(LOC_CTX_BASE));
+    state.insn(&Instruction::I32Load(mem_arg_unaligned(
+        wasm_ctx_off::TLB_BASE,
+    )));
+    state.insn(&Instruction::LocalSet(LOC_TLB_BASE));
+}
+
+/// Emits an inline TLB-accelerated `size`-byte (`1 | 2 | 4 | 8`) load from `LOC_ADDR`, storing
+/// the loaded value into `LOC_TMP_A` on hit or invoking `emit_slow` on miss.
+pub(super) fn emit_load_ram_tlb<F>(state: &mut EmitState, size: u8, emit_slow: F)
+where
+    F: FnOnce(&mut EmitState),
+{
+    emit_tlb_guard_and_hit(
+        state,
+        size,
+        WASM_TLB_PERM_READ,
+        |s| {
+            emit_effective_addr(s);
+            let arg = mem_arg_unaligned(0);
+            match size {
+                1 => s.insn(&Instruction::I64Load8U(arg)),
+                2 => s.insn(&Instruction::I64Load16U(arg)),
+                4 => s.insn(&Instruction::I64Load32U(arg)),
+                _ => s.insn(&Instruction::I64Load(arg)),
+            }
+            s.insn(&Instruction::LocalSet(LOC_TMP_A));
+        },
+        emit_slow,
+    );
+}
+
+/// Emits an inline TLB-accelerated `size`-byte (`1 | 2 | 4 | 8`) store of `LOC_VAL` to
+/// `LOC_ADDR`, invoking `emit_slow` on miss (including read-only or code-cache pages).
+pub(super) fn emit_store_ram_tlb<F>(state: &mut EmitState, size: u8, emit_slow: F)
+where
+    F: FnOnce(&mut EmitState),
+{
+    emit_tlb_guard_and_hit(
+        state,
+        size,
+        WASM_TLB_PERM_WRITE,
+        |s| {
+            emit_effective_addr(s);
+            s.insn(&Instruction::LocalGet(LOC_VAL));
+            let arg = mem_arg_unaligned(0);
+            match size {
+                1 => s.insn(&Instruction::I64Store8(arg)),
+                2 => s.insn(&Instruction::I64Store16(arg)),
+                4 => s.insn(&Instruction::I64Store32(arg)),
+                _ => s.insn(&Instruction::I64Store(arg)),
+            }
+        },
+        emit_slow,
+    );
+}
+
+fn emit_effective_addr(state: &mut EmitState) {
+    state.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+    state.insn(&Instruction::I32Load(mem_arg_unaligned(HOST_DELTA_OFF)));
+    state.insn(&Instruction::LocalGet(LOC_ADDR));
+    state.insn(&Instruction::I32WrapI64);
+    state.insn(&Instruction::I32Add);
+}
+
+fn emit_tlb_guard_and_hit<H, M>(
+    state: &mut EmitState,
+    size: u8,
+    required_perm: u32,
+    emit_hit: H,
+    emit_slow: M,
+) where
+    H: FnOnce(&mut EmitState),
+    M: FnOnce(&mut EmitState),
+{
+    state.push_block(BlockType::Empty); // $done (depth 1 from inside $miss)
+    state.push_block(BlockType::Empty); // $miss (depth 0 from inside $miss)
+
+    // Bypass when TLB_BASE == 0.
+    state.insn(&Instruction::LocalGet(LOC_TLB_BASE));
+    state.insn(&Instruction::I32Eqz);
+    state.insn(&Instruction::BrIf(0));
+
+    // Reject cross-page accesses without overflow: miss when (addr & 0xfff) >_u (4096 - size).
+    if size > 1 {
+        let max_off = (PAGE_SIZE - u32::from(size)) as i32;
+        state.insn(&Instruction::LocalGet(LOC_ADDR));
+        state.insn(&Instruction::I32WrapI64);
+        state.insn(&Instruction::I32Const(PAGE_OFFSET_MASK));
+        state.insn(&Instruction::I32And);
+        state.insn(&Instruction::I32Const(max_off));
+        state.insn(&Instruction::I32GtU);
+        state.insn(&Instruction::BrIf(0));
+    }
+
+    // vpn = addr >> 12 (unsigned); stored in LOC_TMP_A.
+    state.insn(&Instruction::LocalGet(LOC_ADDR));
+    state.insn(&Instruction::I64Const(12));
+    state.insn(&Instruction::I64ShrU);
+    state.insn(&Instruction::LocalTee(LOC_TMP_A));
+
+    // slot = tlb_base + (((vpn & 255) as i32) << 4).
+    state.insn(&Instruction::I32WrapI64);
+    state.insn(&Instruction::I32Const(WASM_TLB_MASK as i32));
+    state.insn(&Instruction::I32And);
+    state.insn(&Instruction::I32Const(4));
+    state.insn(&Instruction::I32Shl);
+    state.insn(&Instruction::LocalGet(LOC_TLB_BASE));
+    state.insn(&Instruction::I32Add);
+    state.insn(&Instruction::LocalTee(LOC_TLB_SLOT));
+
+    // tag_vpn == (vpn << 1) | 1.
+    state.insn(&Instruction::I64Load(mem_arg_unaligned(TAG_VPN_OFF)));
+    state.insn(&Instruction::LocalGet(LOC_TMP_A));
+    state.insn(&Instruction::I64Const(1));
+    state.insn(&Instruction::I64Shl);
+    state.insn(&Instruction::I64Const(1));
+    state.insn(&Instruction::I64Or);
+    state.insn(&Instruction::I64Ne);
+    state.insn(&Instruction::BrIf(0));
+
+    // (perm_flags & required_perm) != 0.
+    state.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+    state.insn(&Instruction::I32Load(mem_arg_unaligned(PERM_FLAGS_OFF)));
+    state.insn(&Instruction::I32Const(required_perm as i32));
+    state.insn(&Instruction::I32And);
+    state.insn(&Instruction::I32Eqz);
+    state.insn(&Instruction::BrIf(0));
+
+    // Fast-path hit.
+    emit_hit(state);
+    state.insn(&Instruction::Br(1));
+
+    state.pop_end(); // end $miss
+    emit_slow(state);
+    state.pop_end(); // end $done
+}

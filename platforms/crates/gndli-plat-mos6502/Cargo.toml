@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "gndli-plat-mos6502"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room MOS 6502 CPU core and full NES, FDS, Atari 2600, and Atari 7800 emulators."
+
+[dependencies]
+gndli-plat-loaders.workspace = true
+gndli-plat-sdk.workspace = true
+
+[lints]
+workspace = true

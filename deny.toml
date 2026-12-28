@@ -1,0 +1,47 @@
+# Supply-chain, license, and dependency policy for Gondeli (`cargo-deny` 0.18+ / 0.22+).
+# Run `cargo deny check licenses bans sources` (or `just deny`).
+#
+# Strict clean-room OSS policy: only permissive licenses in `allow` are accepted.
+# Note: `cargo-deny` 0.18+ removed the legacy `copyleft = "deny"` key because every
+# license outside `allow` (including all strong and weak copyleft licenses) is now
+# denied by default.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "MIT-0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

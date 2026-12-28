@@ -1,0 +1,32 @@
+[package]
+name = "gndli-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 5 thin WebAssembly workbench interface."
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-loader.workspace = true
+gndli-sleigh.workspace = true
+gndli-lift.workspace = true
+gndli-ir.workspace = true
+gndli-decomp.workspace = true
+gndli-emu.workspace = true
+gndli-jit = { workspace = true, default-features = false, features = ["cit-runtime"] }
+gndli-sys = { workspace = true, default-features = false }
+gndli-query.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

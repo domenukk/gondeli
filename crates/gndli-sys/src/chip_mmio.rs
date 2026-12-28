@@ -1,0 +1,751 @@
+//! MMIO access capture state, [`CodeInjector`] bridge, and watchpoint-backed MMIO dispatch
+//! shared between [`crate::Chip`] execution and TTD record/replay.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gndli_core::{Address, FastSet};
+use gndli_emu::{CodeInjector, CpuState, EmuExit, NondetPayload, TtdSession};
+use gndli_sleigh::{DecodedInst, PcodeInst, PcodeOp};
+
+use crate::bus::{BusError, checked_end};
+use crate::chip::Chip;
+use crate::chip_ttd::MmioReplayCursor;
+use crate::error::{SysError, SysExit};
+use crate::periph::VirtioMmio;
+use crate::time::ChipId;
+use crate::trust::{AccessKind, BusTxn};
+
+#[derive(Default)]
+pub(crate) struct MmioCaptureState {
+    pub(crate) capturing: AtomicBool,
+    pub(crate) reads: Mutex<Vec<(Address, u32)>>,
+    pub(crate) writes: Mutex<Vec<(Address, u32)>>,
+}
+
+pub(crate) struct MmioBridgeInjector {
+    pub(crate) capture: Arc<MmioCaptureState>,
+    pub(crate) inner: Option<Box<dyn CodeInjector>>,
+}
+
+pub(crate) enum MmioDispatchMode<'a> {
+    Live,
+    Record(&'a mut TtdSession),
+    Replay(&'a MmioReplayCursor),
+}
+
+impl CodeInjector for MmioBridgeInjector {
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.capture.capturing.load(Ordering::Acquire)
+            || self.inner.as_deref().is_some_and(CodeInjector::is_active)
+    }
+
+    fn on_insn_start(&mut self, addr: Address, decoded: &DecodedInst, cpu: &CpuState) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_insn_start(addr, decoded, cpu);
+        }
+    }
+
+    fn on_edge(&mut self, from: Address, to: Address, is_indirect: bool) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_edge(from, to, is_indirect);
+        }
+    }
+
+    fn on_cmp(&mut self, addr: Address, op: PcodeOp, lhs: u64, rhs: u64, width: u32) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_cmp(addr, op, lhs, rhs, width);
+        }
+    }
+
+    fn on_mem_read(&mut self, addr: Address, size: u32) {
+        if self.capture.capturing.load(Ordering::Relaxed)
+            && let Ok(mut r) = self.capture.reads.lock()
+        {
+            r.push((addr, size));
+        }
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_mem_read(addr, size);
+        }
+    }
+
+    fn on_mem_write(&mut self, addr: Address, size: u32) {
+        if self.capture.capturing.load(Ordering::Relaxed)
+            && let Ok(mut w) = self.capture.writes.lock()
+        {
+            w.push((addr, size));
+        }
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_mem_write(addr, size);
+        }
+    }
+
+    fn on_pcode_op(&mut self, addr: Address, inst: &PcodeInst, effective_addr: Option<Address>) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_pcode_op(addr, inst, effective_addr);
+        }
+    }
+}
+
+impl Chip {
+    pub(crate) fn dispatch_mmio_instruction_with_mode(
+        &mut self,
+        first_addr: u64,
+        first_is_write: bool,
+        mut mode: MmioDispatchMode<'_>,
+    ) -> Result<EmuExit, SysExit> {
+        let space = self.default_space();
+        let pc = self.emu.pc();
+        let ctx = self.emu.context();
+        let decoded = self
+            .emu
+            .decode_at(pc, ctx)
+            .map_err(|exit| SysExit::EmuExit {
+                chip: self.id,
+                exit,
+            })?;
+        let load_sizes: Vec<usize> = decoded
+            .ops
+            .iter()
+            .filter(|op| op.op == PcodeOp::Load && op.target_space == Some(space))
+            .filter_map(|op| op.output.map(|v| (v.size as usize).clamp(1, 64)))
+            .collect();
+        let store_sizes: Vec<usize> = decoded
+            .ops
+            .iter()
+            .filter(|op| op.op == PcodeOp::Store && op.target_space == Some(space))
+            .filter_map(|op| op.inputs.get(2).map(|v| (v.size as usize).clamp(1, 64)))
+            .collect();
+
+        // Fast path: single-load or single-store MMIO instruction fully covered by one device.
+        // Avoids cloning `EmuSnapshot` (and full `SoftMmu` CoW metadata) when no multi-access
+        // straddle rollback is possible (only if the access is NOT straddling).
+        let is_single_op = (load_sizes.len() + store_sizes.len()) == 1;
+        let single_sz = load_sizes
+            .first()
+            .or_else(|| store_sizes.first())
+            .copied()
+            .unwrap_or(64) as u64;
+        let cannot_straddle = is_single_op
+            && self.bus.fully_covered_single(first_addr, single_sz)
+            && (single_sz <= 1
+                || self.bus.fully_covered_single(
+                    first_addr.saturating_sub(single_sz - 1),
+                    single_sz.saturating_mul(2) - 1,
+                )
+                || {
+                    let lo = first_addr.saturating_sub(single_sz - 1);
+                    let pre_len = first_addr - lo;
+                    !self
+                        .ram_ranges
+                        .iter()
+                        .any(|&(rb, rs, _)| lo < rb.saturating_add(rs) && rb < first_addr)
+                        && (pre_len == 0 || !self.bus.overlaps_any(lo, pre_len))
+                });
+        let pre_step_snap = if cannot_straddle {
+            None
+        } else {
+            Some(self.emu.snapshot())
+        };
+        let mut cleared: Vec<(u64, u64)> = Vec::new();
+        let mut preloaded: FastSet<(u64, usize)> = FastSet::default();
+        let mut load_idx = 0usize;
+        let mut store_idx = 0usize;
+        let mut cur_addr = first_addr;
+        let mut cur_is_write = first_is_write;
+        let mut restored_pre_snap = false;
+
+        let priv_lvl = self.priv_level();
+        let guarded_lvl = self.active_guarded_level();
+        let result = (|| -> Result<EmuExit, SysExit> {
+            for _attempt in 0..16 {
+                if !cur_is_write {
+                    let sz = load_sizes
+                        .get(load_idx)
+                        .copied()
+                        .or_else(|| load_sizes.last().copied())
+                        .unwrap_or(4);
+                    if !self.bus.fully_covered_single(cur_addr, sz as u64) {
+                        if let Some(ref snap) = pre_step_snap {
+                            self.emu.restore(snap);
+                            restored_pre_snap = true;
+                        }
+                        return Err(SysExit::BusFault {
+                            chip: self.id,
+                            addr: cur_addr,
+                            reason: format!(
+                                "straddling or partial MMIO read at {cur_addr:#x}+{sz}"
+                            ),
+                        });
+                    }
+                    if !preloaded.contains(&(cur_addr, sz)) {
+                        let mut buf = [0u8; 64];
+                        match &mut mode {
+                            MmioDispatchMode::Live => {
+                                let txn = BusTxn::cpu(
+                                    self.id,
+                                    cur_addr,
+                                    sz as u32,
+                                    AccessKind::Read,
+                                    self.security,
+                                    priv_lvl,
+                                )
+                                .with_guarded_level(guarded_lvl);
+                                self.bus
+                                    .read(&txn, &mut buf[..sz])
+                                    .map_err(|e| map_bus_err(self.id, txn, e))?;
+                            }
+                            MmioDispatchMode::Record(ttd) => {
+                                let txn = BusTxn::cpu(
+                                    self.id,
+                                    cur_addr,
+                                    sz as u32,
+                                    AccessKind::Read,
+                                    self.security,
+                                    priv_lvl,
+                                )
+                                .with_guarded_level(guarded_lvl);
+                                self.bus
+                                    .read(&txn, &mut buf[..sz])
+                                    .map_err(|e| map_bus_err(self.id, txn, e))?;
+                                let _seq = ttd.record_external_event(NondetPayload::MmioRead {
+                                    space,
+                                    addr: cur_addr,
+                                    data: buf[..sz].to_vec(),
+                                });
+                            }
+                            MmioDispatchMode::Replay(cursor) => {
+                                cursor
+                                    .next_mmio_read(space, cur_addr, &mut buf[..sz])
+                                    .map_err(|reason| SysExit::HostTrap {
+                                        chip: Some(self.id),
+                                        reason,
+                                    })?;
+                            }
+                        }
+                        let _clr = self.emu.mmu_mut().set_watchpoint(
+                            Address::new(space, cur_addr),
+                            sz as u64,
+                            true,
+                            true,
+                            false,
+                        );
+                        let _wr = self
+                            .emu
+                            .mmu_mut()
+                            .write_phys_raw(Address::new(space, cur_addr), &buf[..sz]);
+                        // Keep WRITE_WATCH active so RMW instructions still trap on their write.
+                        let _rew = self.emu.mmu_mut().set_watchpoint(
+                            Address::new(space, cur_addr),
+                            sz as u64,
+                            false,
+                            true,
+                            true,
+                        );
+                        cleared.push((cur_addr, sz as u64));
+                        let _ins = preloaded.insert((cur_addr, sz));
+                        load_idx += 1;
+                    }
+                } else {
+                    let sz = store_sizes
+                        .get(store_idx)
+                        .copied()
+                        .or_else(|| store_sizes.last().copied())
+                        .unwrap_or(4);
+                    if !self.bus.fully_covered_single(cur_addr, sz as u64) {
+                        if let Some(ref snap) = pre_step_snap {
+                            self.emu.restore(snap);
+                            restored_pre_snap = true;
+                        }
+                        return Err(SysExit::BusFault {
+                            chip: self.id,
+                            addr: cur_addr,
+                            reason: format!(
+                                "straddling or partial MMIO write at {cur_addr:#x}+{sz}"
+                            ),
+                        });
+                    }
+                    let txn = BusTxn::cpu(
+                        self.id,
+                        cur_addr,
+                        sz as u32,
+                        AccessKind::Write,
+                        self.security,
+                        priv_lvl,
+                    )
+                    .with_guarded_level(guarded_lvl);
+                    self.bus
+                        .check_access(&txn)
+                        .map_err(|e| map_bus_err(self.id, txn, e))?;
+                    let _clr = self.emu.mmu_mut().set_watchpoint(
+                        Address::new(space, cur_addr),
+                        sz as u64,
+                        false,
+                        true,
+                        false,
+                    );
+                    cleared.push((cur_addr, sz as u64));
+                    store_idx += 1;
+                }
+
+                if let Ok(mut r) = self.mmio_capture.reads.lock() {
+                    r.clear();
+                }
+                if let Ok(mut w) = self.mmio_capture.writes.lock() {
+                    w.clear();
+                }
+                self.mmio_capture.capturing.store(true, Ordering::Release);
+                let step_exit = self.step_insn_bypassing_bp(None);
+                self.mmio_capture.capturing.store(false, Ordering::Release);
+                let reads = match self.mmio_capture.reads.lock() {
+                    Ok(mut r) => std::mem::take(&mut *r),
+                    Err(_poisoned) => Vec::new(),
+                };
+                let writes = match self.mmio_capture.writes.lock() {
+                    Ok(mut w) => std::mem::take(&mut *w),
+                    Err(_poisoned) => Vec::new(),
+                };
+
+                if let EmuExit::Watchpoint {
+                    addr: next_addr,
+                    is_write: next_w,
+                } = step_exit
+                    && next_addr.space == space
+                    && self.bus.contains_or_stub(next_addr.offset)
+                {
+                    cur_addr = next_addr.offset;
+                    cur_is_write = next_w;
+                    continue;
+                }
+
+                for (r_addr, r_size) in reads {
+                    if r_addr.space != space {
+                        continue;
+                    }
+                    let sz_u64 = u64::from(r_size);
+                    let Some(r_pa) = self.translate_captured_va(r_addr.offset, false) else {
+                        continue;
+                    };
+                    if self.bus.overlaps_any(r_pa, sz_u64)
+                        && !self.bus.fully_covered_single(r_pa, sz_u64)
+                    {
+                        if let Some(ref snap) = pre_step_snap {
+                            self.emu.restore(snap);
+                            restored_pre_snap = true;
+                        }
+                        return Err(SysExit::BusFault {
+                            chip: self.id,
+                            addr: r_pa,
+                            reason: format!("straddling RAM/MMIO read at {r_pa:#x}+{r_size}"),
+                        });
+                    }
+                }
+
+                for (w_addr, w_size) in writes {
+                    if w_addr.space != space {
+                        continue;
+                    }
+                    let sz_u64 = u64::from(w_size);
+                    let Some(w_pa) = self.translate_captured_va(w_addr.offset, true) else {
+                        continue;
+                    };
+                    if self.bus.overlaps_any(w_pa, sz_u64) {
+                        if !self.bus.fully_covered_single(w_pa, sz_u64) {
+                            if let Some(ref snap) = pre_step_snap {
+                                self.emu.restore(snap);
+                                restored_pre_snap = true;
+                            }
+                            return Err(SysExit::BusFault {
+                                chip: self.id,
+                                addr: w_pa,
+                                reason: format!("straddling RAM/MMIO write at {w_pa:#x}+{w_size}"),
+                            });
+                        }
+                        let sz = (w_size as usize).clamp(1, 64);
+                        let mut buf = [0u8; 64];
+                        let w_pa_addr = Address::new(space, w_pa);
+                        let _clr_r = self
+                            .emu
+                            .mmu_mut()
+                            .set_watchpoint(w_pa_addr, sz as u64, true, false, false);
+                        let _rd = self.emu.mmu_mut().read_phys_raw(w_pa_addr, &mut buf[..sz]);
+                        cleared.push((w_pa, sz as u64));
+                        if !matches!(mode, MmioDispatchMode::Replay(_)) {
+                            let txn = BusTxn::cpu(
+                                self.id,
+                                w_pa,
+                                sz as u32,
+                                AccessKind::Write,
+                                self.security,
+                                priv_lvl,
+                            )
+                            .with_guarded_level(guarded_lvl);
+                            self.bus
+                                .write(&txn, &buf[..sz])
+                                .map_err(|e| map_bus_err(self.id, txn, e))?;
+                            self.service_virtio_at(w_pa, space)
+                                .map_err(|e| map_bus_err(self.id, txn, e))?;
+                        }
+                    }
+                }
+                return Ok(step_exit);
+            }
+            Err(SysExit::HostTrap {
+                chip: Some(self.id),
+                reason: format!("MMIO instruction at {pc} exceeded 16 watchpoint retries"),
+            })
+        })();
+
+        if !restored_pre_snap {
+            for (base, len) in cleared {
+                let _re = self.reapply_watchpoints_in_range(base, len);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn service_virtio_at(
+        &mut self,
+        addr: u64,
+        space: gndli_core::AddressSpaceId,
+    ) -> Result<(), BusError> {
+        let base = self
+            .bus
+            .mappings_info()
+            .into_iter()
+            .find(|m| addr >= m.base && addr < m.base.saturating_add(m.size))
+            .map(|m| m.base);
+        let Some(base) = base else {
+            return Ok(());
+        };
+        let has_pending = self
+            .bus
+            .device_as::<VirtioMmio>(base)
+            .is_some_and(VirtioMmio::has_pending_notify);
+        if !has_pending {
+            return Ok(());
+        }
+        let processed = self.process_virtio_dma(base, space, |v, mem| v.process_pending(mem))?;
+        let raised_irq = if processed > 0 {
+            self.bus
+                .device_as::<VirtioMmio>(base)
+                .and_then(crate::bus::Peripheral::pending_irq)
+        } else {
+            None
+        };
+        if let Some(irq) = raised_irq {
+            self.propagate_bus_irq(irq)?;
+        }
+        Ok(())
+    }
+
+    /// Clear watchpoint bits across `[start, start + len)` and restore every overlapping
+    /// remaining user watchpoint, bus peripheral MMIO aperture, and stub override clamped
+    /// to that interval.
+    pub(crate) fn reapply_watchpoints_in_range(
+        &mut self,
+        start: u64,
+        len: u64,
+    ) -> Result<(), SysError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = checked_end(start, len)?;
+        let space = self.default_space();
+        self.emu
+            .mmu_mut()
+            .set_watchpoint(Address::new(space, start), len, true, true, false)
+            .map_err(|f| SysError::InvalidConfig(f.to_string()))?;
+
+        for wp in self.user_watchpoints.values() {
+            let wp_end = wp.addr.saturating_add(wp.len);
+            let lo = start.max(wp.addr);
+            let hi = end.min(wp_end);
+            if lo < hi {
+                self.emu
+                    .mmu_mut()
+                    .set_watchpoint(Address::new(space, lo), hi - lo, wp.read, wp.write, true)
+                    .map_err(|f| SysError::InvalidConfig(f.to_string()))?;
+            }
+        }
+        let mut err: Option<SysError> = None;
+        let mmu = self.emu.mmu_mut();
+        self.bus.for_each_mapping_range(|base, size| {
+            if err.is_some() {
+                return;
+            }
+            let m_end = base.saturating_add(size);
+            let lo = start.max(base);
+            let hi = end.min(m_end);
+            if lo < hi
+                && let Err(f) =
+                    mmu.set_watchpoint(Address::new(space, lo), hi - lo, true, true, true)
+            {
+                err = Some(SysError::InvalidConfig(f.to_string()));
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        for stub in self.bus.stub_overrides() {
+            let s_end = stub.start.saturating_add(stub.size);
+            let lo = start.max(stub.start);
+            let hi = end.min(s_end);
+            if lo < hi {
+                self.emu
+                    .mmu_mut()
+                    .set_watchpoint(Address::new(space, lo), hi - lo, true, true, true)
+                    .map_err(|f| SysError::InvalidConfig(f.to_string()))?;
+            }
+        }
+        self.reapply_firewall_carveouts_in_range(start, end)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingHostVirtq {
+    base: u64,
+    queue_idx: u16,
+}
+
+fn map_bus_err(chip: ChipId, txn: BusTxn, err: BusError) -> SysExit {
+    match err {
+        BusError::TrustViolation { addr, reason } => SysExit::TrustViolation {
+            chip,
+            addr,
+            initiator: txn.initiator,
+            security: txn.security,
+            reason,
+        },
+        BusError::Unmodeled { addr, component } => SysExit::UnmodeledAccess {
+            chip,
+            addr,
+            size: txn.size,
+            component,
+        },
+        BusError::PluginPanic { component } => SysExit::HostTrap {
+            chip: Some(chip),
+            reason: format!("plugin `{component}` panicked"),
+        },
+        other => SysExit::BusFault {
+            chip,
+            addr: txn.addr,
+            reason: other.to_string(),
+        },
+    }
+}
+
+impl Chip {
+    pub(crate) fn gic(&self) -> Option<&crate::periph::GicV3> {
+        self.gic_base
+            .and_then(|b| self.bus.device_as::<crate::periph::GicV3>(b))
+    }
+
+    #[inline]
+    pub(crate) fn read_cached_reg(&self, slot: crate::chip_traps_a64::CachedRegSlot) -> u64 {
+        if slot.size == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 8];
+        let n = usize::from(slot.size).min(8);
+        self.emu.cpu().reg_file.read_raw(
+            self.emu.isa_info().register_space,
+            slot.offset,
+            &mut buf[..n],
+        );
+        u64::from_le_bytes(buf)
+    }
+
+    #[inline]
+    pub(crate) fn read_cached_cpsr(&self) -> u64 {
+        self.read_cached_reg(self.irq_regs.cpsr)
+    }
+
+    fn propagate_bus_irq(&mut self, irq: u32) -> Result<(), BusError> {
+        if let Some(gb) = self.gic_base {
+            if let Some(gic) = self.bus.device_as::<crate::periph::GicV3>(gb) {
+                gic.set_pending(irq)?;
+                if !(self.auto_sync_paging
+                    && matches!(
+                        self.emu.isa_info().arch,
+                        gndli_core::ArchId::Aarch64
+                            | gndli_core::ArchId::Arm
+                            | gndli_core::ArchId::Thumb
+                    ))
+                    && let Some(top) = crate::bus::Peripheral::pending_irq(gic)
+                {
+                    let _ins = self.pending_irqs.insert(top);
+                }
+            }
+        } else {
+            let _ins = self.pending_irqs.insert(irq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_host_virtio_queues(&mut self) -> Result<usize, SysError> {
+        let mut items = [PendingHostVirtq {
+            base: 0,
+            queue_idx: 0,
+        }; 16];
+        let mut count = 0usize;
+        let mut overflow = Vec::new();
+        self.bus.for_each_device(|base, dev| {
+            if let Some(virtio) = dev.as_any().downcast_ref::<VirtioMmio>()
+                && let Some(q_idx) = virtio.pending_host_queue()
+            {
+                let item = PendingHostVirtq {
+                    base,
+                    queue_idx: q_idx,
+                };
+                if count < items.len() {
+                    items[count] = item;
+                    count += 1;
+                } else {
+                    overflow.push(item);
+                }
+            }
+        });
+        if count == 0 && overflow.is_empty() {
+            return Ok(0);
+        }
+        let space = self.default_space();
+        let mut total = 0usize;
+        for &item in items[..count].iter().chain(overflow.iter()) {
+            total += self.process_virtio_dma(item.base, space, |v, mem| {
+                v.process_queue(usize::from(item.queue_idx), mem)
+            })?;
+        }
+        if total > 0 {
+            self.waiting_for_irq = false;
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn poll_peripheral_irqs(&mut self) -> Result<(), SysError> {
+        let _flushed = self.flush_host_virtio_queues()?;
+        let gic_base = self.gic_base;
+        let mut raw_irqs = [0u32; 32];
+        let mut raw_len = 0usize;
+        let mut overflow = Vec::new();
+        self.bus.for_each_device(|base, dev| {
+            if Some(base) == gic_base {
+                return;
+            }
+            if let Some(irq) = dev.pending_irq() {
+                let irqs = dev.pending_irqs();
+                if irqs.len() <= 1 {
+                    if raw_len < raw_irqs.len() {
+                        raw_irqs[raw_len] = irq;
+                        raw_len += 1;
+                    } else {
+                        overflow.push(irq);
+                    }
+                } else {
+                    for id in irqs {
+                        if raw_len < raw_irqs.len() {
+                            raw_irqs[raw_len] = id;
+                            raw_len += 1;
+                        } else {
+                            overflow.push(id);
+                        }
+                    }
+                }
+            }
+        });
+        for &irq in raw_irqs[..raw_len].iter().chain(overflow.iter()) {
+            self.propagate_bus_irq(irq)?;
+        }
+        if self.auto_sync_paging && self.emu.isa_info().arch == gndli_core::ArchId::Riscv64 {
+            self.sync_riscv_plic();
+        }
+        if self.waiting_for_irq
+            && self.emu.isa_info().arch == gndli_core::ArchId::X86_64
+            && let Some(ref router) = self.io_ports
+            && let Ok(guard) = router.lock()
+            && guard.has_pending_pic_irq()
+        {
+            self.waiting_for_irq = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deliver_pending_irq_if_ready(&mut self) {
+        if self.cortex_m_rt.is_some() || self.pending_irqs.is_empty() || self.halted {
+            return;
+        }
+        self.waiting_for_irq = false;
+        let Some(&irq) = self.pending_irqs.first() else {
+            return;
+        };
+        if let Some(vec_addr) = self.irq_vector {
+            if self.in_irq {
+                return;
+            }
+            let _removed = self.pending_irqs.remove(&irq);
+            let ret_pc = self.emu.pc().offset;
+            self.irq_return_stack.push(ret_pc);
+            if let Some(el3) = &mut self.el3 {
+                el3.elr_el1 = ret_pc;
+                el3.spsr_el1 = u64::from(el3.current_el.as_u8()) << 2;
+            }
+            let space = self.default_space();
+            self.emu.set_pc(Address::new(space, vec_addr));
+            self.in_irq = true;
+            self.last_delivered_irq = Some(irq);
+            self.irq_count = self.irq_count.saturating_add(1);
+        } else {
+            let _removed = self.pending_irqs.remove(&irq);
+            self.last_delivered_irq = Some(irq);
+            self.irq_count = self.irq_count.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ToggleInjector(bool);
+
+    impl CodeInjector for ToggleInjector {
+        fn is_active(&self) -> bool {
+            self.0
+        }
+    }
+
+    struct DefaultActiveInjector;
+
+    impl CodeInjector for DefaultActiveInjector {}
+
+    #[test]
+    fn mmio_bridge_injector_is_active_tracks_capture_and_inner() {
+        let capture = Arc::new(MmioCaptureState::default());
+        let mut bridge = MmioBridgeInjector {
+            capture: Arc::clone(&capture),
+            inner: None,
+        };
+        assert!(!bridge.is_active());
+
+        capture.capturing.store(true, Ordering::Release);
+        assert!(bridge.is_active());
+        capture.capturing.store(false, Ordering::Release);
+        assert!(!bridge.is_active());
+
+        bridge.inner = Some(Box::new(ToggleInjector(false)));
+        assert!(!bridge.is_active());
+        capture.capturing.store(true, Ordering::Release);
+        assert!(bridge.is_active());
+        capture.capturing.store(false, Ordering::Release);
+
+        bridge.inner = Some(Box::new(ToggleInjector(true)));
+        assert!(bridge.is_active());
+
+        bridge.inner = Some(Box::new(DefaultActiveInjector));
+        assert!(bridge.is_active());
+    }
+}

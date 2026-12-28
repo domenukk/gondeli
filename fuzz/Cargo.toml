@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[workspace]
+
+[package]
+name = "gndli-fuzz"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+authors = ["The Gondeli Contributors"]
+description = "Excluded LibAFL 0.16 production and stateful fuzzing sub-workspace for Gondeli."
+
+[features]
+default = []
+lua = ["dep:cit-lua"]
+
+[[bin]]
+name = "gndli-fuzz"
+path = "src/main.rs"
+
+[[bin]]
+name = "gndli-fuzz-stateful"
+path = "src/bin/stateful.rs"
+
+[[bin]]
+name = "gndli-fuzz-min"
+path = "src/bin/min.rs"
+
+[dependencies]
+gndli-core = { version = "0.1.0-dev", path = "../crates/gndli-core" }
+gndli-loader = { version = "0.1.0-dev", path = "../crates/gndli-loader" }
+gndli-sleigh = { version = "0.1.0-dev", path = "../crates/gndli-sleigh" }
+gndli-lift = { version = "0.1.0-dev", path = "../crates/gndli-lift" }
+gndli-emu = { version = "0.1.0-dev", path = "../crates/gndli-emu" }
+gndli-jit = { version = "0.1.0-dev", path = "../crates/gndli-jit", default-features = false, features = ["cit-runtime", "cranelift"] }
+gndli-sys = { version = "0.1.0-dev", path = "../crates/gndli-sys" }
+libafl = { version = "0.16", default-features = false, features = ["std", "derive", "rand_trait", "regex", "multipart_inputs", "serdeany_autoreg", "nautilus"] }
+libafl_bolts = { version = "0.16", default-features = false, features = ["std", "derive", "serdeany_autoreg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+blake3 = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+cit-lua = { version = "0.1.0", default-features = false, optional = true }
+
+[patch.crates-io]
+wazabin-sleigh = { path = "../third_party/wazabin-sleigh" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+print_stderr = "deny"

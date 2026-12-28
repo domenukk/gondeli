@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "gndli-plat-sm83"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sharp SM83 CPU core and full Game Boy (DMG) and Game Boy Color (CGB) emulators."
+
+[dependencies]
+gndli-plat-sdk.workspace = true
+
+[lints]
+workspace = true

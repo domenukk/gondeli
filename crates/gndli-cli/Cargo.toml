@@ -1,0 +1,45 @@
+[package]
+name = "gndli-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 5 command-line interface and collaboration WebSocket relay."
+
+[[bin]]
+name = "gndli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["bundled-specs"]
+bundled-specs = ["gndli-agent/bundled-specs"]
+dynamic-plugins = ["gndli-agent/dynamic-plugins"]
+lua = ["gndli-agent/lua"]
+lua-jit = ["lua", "gndli-agent/lua-jit"]
+pdb = ["gndli-loader/pdb"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-loader.workspace = true
+gndli-agent.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gndli-agent = { workspace = true, features = ["vcs-jj", "polyglot"] }
+gndli-loader = { workspace = true, features = ["polyglot"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+gndli-sandbox-launch.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "gndli-emu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 3 Tier-0 P-Code oracle interpreter, SoftMMU, TTD, and sanitizers."
+
+[lints]
+workspace = true
+
+[dependencies]
+gndli-core.workspace = true
+gndli-sleigh.workspace = true
+gndli-lift.workspace = true
+thiserror.workspace = true
+bitflags.workspace = true
+blake3.workspace = true
+serde.workspace = true
+postcard.workspace = true
+rustc_apfloat.workspace = true
+
+[dev-dependencies]
+gndli-loader.workspace = true
+serde_json.workspace = true

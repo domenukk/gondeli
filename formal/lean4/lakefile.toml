@@ -1,0 +1,6 @@
+name = "gondeli"
+version = "0.1.0"
+defaultTargets = ["Gondeli"]
+
+[[lean_lib]]
+name = "Gondeli"

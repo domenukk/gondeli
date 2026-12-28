@@ -1,0 +1,30 @@
+[package]
+name = "gndli-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 0 core SSOT ProgramDB, types, symbols, provenance, and WAL primitives."
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["serde/std", "thiserror/std", "blake3/std", "postcard/use-std"]
+
+[dependencies]
+bitflags.workspace = true
+blake3.workspace = true
+hashbrown.workspace = true
+postcard.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

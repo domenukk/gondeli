@@ -1,0 +1,44 @@
+# Build artifacts
+/target/
+**/target/
+
+# Generated evaluation corpus binaries and transient outputs
+/eval/corpus_out/
+/eval/corpus_varied_out/
+/eval/baseline_out/
+*.bin
+*.elf
+*.out
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+
+# Compiled SLEIGH caches and local databases
+*.sla
+*.gndli
+*.gndli-wal
+*.gndli-shm
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# Editors and OS metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Scratch / profiling / temporary logs
+*.log
+*.profraw
+*.profdata
+perf.data*

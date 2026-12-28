@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Gondeli self-contained WebAssembly reverse-engineering and emulation workbench.">
+  <title>Gondeli — WebAssembly Workbench</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./display.css">
+  <link rel="stylesheet" href="./world.css">
+</head>
+<body>
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <strong>Drop files to load</strong>
+      <span>Binaries (ELF, PE, Mach-O), ISA (.gisa, .slaspec), or VM images</span>
+    </div>
+  </div>
+
+  <div class="workbench">
+    <header class="topbar">
+      <div class="topbar-group">
+        <span class="brand">Gondeli</span>
+        <span id="version-badge" class="pill muted mono tabular">wasm</span>
+        <label class="btn btn-primary" for="bin-file">Open</label>
+        <input id="bin-file" type="file" class="sr-only">
+        <label class="btn" for="isa-file">ISA</label>
+        <input id="isa-file" type="file" accept=".gisa,.bin,.slaspec" class="sr-only">
+      </div>
+
+      <div class="topbar-group topbar-meta">
+        <span id="meta-format" class="pill mono" title="Loaded binary format and architecture">no binary</span>
+        <span id="meta-isa" class="pill mono" title="Loaded ISA">no isa</span>
+        <span id="meta-rev" class="pill pill-accent mono tabular" title="Revision and digest">r—</span>
+        <span id="jit-badge" class="pill muted mono" title="Execution engine">tier-0</span>
+      </div>
+
+      <div class="topbar-group">
+        <input id="ws-url" class="input input-sm" type="text" value="ws://127.0.0.1:8765"
+               aria-label="Collaboration WebSocket URL" placeholder="ws://127.0.0.1:8765">
+        <input id="ws-token" class="input input-sm ws-token" type="password"
+               placeholder="token" aria-label="Collaboration bearer token" autocomplete="off">
+        <button id="ws-toggle" class="btn btn-sm" type="button">Connect</button>
+        <span id="ws-dot" class="status-dot dot-off" title="Collaboration disconnected" aria-label="Disconnected"></span>
+        <span id="ws-peers" class="collab-pill muted mono tabular" title="Connected collaboration peers">offline</span>
+        <button id="ws-conflicts-btn" class="collab-pill collab-pill-warn hidden tabular" type="button" aria-expanded="false" aria-controls="collab-conflicts">0 conflicts</button>
+        <button id="btn-no-decompile" class="btn btn-sm" type="button" aria-pressed="false"
+                title="Disable C/Rust decompilation for this session">Decomp</button>
+        <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Toggle color theme">Light</button>
+      </div>
+    </header>
+
+    <aside class="sidebar" aria-label="Program navigator">
+      <div class="tabs sidebar-tabs" role="tablist">
+        <button class="tab active" data-side-tab="functions" role="tab" aria-selected="true" type="button">Functions</button>
+        <button class="tab" data-side-tab="symbols" role="tab" aria-selected="false" type="button">Symbols</button>
+        <button class="tab" data-side-tab="segments" role="tab" aria-selected="false" type="button">Segments</button>
+        <button class="tab" data-side-tab="findings" role="tab" aria-selected="false" type="button">CWE</button>
+      </div>
+      <div class="sidebar-tools">
+        <input id="side-filter" class="input" type="search" placeholder="Filter…" aria-label="Filter items">
+      </div>
+      <div id="side-list" class="side-list" role="region" aria-live="polite">
+        <div class="empty-state">No binary loaded.</div>
+      </div>
+    </aside>
+
+    <main class="editor" aria-label="Code viewer">
+      <div class="editor-toolbar">
+        <div class="editor-title">
+          <strong id="cur-func">—</strong>
+          <span id="cur-addr" class="mono muted tabular"></span>
+        </div>
+        <div class="tabs view-tabs" role="tablist">
+          <button class="tab active" data-view-tab="disasm" role="tab" aria-selected="true" type="button">Disasm</button>
+          <button class="tab" data-view-tab="c" role="tab" aria-selected="false" type="button">C11</button>
+          <button class="tab" data-view-tab="rs" role="tab" aria-selected="false" type="button">Rust</button>
+          <button class="tab" data-view-tab="mid_ir" role="tab" aria-selected="false" type="button">Mid-IR</button>
+          <button class="tab" data-view-tab="emu" role="tab" aria-selected="false" type="button">Emu / TTD</button>
+          <button class="tab" data-view-tab="player" role="tab" aria-selected="false" type="button">Display</button>
+          <button class="tab" data-view-tab="world" role="tab" aria-selected="false" type="button">World</button>
+        </div>
+        <div class="editor-actions">
+          <button id="btn-split" class="btn btn-sm" type="button" aria-pressed="false" title="Show disassembly beside source">Split</button>
+          <button id="btn-rename" class="btn btn-sm" type="button" disabled>Rename</button>
+          <button id="btn-comment" class="btn btn-sm" type="button" disabled>Comment</button>
+        </div>
+      </div>
+
+      <div id="metrics-bar" class="metrics-bar hidden" aria-live="polite"></div>
+
+      <section id="collab-conflicts" class="collab-conflicts hidden" aria-label="Collaboration conflicts" aria-live="polite">
+        <div class="collab-conflicts-head">
+          <span class="collab-conflicts-title">Conflicts</span>
+          <button id="ws-conflicts-clear" class="collab-link" type="button">Dismiss all</button>
+        </div>
+        <ul id="collab-conflicts-list" class="collab-conflicts-list"></ul>
+      </section>
+
+      <div id="code-panes" class="code-panes single">
+        <section id="pane-disasm" class="code-pane" aria-label="Disassembly">
+          <div id="disasm-body" class="code-scroll mono">
+            <div class="home-empty">
+              <h1 class="home-title">Gondeli</h1>
+              <p class="home-sub">Drop an ELF, PE, or Mach-O binary anywhere to begin.</p>
+              <div class="home-actions">
+                <label class="btn btn-primary" for="bin-file">Open Binary</label>
+                <label class="btn" for="isa-file">Load ISA (.gisa)</label>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section id="pane-source" class="code-pane hidden" aria-label="Decompiled source">
+          <div id="source-body" class="code-scroll mono">
+            <div class="empty-state">Select a function to decompile.</div>
+          </div>
+        </section>
+        <section id="pane-ir" class="code-pane hidden" aria-label="Mid-IR SSA">
+          <pre id="ir-body" class="code-scroll ir-pre mono">Select a function to inspect Mid-IR.</pre>
+        </section>
+        <section id="pane-emu" class="code-pane hidden emu-pane" aria-label="Emulator and time-travel debugging">
+          <div class="emu-toolbar">
+            <button id="emu-run" class="btn btn-sm btn-primary" type="button">Run</button>
+            <button id="emu-step" class="btn btn-sm" type="button">Step</button>
+            <button id="emu-rev" class="btn btn-sm" type="button">Rev</button>
+            <button id="emu-reset" class="btn btn-sm" type="button">Reset</button>
+            <label class="emu-check"><input id="emu-ttd" type="checkbox"> TTD</label>
+            <label class="emu-check" title="Compile hot blocks with Wasm-in-Wasm JIT (requires TTD off)"><input id="emu-jit" type="checkbox" checked> Wasm JIT</label>
+            <input id="emu-max" class="input input-sm emu-num tabular" type="number" min="1" max="100000000" value="100000" aria-label="Max instructions" title="Max instructions">
+            <input id="emu-hex" class="input input-sm emu-hex mono" type="text" placeholder="raw hex bytes…" aria-label="Optional raw code hex">
+            <span id="emu-jit-stats" class="mono muted tabular emu-jit-stats">0.00 MIPS · 0 blocks · 0 insns · idle</span>
+          </div>
+          <div class="emu-scrubber">
+            <span class="panel-label">TTD</span>
+            <input id="emu-scrub" class="emu-range" type="range" min="0" max="0" value="0" disabled aria-label="TTD instruction count scrubber">
+            <span id="emu-status" class="mono muted tabular emu-status">idle · pc — · 0/0</span>
+          </div>
+          <div class="emu-grid">
+            <div class="emu-col">
+              <div class="emu-col-title">Registers</div>
+              <div id="emu-regs" class="emu-regs mono"><div class="empty-state">Load an ISA and binary (or raw hex), then run.</div></div>
+            </div>
+            <div class="emu-col">
+              <div class="emu-col-title">Output</div>
+              <pre id="emu-stdout" class="emu-stdout mono"></pre>
+            </div>
+          </div>
+        </section>
+        <section id="pane-player" class="code-pane hidden player-pane" aria-label="Display and serial console">
+          <div class="player-bar">
+            <div class="player-bar-row">
+              <div class="seg-group" role="group" aria-label="Display source">
+                <button id="player-mode-local" class="seg-btn active" type="button" aria-pressed="true">Browser VM</button>
+                <button id="player-mode-ws" class="seg-btn" type="button" aria-pressed="false">Live Server</button>
+              </div>
+              <div class="seg-group" role="group" aria-label="Display layout">
+                <button class="seg-btn" data-display-layout="display" type="button" aria-pressed="false">Display</button>
+                <button class="seg-btn active" data-display-layout="split" type="button" aria-pressed="true">Split</button>
+                <button class="seg-btn" data-display-layout="console" type="button" aria-pressed="false">Console</button>
+              </div>
+              <div class="player-bar-spacer"></div>
+              <span id="player-status" class="mono muted tabular player-status">idle · 0×0 · 0.0 fps · 0.00 MIPS · 0</span>
+              <button id="player-input-mode" class="btn btn-sm" type="button" aria-pressed="false" title="Toggle keyboard/mouse vs gamepad input">Kbd</button>
+              <button id="player-fullscreen" class="btn btn-sm" type="button">Fullscreen</button>
+            </div>
+
+            <div id="player-local-controls" class="player-controls">
+              <select id="vm-board" class="select" aria-label="Target board">
+                <option value="aarch64_virt">aarch64_virt</option>
+                <option value="riscv64_virt">riscv64_virt</option>
+                <option value="arm_virt">arm_virt</option>
+                <option value="x86_64_pc">x86_64_pc</option>
+                <option value="cortex_m33_tz">cortex_m33_tz</option>
+              </select>
+              <select id="vm-kernel-select" class="select vm-kernel-select hidden" aria-label="Catalog image"></select>
+              <label class="btn btn-sm" for="vm-kernel-file">Kernel</label>
+              <input id="vm-kernel-file" type="file" class="sr-only">
+              <label class="btn btn-sm" for="vm-initrd-file">Initrd</label>
+              <input id="vm-initrd-file" type="file" class="sr-only">
+              <span id="vm-kernel-label" class="muted mono vm-kernel-label"></span>
+              <select id="vm-ram" class="select select-sm tabular" aria-label="RAM size">
+                <option value="16">16 MiB</option>
+                <option value="32" selected>32 MiB</option>
+                <option value="64">64 MiB</option>
+                <option value="128">128 MiB</option>
+              </select>
+              <select id="vm-res" class="select select-sm tabular" aria-label="Display resolution">
+                <option value="320x240">320×240</option>
+                <option value="640x480" selected>640×480</option>
+                <option value="800x600">800×600</option>
+                <option value="1024x768">1024×768</option>
+              </select>
+              <label class="emu-check" title="Load kernel as raw binary image"><input id="vm-raw" type="checkbox"> Raw</label>
+              <span class="vm-action-group">
+                <button id="vm-boot" class="btn btn-sm btn-primary" type="button">Boot</button>
+                <button id="vm-pause" class="btn btn-sm" type="button" disabled>Pause</button>
+                <button id="vm-reset" class="btn btn-sm" type="button" disabled>Reset</button>
+              </span>
+            </div>
+
+            <div id="player-ws-controls" class="player-controls hidden">
+              <input id="player-url" class="input input-sm player-url" type="text"
+                     value="ws://127.0.0.1:8080/workbench/ws"
+                     aria-label="Workbench display WebSocket URL"
+                     placeholder="ws://127.0.0.1:8080/workbench/ws">
+              <button id="player-toggle" class="btn btn-sm btn-primary" type="button">Connect</button>
+              <button id="player-mute" class="btn btn-sm" type="button" aria-pressed="false">Audio</button>
+            </div>
+          </div>
+
+          <div id="player-body" class="player-body layout-split">
+            <div id="player-stage" class="player-stage">
+              <canvas id="player-canvas" class="player-canvas" width="640" height="480" tabindex="0" aria-label="Framebuffer output"></canvas>
+              <div id="player-hint" class="player-hint">Select or drop a kernel image, then click Boot.</div>
+            </div>
+            <div id="player-terminal-wrap" class="terminal-wrap">
+              <div class="terminal-head">
+                <span class="panel-label">Serial</span>
+                <button id="player-term-clear" class="collab-link" type="button">Clear</button>
+              </div>
+              <div id="player-terminal" class="terminal-view mono" role="log" aria-live="off" aria-label="Serial console" tabindex="0"></div>
+            </div>
+          </div>
+        </section>
+        <section id="pane-world" class="code-pane hidden world-pane" aria-label="Multi-machine world topology"></section>
+      </div>
+    </main>
+
+    <section class="query-panel" aria-label="GNDQL query console">
+      <div class="query-header">
+        <span class="panel-label">GNDQL</span>
+        <div class="query-presets">
+          <button class="chip" data-preset="select A, N from function(A, N, _, _)." type="button">functions</button>
+          <button class="chip" data-preset="select A, N from symbol(A, N, &quot;import&quot;)." type="button">imports</button>
+          <button class="chip" data-preset="select Start, End, Perms, Name from segment(Start, End, Perms, Name)." type="button">segments</button>
+          <button class="chip" data-preset="select F, S, N from call_norm(F, S, N)." type="button">calls</button>
+        </div>
+        <div class="query-actions">
+          <button id="btn-run-query" class="btn btn-sm btn-primary" type="button">Run</button>
+          <button id="btn-cwe-scan" class="btn btn-sm" type="button">CWE Scan</button>
+          <button id="btn-export-sarif" class="btn btn-sm" type="button" title="Download findings as SARIF 2.1.0">SARIF</button>
+        </div>
+      </div>
+      <div class="query-body">
+        <textarea id="gndql-input" class="query-input mono" spellcheck="false"
+                  aria-label="GNDQL query text">select A, N from function(A, N, _, _).</textarea>
+        <div id="query-results" class="query-results mono">
+          <div class="empty-state">Press Ctrl+Enter to execute.</div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="statusbar" role="status" aria-live="polite">
+      <span id="status-msg">Initializing…</span>
+      <span id="status-counts" class="mono muted tabular">0 funcs · 0 syms · 0 segs · 0 findings</span>
+    </footer>
+  </div>
+
+  <dialog id="edit-dialog" class="dialog">
+    <form method="dialog" id="edit-form" class="dialog-form">
+      <h2 id="dialog-title" class="dialog-title">Edit</h2>
+      <p id="dialog-addr" class="mono muted tabular dialog-sub"></p>
+      <input id="dialog-input" class="input" type="text" autocomplete="off">
+      <div class="dialog-actions">
+        <button id="dialog-ok" value="ok" class="btn btn-sm btn-primary" type="submit">Save</button>
+        <button value="cancel" class="btn btn-sm" type="submit" formmethod="dialog" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

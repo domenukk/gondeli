@@ -1,0 +1,233 @@
+name: CI
+
+# Workspace MSRV: 1.97.1 (see root Cargo.toml; required by jj-lib 0.47.1).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Test (RSS <= 1 GiB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, thumbv7em-none-eabihf, x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (deny print_stderr on lib/bins)
+        run: cargo clippy --workspace --lib --bins -- -D clippy::print_stderr -D warnings
+      - name: Clippy (gndli-sys all-features)
+        run: cargo clippy -p gndli-sys --all-features --all-targets -- -D warnings
+      - name: Clippy (optional features across loader, jit, lua, agent, cli, sys)
+        run: |
+          cargo clippy -p gndli-loader --all-features --all-targets -- -D warnings
+          cargo clippy -p gndli-jit --no-default-features --features cit-runtime --all-targets -- -D warnings
+          cargo clippy -p gndli-lua --no-default-features --all-targets -- -D warnings
+          cargo clippy -p gndli-agent --features vcs-jj,lua,polyglot --all-targets -- -D warnings
+          cargo clippy -p gndli-agent -p gndli-cli --features lua --all-targets -- -D warnings
+          cargo clippy -p gndli-agent -p gndli-cli --features lua-jit --all-targets -- -D warnings
+          cargo clippy -p gndli-cli --features pdb --lib --bins -- -D warnings
+          cargo clippy -p gndli-sys -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets -- -D warnings
+      - name: Check rustdoc (-D warnings)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: Build workspace tests
+        run: cargo test --workspace --no-run
+      - name: Run tests with tree RSS guard
+        run: python3 scripts/check_rss.py --mode tree --max-mb 1024 -- cargo test --workspace
+      - name: Test gndli-lua no-default-features & agent/cli lua wiring
+        run: |
+          cargo test -p gndli-lua --no-default-features -- --test-threads=2
+          cargo test -p gndli-agent --features lua --lib -- --test-threads=2
+          cargo test -p gndli-cli --features lua --test lua_cli_tests -- --test-threads=2
+      - name: Check wasm32-unknown-unknown crates (12 default)
+        run: >-
+          cargo check
+          -p gndli-core -p gndli-loader -p gndli-sleigh -p gndli-specs -p gndli-lift
+          -p gndli-ir -p gndli-decomp -p gndli-emu -p gndli-jit
+          -p gndli-query -p gndli-web -p gndli-sandbox-launch
+          --target wasm32-unknown-unknown
+      - name: Check wasm32 feature-isolated & no_std crates
+        run: |
+          cargo check -p gndli-sys --no-default-features --target wasm32-unknown-unknown
+          cargo check -p gndli-jit --no-default-features --features cit-runtime --target wasm32-unknown-unknown
+          cargo check -p gndli-lua --target wasm32-unknown-unknown
+          cargo check -p gndli-lua --no-default-features --target wasm32-unknown-unknown
+          cargo check -p gndli-agent --features lua --lib --target wasm32-unknown-unknown
+          cargo check -p gndli-core --no-default-features --target wasm32-unknown-unknown
+          cargo check -p gndli-core --no-default-features --target thumbv7em-none-eabihf
+      - name: Check wasm32-wasip1 crates (gndli-core, gndli-loader)
+        run: |
+          cargo check -p gndli-core --no-default-features --target wasm32-wasip1
+          cargo check -p gndli-loader --target wasm32-wasip1
+      - name: Check wasm32-wasip2 crates (gndli-core, gndli-loader, gndli-web)
+        run: |
+          cargo check -p gndli-core --no-default-features --target wasm32-wasip2
+          cargo check -p gndli-loader --target wasm32-wasip2
+          cargo check -p gndli-web --target wasm32-wasip2
+      - name: Check x86_64-unknown-linux-musl workspace
+        run: |
+          if ! command -v musl-gcc >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          fi
+          RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-linux-musl
+      - name: Verify gndli_web.wasm has zero imports
+        run: |
+          cargo build -p gndli-web --target wasm32-unknown-unknown --lib
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          wasm = Path("target/wasm32-unknown-unknown/debug/gndli_web.wasm")
+          if not wasm.is_file():
+              sys.exit(f"missing {wasm}")
+          with wasm.open("rb") as f:
+              magic = f.read(8)
+              if magic != b"\x00asm\x01\x00\x00\x00":
+                  sys.exit(f"invalid wasm header: {magic!r}")
+              def read_uleb():
+                  val = 0
+                  shift = 0
+                  while True:
+                      b = f.read(1)
+                      if not b:
+                          sys.exit("unexpected EOF reading LEB128")
+                      byte = b[0]
+                      val |= (byte & 0x7F) << shift
+                      if (byte & 0x80) == 0:
+                          return val
+                      shift += 7
+              imports = 0
+              exports = None
+              while True:
+                  sec = f.read(1)
+                  if not sec:
+                      break
+                  sec_id = sec[0]
+                  size = read_uleb()
+                  sec_end = f.tell() + size
+                  if sec_id == 2:
+                      imports = read_uleb()
+                  elif sec_id == 7:
+                      exports = read_uleb()
+                  f.seek(sec_end)
+              if imports != 0:
+                  sys.exit(f"gndli_web.wasm has {imports} imports (expected 0)")
+              if exports != 20:
+                  sys.exit(f"gndli_web.wasm has {exports} exports (expected 20)")
+              print(f"gndli_web.wasm imports: [], exports: {exports}")
+          PY
+      - name: Check C11 header (gondeli.h)
+        run: cc -std=c11 -Werror -pedantic -Wall -Wextra -fsyntax-only -x c crates/gndli-ffi/include/gondeli.h
+      - name: Check Python ctypes bindings (gndli-ffi)
+        run: |
+          cargo build -p gndli-ffi --lib
+          GNDLI_FFI_LIB="$PWD/target/debug/libgndli_ffi.so" python3 -B -m unittest discover -s python/tests -v
+      - name: Check CLI docs parity
+        run: cargo run -p gndli-cli --bin gndli -- project check-docs
+      - name: Run hygiene linter (incl. print_stderr, Gate P+ & typed JSON)
+        run: python3 scripts/lint_hygiene.py --check-print-stderr --gate-p-plus --check-typed-json
+      - name: Check web TypeScript & JS syntax
+        run: |
+          command -v node >/dev/null 2>&1 || { echo "error: node not installed; cannot check web JS" >&2; exit 1; }
+          if ! command -v tsc >/dev/null 2>&1; then
+            npm install --no-audit --no-fund -g typescript@6.0.3
+          fi
+          tsc --noEmit -p crates/gndli-web/web/tsconfig.json
+          python3 scripts/lint_hygiene.py --check-web-ts
+          for js in crates/gndli-web/web/*.js; do
+            node --input-type=module --check < "$js"
+          done
+
+  deny:
+    name: License, Ban & Source Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo-deny (strict)
+        run: |
+          cargo-deny --config deny.toml check licenses bans sources
+          cargo-deny --config deny.toml --all-features check licenses bans sources
+          if [[ -d "${CARGO_HOME:-$HOME/.cargo}/advisory-dbs" ]] && [[ -n "$(ls -A "${CARGO_HOME:-$HOME/.cargo}/advisory-dbs" 2>/dev/null)" ]]; then
+            cargo-deny --config deny.toml --offline check advisories
+          else
+            echo "advisory DB not cached locally; skipping offline advisories check"
+          fi
+
+  fuzz:
+    name: Fuzz Sub-Workspace (LibAFL)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@cargo-deny
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+      - name: Format, clippy, test, and audit fuzz/
+        run: |
+          cd fuzz
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features lua -- -D warnings
+          cargo clippy --lib --bins --features lua -- -D clippy::print_stderr -D warnings
+          cargo test --features lua -- --test-threads=2
+          cargo-deny --config ../deny.toml check licenses bans sources
+          cargo-deny --config ../deny.toml --all-features check licenses bans sources
+
+  platforms:
+    name: Platforms Sub-Workspace (G28)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@cargo-deny
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platforms -> target
+      - name: Format, clippy, wasm32, test, and audit platforms/
+        run: |
+          cd platforms
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --lib --bins -- -D clippy::print_stderr -D warnings
+          cargo check --workspace --exclude gndli-plat-cli --target wasm32-unknown-unknown
+          cargo test --workspace -- --test-threads=2
+          cargo-deny --config ../deny.toml check licenses bans sources
+
+  macos:
+    name: macOS Check & Symlink-Safe Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace (all targets)
+        run: cargo check --workspace --all-targets
+      - name: Test CLI, loader, and sandbox-launch on macOS
+        run: cargo test -p gndli-cli -p gndli-loader -p gndli-sandbox-launch -- --test-threads=2
+
+  corpus-smoke:
+    name: Deterministic Corpus Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify corpus
+        run: python3 eval/corpus_gen/build.py

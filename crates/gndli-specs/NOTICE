@@ -1,0 +1,21 @@
+Gondeli Bundled Tier-1 SLEIGH Processor Specifications (`gndli-specs`)
+Copyright (c) The Gondeli Contributors
+
+This crate bundles precompiled Tier-1 SLEIGH v4 processor specification files
+(`.sla`, `.pspec`, `.cspec`, and `.ldefs`) derived from Ghidra 12.2_PUBLIC,
+developed by the National Security Agency (NSA) and distributed under the
+Apache License, Version 2.0 (see `LICENSE` in this directory).
+
+Included Apache-2.0 processor families (13 `.sla` v4 files):
+- x86: `x86-64.sla`, `x86.sla`
+- AARCH64: `AARCH64.sla`, `AARCH64BE.sla`
+- ARM: `ARM8_le.sla`, `ARM8m_le.sla`, `ARM7_le.sla`
+- RISCV: `riscv.ilp32d.sla`, `riscv.lp64d.sla`
+- MIPS: `mips32le.sla`, `mips32be.sla`, `mips64le.sla`, `mips64be.sla`
+
+Modification notice (Apache License 2.0, Section 4(b)):
+- `data/ARM/data/languages/ARM.ldefs` and `data/MIPS/data/languages/mips.ldefs`
+  have been filtered to retain only `<language>` entries backed by the 13
+  Tier-1 `.sla` files listed above so that no dangling `.sla` references exist.
+- No GPL-licensed Ghidra modules, no AppleSilicon or AndesStar definitions,
+  and no `.slaspec` or `.sinc` source files are included in this crate.

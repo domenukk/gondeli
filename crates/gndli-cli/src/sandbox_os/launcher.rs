@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pure-Rust `gndli-sandbox-launch` (Landlock + seccomp-BPF) fallback backend for `--secure-os`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::args::CliCommand;
+use crate::error::CliError;
+
+use super::{
+    SandboxBind, StagedOutDir, StagedOutFile, StagedOutputs, cleanup_staging, collect_sandbox_io,
+    is_executable_non_symlink, require_backend_bin, resolve_sleigh_env_dirs, spawn_captured,
+    spawn_inherit,
+};
+
+/// Install a post-`execve` seccomp-BPF filter blocking `execve`/`execveat`, `PROT_WRITE|PROT_EXEC`
+/// (`no_rwx`), high-risk kernel syscalls, and (when `no_net` is `true`) socket/network syscalls,
+/// without replacing or adding a Landlock filesystem ruleset.
+///
+/// Fails closed on Linux `x86_64`/`aarch64` if `PR_SET_NO_NEW_PRIVS` or `seccomp` installation
+/// fails, and fails closed on unsupported Linux architectures so `--secure` never silently runs
+/// without post-exec seccomp enforcement on Linux. On non-Linux targets this is a no-op (note
+/// `--secure-os` already fails closed on non-Linux).
+pub fn install_post_exec_seccomp(no_net: bool) -> Result<(), CliError> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let cfg = gndli_sandbox_launch::SeccompConfig {
+            no_net,
+            no_rwx: true,
+            no_exec: true,
+            no_new_exec: true,
+            deny_errno: gndli_sandbox_launch::seccomp::ERRNO_EPERM,
+        };
+        let _applied = gndli_sandbox_launch::apply_seccomp_only(&cfg, true).map_err(|err| {
+            CliError::runtime(format!(
+                "sandbox violation: failed to install post-exec seccomp filter (no_exec): {err}"
+            ))
+        })?;
+        Ok(())
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    {
+        let _unused = no_net;
+        Err(CliError::runtime(
+            "sandbox violation: post-exec seccomp filter is unsupported on this Linux architecture",
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _unused = no_net;
+        Ok(())
+    }
+}
+
+/// Executable name of the pure-Rust Landlock + seccomp-BPF fallback launcher.
+pub const SANDBOX_LAUNCHER_BIN: &str = "gndli-sandbox-launch";
+
+/// Selected OS-enforced sandbox backend for `--secure-os`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OsSandboxBackend {
+    /// Linux `bubblewrap` namespace sandbox (preferred when installed).
+    Bwrap(PathBuf),
+    /// Pure-Rust `gndli-sandbox-launch` Landlock + seccomp-BPF launcher (fallback).
+    Launcher(PathBuf),
+}
+
+/// Locate the `gndli-sandbox-launch` binary (sibling of `self_exe` first, then absolute `PATH`
+/// entries; never relative CWD and never a symbolic link).
+#[must_use]
+pub fn find_sandbox_launcher(self_exe: &Path) -> Option<PathBuf> {
+    let exe_resolved = fs::canonicalize(self_exe).unwrap_or_else(|_err| self_exe.to_path_buf());
+    if let Some(dir) = exe_resolved.parent()
+        && dir.is_absolute()
+    {
+        let sibling = dir.join(SANDBOX_LAUNCHER_BIN);
+        if is_executable_non_symlink(&sibling) {
+            return Some(sibling);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let cand = dir.join(SANDBOX_LAUNCHER_BIN);
+        if is_executable_non_symlink(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Select the `--secure-os` backend, preferring `bwrap` and falling back to
+/// `gndli-sandbox-launch`, or failing closed if neither is available.
+pub fn select_os_sandbox_backend(
+    bwrap: Option<PathBuf>,
+    launcher: Option<PathBuf>,
+) -> Result<OsSandboxBackend, CliError> {
+    if let Some(path) = bwrap {
+        return Ok(OsSandboxBackend::Bwrap(path));
+    }
+    if let Some(path) = launcher {
+        return Ok(OsSandboxBackend::Launcher(path));
+    }
+    Err(CliError::runtime(
+        "OS sandbox (--secure-os) failed: neither `bwrap` nor `gndli-sandbox-launch` was found; refusing to run without OS-enforced isolation",
+    ))
+}
+
+/// Planned `gndli-sandbox-launch` specification (purely inspectable for tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherPlan {
+    /// Complete argument vector passed to `gndli-sandbox-launch` (excluding `argv[0]`).
+    pub launcher_args: Vec<String>,
+    /// Explicit input/output path rules included in `launcher_args`.
+    pub binds: Vec<SandboxBind>,
+    /// Optional staged single `--out` file committed on exit `0`.
+    pub staged_out_file: Option<StagedOutFile>,
+    /// Optional staged `--out` directory committed on exit `0`.
+    pub staged_out_dir: Option<StagedOutDir>,
+}
+
+/// Execute `argv` inside an explicit `gndli-sandbox-launch` binary, inheriting stdio streams.
+pub fn run_in_launcher_inherit(
+    launcher_bin: &Path,
+    self_exe: &Path,
+    argv: &[String],
+    cmd: &CliCommand,
+) -> Result<i32, CliError> {
+    require_backend_bin(launcher_bin, SANDBOX_LAUNCHER_BIN, true)?;
+    let plan = build_launcher_plan(self_exe, argv, cmd)?;
+    let staged = StagedOutputs {
+        file: plan.staged_out_file,
+        dir: plan.staged_out_dir,
+    };
+    spawn_inherit(
+        launcher_bin,
+        SANDBOX_LAUNCHER_BIN,
+        &plan.launcher_args,
+        staged,
+    )
+}
+
+/// Execute `argv` inside an explicit `gndli-sandbox-launch` binary, capturing stdout/stderr.
+pub fn run_in_launcher_captured<W: Write, E: Write>(
+    launcher_bin: &Path,
+    self_exe: &Path,
+    argv: &[String],
+    cmd: &CliCommand,
+    out: &mut W,
+    err: &mut E,
+) -> Result<i32, CliError> {
+    require_backend_bin(launcher_bin, SANDBOX_LAUNCHER_BIN, true)?;
+    let plan = build_launcher_plan(self_exe, argv, cmd)?;
+    let staged = StagedOutputs {
+        file: plan.staged_out_file,
+        dir: plan.staged_out_dir,
+    };
+    spawn_captured(
+        launcher_bin,
+        SANDBOX_LAUNCHER_BIN,
+        &plan.launcher_args,
+        staged,
+        out,
+        err,
+    )
+}
+
+/// Build the full `gndli-sandbox-launch` command-line plan for `argv` without spawning a child.
+pub fn build_launcher_plan(
+    self_exe: &Path,
+    argv: &[String],
+    cmd: &CliCommand,
+) -> Result<LauncherPlan, CliError> {
+    let mut io = collect_sandbox_io(self_exe, argv, cmd, false)?;
+    let sleigh_envs = match resolve_sleigh_env_dirs(&io.cwd) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            cleanup_staging(&io.staged_out_file, &io.staged_out_dir);
+            return Err(err);
+        }
+    };
+    let mut launcher_args: Vec<String> =
+        ["--no-net", "--no-rwx", "--require-landlock", "--chdir", "/"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+    // Canonicalize only the fixed system library paths (handles merged-usr `/lib -> usr/lib`
+    // symlinks) while keeping user-supplied paths strictly un-canonicalized and symlink-rejected.
+    let mut sys_ro = BTreeSet::new();
+    for cand in [
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+    ] {
+        if let Ok(canon) = fs::canonicalize(cand) {
+            sys_ro.insert(canon);
+        }
+    }
+    for dir in sys_ro {
+        launcher_args.extend(["--ro".into(), dir.to_string_lossy().into_owned()]);
+    }
+    let exe_str = io.exe_canon.to_string_lossy().into_owned();
+    launcher_args.extend(["--ro".into(), exe_str.clone()]);
+
+    for entry in sleigh_envs {
+        let host_s = entry.host.to_string_lossy().into_owned();
+        launcher_args.extend(["--setenv".into(), format!("{}={host_s}", entry.env_key)]);
+        if !io.binds.iter().any(|b| b.read_only && b.host == entry.host) {
+            io.binds.push(SandboxBind {
+                host: entry.host,
+                guest: host_s,
+                read_only: true,
+            });
+        }
+    }
+    for b in &io.binds {
+        let flag = if b.read_only { "--ro" } else { "--rw" };
+        launcher_args.extend([flag.into(), b.host.to_string_lossy().into_owned()]);
+    }
+    launcher_args.extend(["--".into(), exe_str]);
+    launcher_args.extend(io.child_argv);
+
+    Ok(LauncherPlan {
+        launcher_args,
+        binds: io.binds,
+        staged_out_file: io.staged_out_file,
+        staged_out_dir: io.staged_out_dir,
+    })
+}

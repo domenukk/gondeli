@@ -1,0 +1,40 @@
+[package]
+name = "gndli-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 3 multi-chip fabric, MMU/IOMMU, trust domains, peripherals, and platform SDK."
+
+[lints]
+workspace = true
+
+[features]
+default = ["gdb", "jit"]
+gdb = ["dep:gdbstub"]
+jit = ["gndli-jit/cit-runtime", "gndli-jit/cranelift"]
+dynamic-plugins = ["dep:libloading"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-sleigh.workspace = true
+gndli-emu.workspace = true
+gndli-jit = { workspace = true, default-features = false }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+bitflags.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+gdbstub = { workspace = true, default-features = false, features = ["alloc"], optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libloading = { workspace = true, optional = true }
+
+[dev-dependencies]
+roxmltree.workspace = true

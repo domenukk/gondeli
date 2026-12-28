@@ -1,0 +1,31 @@
+[package]
+name = "gndli-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Layer 5 thin C ABI bindings for embedding Gondeli."
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["bundled-specs"]
+bundled-specs = ["gndli-agent/bundled-specs"]
+lua = ["gndli-agent/lua"]
+vcs-jj = ["gndli-agent/vcs-jj"]
+polyglot = ["gndli-agent/polyglot"]
+dynamic-plugins = ["gndli-agent/dynamic-plugins"]
+
+[dependencies]
+gndli-core.workspace = true
+gndli-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
