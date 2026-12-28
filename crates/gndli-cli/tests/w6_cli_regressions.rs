@@ -698,8 +698,18 @@ fn sandbox_os_plan_hardening() {
 #[cfg(unix)]
 #[test]
 fn serve_daemon_tap_socket_accepts_and_replies() {
-    let dir = tmp_dir("tap");
-    let sock_path = dir.join("daemon.sock");
+    // Keep the Unix domain socket path well below macOS's 104-byte `SUN_LEN` limit
+    // (`/var/folders/.../T/` can already be ~50+ bytes on macOS runners).
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = if cfg!(target_os = "macos") && PathBuf::from("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("gtap_{}_{n}", std::process::id()));
+    let _rm = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("d.s");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gndli"))
         .args([
             "serve",
