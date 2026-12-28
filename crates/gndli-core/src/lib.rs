@@ -11,7 +11,9 @@
 extern crate alloc;
 
 pub mod bytes;
+pub mod codec;
 pub mod db;
+pub mod elf_auxv;
 pub mod entities;
 pub mod error;
 pub mod fast_map;
@@ -36,7 +38,9 @@ pub use bytes::{
     read_u64_le, write_u16_be, write_u16_le, write_u32_be, write_u32_le, write_u64_be,
     write_u64_le,
 };
+pub use codec::{CodecError, decode_hex, decode_hex_bounded, encode_hex, parse_arch, parse_endian};
 pub use db::{ProgramDb, ProgramView};
+pub use elf_auxv::{ElfAuxvInfo, ElfProgramHeader};
 pub use entities::{
     Annotation, CallFixupRef, ContextPaint, Function, IndirectEdge, Relocation, Symbol, SymbolKind,
 };

@@ -11,6 +11,7 @@ use gndli_core::{
 use gndli_sleigh::IsaInfo;
 
 use crate::error::EmuExit;
+use crate::linux_abi_ext::{ExtLinuxAbi, encode_syscall_result};
 use crate::linux_user::set_tls_pointer;
 use crate::mem::SoftMmu;
 use crate::state::CpuState;
@@ -340,7 +341,9 @@ impl ThreadState {
         let flags = args[0];
         let child_stack = args[1];
         let ptid = args[2];
-        let (ctid, newtls) = if matches!(isa.arch, ArchId::X86_64) {
+        let generic_order = matches!(isa.arch, ArchId::X86_64)
+            || ExtLinuxAbi::detect(isa) == Some(ExtLinuxAbi::LoongArch64);
+        let (ctid, newtls) = if generic_order {
             (args[3], args[4])
         } else {
             // Linux `CONFIG_CLONE_BACKWARDS` (aarch64, riscv64, arm).
@@ -762,9 +765,12 @@ pub(crate) fn write_ret(
         ArchId::Arm | ArchId::Thumb => &["r0", "R0"],
         ArchId::Riscv64 | ArchId::Riscv32 => &["a0", "x10"],
         _ => {
-            return Err(EmuExit::HostTrap(format!(
-                "{addr}: unsupported syscall arch"
-            )));
+            let Some(ext) = ExtLinuxAbi::detect(isa) else {
+                return Err(EmuExit::HostTrap(format!(
+                    "{addr}: unsupported syscall arch"
+                )));
+            };
+            return write_ext_ret(cpu, isa, ext, ret, addr);
         }
     };
     for &n in names {
@@ -775,4 +781,34 @@ pub(crate) fn write_ret(
     Err(EmuExit::HostTrap(format!(
         "{addr}: missing syscall return register"
     )))
+}
+
+/// Write a syscall result for an extra Linux ABI, applying its error-flag convention
+/// (MIPS `a3`, PPC `cr0.SO`).
+pub(crate) fn write_ext_ret(
+    cpu: &mut CpuState,
+    isa: &IsaInfo,
+    ext: ExtLinuxAbi,
+    ret: i64,
+    addr: Address,
+) -> Result<(), EmuExit> {
+    let regs = ext.regs();
+    let encoded = encode_syscall_result(ext.error_convention(), ret);
+    let set_any = |cpu: &mut CpuState, names: &[&str], val: u64| -> Result<(), EmuExit> {
+        if names
+            .iter()
+            .any(|n| cpu.set_reg(isa, n, u128::from(val)).is_ok())
+        {
+            Ok(())
+        } else {
+            Err(EmuExit::HostTrap(format!(
+                "{addr}: missing {ext:?} syscall register {names:?}"
+            )))
+        }
+    };
+    set_any(cpu, regs.ret, encoded.value)?;
+    if let (Some(names), Some(flag)) = (regs.err_flag, encoded.err_flag) {
+        set_any(cpu, names, flag)?;
+    }
+    Ok(())
 }

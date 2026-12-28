@@ -12,14 +12,21 @@ pub mod alloc_dropin;
 mod alloc_mem;
 pub mod alloc_wire;
 pub mod elf_auxv;
+pub mod elf_interp;
 pub mod error;
 pub mod float_ops;
 pub mod interp;
+pub mod linux_abi_ext;
 pub mod linux_user;
+pub mod linux_user_config;
+mod linux_user_fs;
 mod linux_user_helpers;
+#[cfg(not(target_arch = "wasm32"))]
+mod linux_user_hostfs;
 mod linux_user_io;
 mod linux_user_proc;
 mod linux_user_stack;
+mod linux_user_stat;
 mod linux_user_threads;
 pub mod mem;
 pub mod overlay_handlers;
@@ -55,17 +62,23 @@ pub use alloc_wire::{
     guest_strnlen, read_call_arg, return_from_hook, validate_confined_preload_path,
     validate_preload_et_dyn,
 };
-pub use elf_auxv::ElfAuxvInfo;
+pub use elf_auxv::{ElfAuxvInfo, ElfProgramHeader};
+pub use elf_interp::{AuxvEntry, ElfExecRequest, ElfLoadError, ElfLoadReport};
 pub use error::{EmuError, EmuExit, MemAccessFault, MemFaultKind, SanitizerKind};
 pub use float_ops::{FloatEvalResult, eval_fcos, eval_float_op, eval_fscale, eval_fsin};
 pub use interp::{
     DEFAULT_DECODE_CACHE_CAPACITY, DEFAULT_MAX_PCODE_OPS_PER_INSN, EmuSnapshot, Emulator,
     EmulatorConfig,
 };
+pub use linux_abi_ext::{ExtAbiRegs, ExtLinuxAbi, ExtSyscallResult, SyscallErrorConvention};
 pub use linux_user::{
-    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_HWCAP, AT_NULL,
+    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
     AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, DEFAULT_BRK_BASE,
     DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, LinuxUserEnv, set_tls_pointer,
+};
+pub use linux_user_config::{
+    GuestInputSource, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxUserConfig,
+    LinuxUserConfigError, ReaderSource, SharedInputSource, SharedOutputSink, WriterSink,
 };
 pub use mem::{
     DEFAULT_TLB_ENTRIES, DirtyLog, DirtyRestoreReport, FastReadPage, L1_ENTRIES, L1_SHIFT,

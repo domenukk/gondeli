@@ -11,6 +11,19 @@ use crate::float_ops::eval_float_op;
 use crate::overlay_handlers::{UserOpContext, UserOpOutcome};
 use crate::value::{MAX_VALUE_BYTES, Value, sign_extend_u64, validate_width};
 
+#[cfg(test)]
+mod tests;
+
+/// Maximum operand width in bytes forwarded to `CodeInjector::on_arith` (scalar `u64` lanes).
+const MAX_ARITH_HOOK_BYTES: usize = 8;
+
+/// Returns `true` for the wrapping P-Code arithmetic ops forwarded to `CodeInjector::on_arith`
+/// so opt-in sanitizers (e.g. `UbsanChecker::set_check_signed_overflow`) can observe them.
+#[inline]
+const fn is_signed_overflow_candidate(op: PcodeOp) -> bool {
+    matches!(op, PcodeOp::IntAdd | PcodeOp::IntSub | PcodeOp::IntMult)
+}
+
 pub(super) enum OpFlow {
     Next,
     JumpOp(usize),
@@ -53,6 +66,10 @@ impl Emulator {
         shift_fixup: &mut Option<X86ShiftOfFixup>,
     ) -> Result<OpFlow, EmuExit> {
         let addr = decoded.addr;
+        // Zero-cost without an injector: the op match fails or the `injector` check short-circuits.
+        let arith_pre_notified = is_signed_overflow_candidate(inst.op)
+            && self.injector.is_some()
+            && self.notify_side_effect_free_arith(inst, addr);
         if !self.shadow.mode().is_enabled()
             && shift_fixup.is_none()
             && self.try_exec_scalar_le(inst, addr)
@@ -433,12 +450,18 @@ impl Emulator {
                 let (out, _) = req_out()?;
                 let a = self.read_operand(req_in(0)?, addr)?;
                 let b = self.read_operand(req_in(1)?, addr)?;
+                if !arith_pre_notified {
+                    self.notify_arith_values(addr, inst.op, &a, &b);
+                }
                 self.write_output(out, &a.wrapping_add(&b), addr)?;
             }
             PcodeOp::IntSub => {
                 let (out, _) = req_out()?;
                 let a = self.read_operand(req_in(0)?, addr)?;
                 let b = self.read_operand(req_in(1)?, addr)?;
+                if !arith_pre_notified {
+                    self.notify_arith_values(addr, inst.op, &a, &b);
+                }
                 self.write_output(out, &a.wrapping_sub(&b), addr)?;
             }
             PcodeOp::IntCarry => {
@@ -550,6 +573,9 @@ impl Emulator {
                 let (out, _) = req_out()?;
                 let a = self.read_operand(req_in(0)?, addr)?;
                 let b = self.read_operand(req_in(1)?, addr)?;
+                if !arith_pre_notified {
+                    self.notify_arith_values(addr, inst.op, &a, &b);
+                }
                 self.write_output(out, &a.wrapping_mul(&b), addr)?;
             }
             PcodeOp::IntDiv | PcodeOp::IntRem => {
@@ -762,6 +788,45 @@ impl Emulator {
             self.shadow.propagate_op(&self.info, inst, None);
         }
         Ok(OpFlow::Next)
+    }
+
+    /// Forwards resolved `IntAdd`/`IntSub`/`IntMult` operands to an active injector's
+    /// `on_arith` when both inputs live in side-effect-free (non-RAM) spaces, *before* the
+    /// scalar fast path runs (it has no arithmetic hook of its own). Returns `true` when the
+    /// injector was notified so the generic path does not notify a second time; RAM-backed
+    /// operands are left to the generic path so memory hooks fire exactly once.
+    fn notify_side_effect_free_arith(&mut self, inst: &PcodeInst, addr: Address) -> bool {
+        if !self.injector.as_deref().is_some_and(|inj| inj.is_active()) {
+            return false;
+        }
+        let [in0, in1] = inst.inputs.as_slice() else {
+            return false;
+        };
+        let (in0, in1) = (*in0, *in1);
+        if in0.size as usize > MAX_ARITH_HOOK_BYTES
+            || in1.size as usize > MAX_ARITH_HOOK_BYTES
+            || self.is_ram_space(in0.space)
+            || self.is_ram_space(in1.space)
+        {
+            return false;
+        }
+        // A failed read is re-attempted (and reported) by the generic path, which then notifies.
+        let (Ok(a), Ok(b)) = (self.read_operand(in0, addr), self.read_operand(in1, addr)) else {
+            return false;
+        };
+        self.notify_arith_values(addr, inst.op, &a, &b);
+        true
+    }
+
+    /// Invokes `on_arith` on an active injector for scalar (`<= 8`-byte) operands.
+    fn notify_arith_values(&mut self, addr: Address, op: PcodeOp, a: &Value, b: &Value) {
+        if a.len() <= MAX_ARITH_HOOK_BYTES
+            && b.len() <= MAX_ARITH_HOOK_BYTES
+            && let Some(inj) = self.injector.as_deref_mut()
+            && inj.is_active()
+        {
+            inj.on_arith(addr, op, a.as_u64(), b.as_u64(), a.len() as u32);
+        }
     }
 
     // HYGIENE: branch target resolution passes decoded instruction context cleanly

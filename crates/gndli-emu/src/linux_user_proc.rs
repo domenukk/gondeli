@@ -10,27 +10,26 @@ use std::collections::{BTreeMap, VecDeque};
 use gndli_core::{Address, AddressSpaceId, ArchId, FastMap, new_fast_map};
 use gndli_sleigh::IsaInfo;
 
-use crate::elf_auxv::ElfAuxvInfo;
+use crate::elf_interp::{
+    EXEC_STACK_SIZE, ElfLoadPlan, MIN_BRK_FLOOR, apply_elf_plan, choose_interp_base, image_span,
+    main_load_bias, plan_elf_image, validate_elf_for_isa,
+};
 use crate::error::EmuExit;
-use crate::linux_user::DEFAULT_STACK_TOP;
+use crate::linux_abi_ext::ExtLinuxAbi;
+use crate::linux_user::{DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP};
 use crate::linux_user_threads::{ReservationSet, ThreadState, syscall_insn_len, write_ret};
 use crate::mem::{MemSnapshot, PAGE_MASK, PAGE_SIZE, PagePerm, SoftMmu};
 use crate::state::CpuState;
 
 const ECHILD: i64 = -10;
 const ENOENT: i64 = -2;
-const ENOEXEC: i64 = -8;
 const EFAULT: i64 = -14;
 const ENOMEM: i64 = -12;
 const WNOHANG: u64 = 1;
-const PT_LOAD: u32 = 1;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PF_R: u32 = 4;
 const MAX_CSTR: usize = 4_096;
 const MAX_VEC: usize = 256;
 const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_EXEC_MEM_BYTES: u64 = 256 * 1024 * 1024;
+const SYSCALL_ARG_COUNT: usize = 6;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProcContext {
@@ -310,190 +309,57 @@ pub(crate) struct LoadedExec {
     pub max_end: u64,
     pub auxv: Vec<(u64, u64)>,
     pub thumb: bool,
+    /// Lowest address the anonymous `mmap` cursor may hand out (past any interpreter).
+    pub mmap_floor: u64,
 }
 
-/// Replace `space` with the `PT_LOAD` segments of `image` and a fresh 2 MiB stack.
+/// Replace `space` with the `PT_LOAD` segments of `image` (plus its `PT_INTERP` interpreter
+/// `interp`, when given) and a fresh 2 MiB stack. All validation happens before the caller's
+/// address space is cleared; any mapping failure restores the previous memory snapshot.
 pub(crate) fn load_exec_elf(
     image: &[u8],
+    interp: Option<&[u8]>,
     mmu: &mut SoftMmu,
     space: AddressSpaceId,
     isa: &IsaInfo,
 ) -> Result<LoadedExec, i64> {
-    let info = ElfAuxvInfo::parse(image).ok_or(ENOEXEC)?;
-    let is_64 = image[4] == 2;
-    let be = image[5] == 2;
-    if is_64 != (isa.addr_bits >= 64) {
-        return Err(ENOEXEC);
-    }
-    if be != (isa.endian == gndli_core::Endianness::Big) {
-        return Err(ENOEXEC);
-    }
-    let e_machine = image.get(18..20).ok_or(ENOEXEC).map(|b| {
-        if be {
-            u16::from_be_bytes([b[0], b[1]])
-        } else {
-            u16::from_le_bytes([b[0], b[1]])
+    let info = validate_elf_for_isa(image, isa)?;
+    let bias = main_load_bias(&info);
+    let main_plan = plan_elf_image(image, isa, bias)?;
+    let max_end = main_plan.end.max(MIN_BRK_FLOOR);
+    let interp_plan = match interp {
+        None => None,
+        Some(bytes) => {
+            let iinfo = validate_elf_for_isa(bytes, isa)?;
+            // Address space is cleared below, so only the main image constrains placement.
+            let floor = DEFAULT_MMAP_BASE.max(main_plan.end);
+            let base = choose_interp_base(
+                &SoftMmu::new(),
+                space,
+                floor,
+                image_span(&iinfo),
+                isa.addr_bits,
+            )?;
+            let ibias = base.wrapping_sub(iinfo.min_load_vaddr & !PAGE_MASK);
+            Some(InterpPlacement {
+                base,
+                plan: plan_elf_image(bytes, isa, ibias)?,
+            })
         }
-    })?;
-    let expected_machine = match isa.arch {
-        ArchId::X86_64 => Some(62u16),
-        ArchId::X86 => Some(3),
-        ArchId::Aarch64 => Some(183),
-        ArchId::Arm | ArchId::Thumb => Some(40),
-        ArchId::Riscv64 | ArchId::Riscv32 => Some(243),
-        ArchId::Mips32 | ArchId::Mips64 => Some(8),
-        _ => None,
     };
-    if let Some(want) = expected_machine
-        && e_machine != want
-    {
-        return Err(ENOEXEC);
-    }
-    let e_phoff = if is_64 {
-        r64(image, 32, be)
-    } else {
-        r32(image, 28, be).map(u64::from)
-    }
-    .ok_or(ENOEXEC)?;
-    let min_ent = if is_64 { 56u64 } else { 32u64 };
-    if info.phent < min_ent {
-        return Err(ENOEXEC);
-    }
-    let load_bias = if info.is_pie && info.min_load_vaddr == 0 {
-        0x0040_0000u64
-    } else {
-        0
-    };
-    let mut segs = Vec::new();
-    for i in 0..info.phnum.min(4096) {
-        let off = e_phoff
-            .checked_add(i.checked_mul(info.phent).ok_or(ENOEXEC)?)
-            .and_then(|v| usize::try_from(v).ok()) // HYGIENE: checked ELF phdr bounds
-            .ok_or(ENOEXEC)?;
-        let (pt, pf, poff, pv, pfs, pms) = if is_64 {
-            (
-                r32(image, off, be).ok_or(ENOEXEC)?,
-                r32(image, off + 4, be).ok_or(ENOEXEC)?,
-                r64(image, off + 8, be).ok_or(ENOEXEC)?,
-                r64(image, off + 16, be).ok_or(ENOEXEC)?,
-                r64(image, off + 32, be).ok_or(ENOEXEC)?,
-                r64(image, off + 40, be).ok_or(ENOEXEC)?,
-            )
-        } else {
-            (
-                r32(image, off, be).ok_or(ENOEXEC)?,
-                r32(image, off + 24, be).ok_or(ENOEXEC)?,
-                u64::from(r32(image, off + 4, be).ok_or(ENOEXEC)?),
-                u64::from(r32(image, off + 8, be).ok_or(ENOEXEC)?),
-                u64::from(r32(image, off + 16, be).ok_or(ENOEXEC)?),
-                u64::from(r32(image, off + 20, be).ok_or(ENOEXEC)?),
-            )
-        };
-        if pt != PT_LOAD || pms == 0 {
-            continue;
-        }
-        if pfs > pms {
-            return Err(ENOEXEC);
-        }
-        let end_off = poff.checked_add(pfs).ok_or(ENOEXEC)?;
-        if end_off > image.len() as u64 {
-            return Err(ENOEXEC);
-        }
-        let vaddr = pv.checked_add(load_bias).ok_or(ENOEXEC)?;
-        segs.push((pf, poff as usize, vaddr, pfs as usize, pms));
-    }
-    if segs.is_empty() {
-        return Err(ENOEXEC);
-    }
-    // Validate bounds, cap total virtual image bytes, and union permissions for any shared 4 KiB
-    // pages BEFORE clearing the caller's address space.
-    let max_pages = (MAX_EXEC_MEM_BYTES / PAGE_SIZE as u64) as usize;
-    let mut page_perms: BTreeMap<u64, PagePerm> = BTreeMap::new();
-    let mut max_end = 0x1000_0000u64;
-    for &(pf, _, vaddr, _, memsz) in &segs {
-        let mut bits = PagePerm::MAP.bits() | PagePerm::INIT.bits();
-        if (pf & PF_R) != 0 {
-            bits |= PagePerm::READ.bits();
-        }
-        if (pf & PF_W) != 0 {
-            bits |= PagePerm::WRITE.bits();
-        }
-        if (pf & PF_X) != 0 {
-            bits |= PagePerm::EXEC.bits();
-        }
-        let perm = PagePerm::from_bits_retain(bits);
-        let page_base = vaddr & !PAGE_MASK;
-        let span_end = vaddr.checked_add(memsz).ok_or(ENOMEM)?;
-        let map_len = (span_end - page_base)
-            .checked_add(PAGE_MASK)
-            .ok_or(ENOMEM)?
-            & !PAGE_MASK;
-        let npages = (map_len.max(PAGE_SIZE as u64)) / PAGE_SIZE as u64;
-        if npages > max_pages as u64 {
-            return Err(ENOMEM);
-        }
-        for p in 0..npages {
-            let paddr = page_base.checked_add(p * PAGE_SIZE as u64).ok_or(ENOMEM)?;
-            let entry = page_perms.entry(paddr).or_insert(PagePerm::empty());
-            *entry |= perm;
-            if page_perms.len() > max_pages {
-                return Err(ENOMEM);
-            }
-        }
-        if span_end > max_end {
-            max_end = span_end;
-        }
-    }
-    let stack_size = 2 * 1024 * 1024u64;
     let prev_mem = mmu.snapshot();
     mmu.clear_space(space);
-    let mut map_run = |run_start: u64, run_len: u64, run_perm: PagePerm| -> Result<(), i64> {
-        mmu.map_range(Address::new(space, run_start), run_len, run_perm)
-            .map_err(|_| ENOMEM)
-    };
-    let mut run: Option<(u64, u64, PagePerm)> = None;
-    let mut load_res: Result<(), i64> = Ok(());
-    for (&paddr, &perm) in &page_perms {
-        match run {
-            Some((rs, rl, rp)) if rs.checked_add(rl) == Some(paddr) && rp == perm => {
-                run = Some((rs, rl + PAGE_SIZE as u64, rp));
-            }
-            Some((rs, rl, rp)) => {
-                if let Err(e) = map_run(rs, rl, rp) {
-                    load_res = Err(e);
-                    break;
-                }
-                run = Some((paddr, PAGE_SIZE as u64, perm));
-            }
-            None => run = Some((paddr, PAGE_SIZE as u64, perm)),
-        }
-    }
+    let mut load_res = apply_elf_plan(&main_plan, image, mmu, space);
     if load_res.is_ok()
-        && let Some((rs, rl, rp)) = run
+        && let (Some(placed), Some(bytes)) = (&interp_plan, interp)
     {
-        load_res = map_run(rs, rl, rp);
-    }
-    if load_res.is_ok() {
-        for (_, poff, vaddr, filesz, _) in segs {
-            if filesz > 0
-                && mmu
-                    .write_bytes_raw(
-                        Address::new(space, vaddr),
-                        &image[poff..poff + filesz],
-                        true,
-                    )
-                    .is_err()
-            {
-                load_res = Err(ENOMEM);
-                break;
-            }
-        }
+        load_res = apply_elf_plan(&placed.plan, bytes, mmu, space);
     }
     if load_res.is_ok() {
         load_res = mmu
             .map_range(
-                Address::new(space, DEFAULT_STACK_TOP - stack_size),
-                stack_size,
+                Address::new(space, DEFAULT_STACK_TOP - EXEC_STACK_SIZE),
+                EXEC_STACK_SIZE,
                 PagePerm::RW | PagePerm::INIT,
             )
             .map_err(|_| ENOMEM);
@@ -503,20 +369,28 @@ pub(crate) fn load_exec_elf(
         return Err(e);
     }
     mmu.record_code_space_invalidation(space);
-    let raw_entry = info.entry.wrapping_add(load_bias);
-    let thumb = matches!(isa.arch, ArchId::Thumb)
-        || (matches!(isa.arch, ArchId::Arm) && (raw_entry & 1) != 0);
-    let entry = if matches!(isa.arch, ArchId::Arm | ArchId::Thumb) {
-        raw_entry & !1
-    } else {
-        raw_entry
-    };
-    Ok(LoadedExec {
-        entry,
-        max_end,
-        auxv: info.to_auxv_pairs(load_bias),
-        thumb,
+    Ok(match &interp_plan {
+        Some(placed) => LoadedExec {
+            entry: placed.plan.entry,
+            max_end,
+            auxv: info.to_dynamic_auxv_pairs(bias, placed.base),
+            thumb: placed.plan.thumb,
+            mmap_floor: DEFAULT_MMAP_BASE.max(placed.plan.end.next_multiple_of(PAGE_SIZE as u64)),
+        },
+        None => LoadedExec {
+            entry: main_plan.entry,
+            max_end,
+            auxv: info.to_auxv_pairs(bias),
+            thumb: main_plan.thumb,
+            mmap_floor: DEFAULT_MMAP_BASE,
+        },
     })
+}
+
+/// Placement of a `PT_INTERP` interpreter inside a freshly cleared address space.
+struct InterpPlacement {
+    base: u64,
+    plan: ElfLoadPlan,
 }
 
 /// Reset architectural context for an `execve` target (preserving `icount`).
@@ -546,6 +420,8 @@ pub(crate) struct SyscallAbi {
 pub(crate) struct ResolvedSyscallAbi {
     pub abi: SyscallAbi,
     pub ret_vn: gndli_core::Varnode,
+    /// Extra Linux ABI (i386, MIPS, PPC64, LoongArch64) sharing the dispatch core, if any.
+    pub ext: Option<ExtLinuxAbi>,
 }
 
 /// Cached syscall ABI register varnodes for one [`IsaInfo`], avoiding 8 `RegisterMap` string
@@ -559,6 +435,11 @@ pub(crate) struct CachedSyscallAbi {
     num: gndli_core::Varnode,
     args: [gndli_core::Varnode; 6],
     pub(crate) ret: gndli_core::Varnode,
+    ext: Option<ExtLinuxAbi>,
+    /// Stack pointer for ABIs passing trailing syscall arguments on the stack (MIPS O32).
+    stack_sp: Option<gndli_core::Varnode>,
+    /// Number of leading register-passed arguments (`6` unless `stack_sp` is set).
+    reg_args: usize,
 }
 
 impl CachedSyscallAbi {
@@ -643,9 +524,12 @@ impl CachedSyscallAbi {
                 )
             }
             other => {
-                return Err(EmuExit::HostTrap(format!(
-                    "{addr}: LinuxUserEnv does not support arch {other}"
-                )));
+                let Some(ext) = ExtLinuxAbi::detect(isa) else {
+                    return Err(EmuExit::HostTrap(format!(
+                        "{addr}: LinuxUserEnv does not support arch {other}"
+                    )));
+                };
+                return Self::resolve_ext(isa, addr, ext);
             }
         };
         Ok(Self {
@@ -656,6 +540,54 @@ impl CachedSyscallAbi {
             num,
             args,
             ret,
+            ext: None,
+            stack_sp: None,
+            reg_args: SYSCALL_ARG_COUNT,
+        })
+    }
+
+    fn resolve_ext(isa: &IsaInfo, addr: Address, ext: ExtLinuxAbi) -> Result<Self, EmuExit> {
+        let find = |names: &[&str]| -> Result<gndli_core::Varnode, EmuExit> {
+            names
+                .iter()
+                .find_map(|n| isa.registers.varnode_by_name(n))
+                .ok_or_else(|| {
+                    EmuExit::HostTrap(format!(
+                        "{addr}: missing {ext:?} syscall register {names:?}"
+                    ))
+                })
+        };
+        let regs = ext.regs();
+        let num = find(regs.num)?;
+        let ret = find(regs.ret)?;
+        let stack_sp = match ext.o32_stack_arg_offset() {
+            Some(_) => Some(find(ext.stack_pointer_names())?),
+            None => None,
+        };
+        let mut reg_args = 0usize;
+        let mut args = [ret; SYSCALL_ARG_COUNT];
+        for (slot, names) in args.iter_mut().zip(regs.args.iter()) {
+            if names.is_empty() {
+                break;
+            }
+            *slot = find(names)?;
+            reg_args += 1;
+        }
+        if let Some(names) = regs.err_flag {
+            // Validate eagerly so a missing flag register fails at first syscall, not on error.
+            let _flag_vn = find(names)?;
+        }
+        Ok(Self {
+            arch: isa.arch,
+            reg_space: isa.register_space,
+            reg_count: isa.registers.all().len(),
+            lang_id: isa.language_id.clone(),
+            num,
+            args,
+            ret,
+            ext: Some(ext),
+            stack_sp,
+            reg_args,
         })
     }
 }
@@ -663,6 +595,7 @@ impl CachedSyscallAbi {
 pub(crate) fn read_syscall_abi_cached(
     cache: &mut Option<Box<CachedSyscallAbi>>,
     cpu: &CpuState,
+    mmu: &mut SoftMmu,
     isa: &IsaInfo,
     addr: Address,
 ) -> Result<ResolvedSyscallAbi, EmuExit> {
@@ -682,19 +615,35 @@ pub(crate) fn read_syscall_abi_cached(
             .map(|v| v.as_u64())
             .map_err(|e| EmuExit::HostTrap(format!("{addr}: {e}")))
     };
+    let mut args = [0u64; SYSCALL_ARG_COUNT];
+    for (slot, &vn) in args.iter_mut().zip(c.args.iter()).take(c.reg_args) {
+        *slot = read_one(vn)?;
+    }
+    if let (Some(sp_vn), Some(base_off)) = (
+        c.stack_sp,
+        c.ext.and_then(ExtLinuxAbi::o32_stack_arg_offset),
+    ) {
+        let sp = read_one(sp_vn)?;
+        let word = u64::from(isa.addr_bits.min(u64::BITS) / u8::BITS);
+        for (i, slot) in args.iter_mut().enumerate().skip(c.reg_args) {
+            let off = base_off + (i - c.reg_args) as u64 * word;
+            // Unreadable stack slots read as `0` (the kernel would fault the syscall instead).
+            *slot = mmu
+                .read_int(
+                    Address::new(isa.default_space, sp.wrapping_add(off)),
+                    word as usize,
+                    isa.endian,
+                )
+                .map_or(0, |v| v as u64);
+        }
+    }
     Ok(ResolvedSyscallAbi {
         abi: SyscallAbi {
             num: read_one(c.num)?,
-            args: [
-                read_one(c.args[0])?,
-                read_one(c.args[1])?,
-                read_one(c.args[2])?,
-                read_one(c.args[3])?,
-                read_one(c.args[4])?,
-                read_one(c.args[5])?,
-            ],
+            args,
         },
         ret_vn: c.ret,
+        ext: c.ext,
     })
 }
 
@@ -705,6 +654,13 @@ pub(crate) fn set_sp_reg(cpu: &mut CpuState, isa: &IsaInfo, sp: u64) -> Result<(
         ArchId::Arm | ArchId::Thumb => &["sp", "SP", "r13"],
         ArchId::Riscv64 | ArchId::Riscv32 => &["sp", "x2"],
         _ => {
+            if let Some(ext) = ExtLinuxAbi::detect(isa) {
+                for &n in ext.stack_pointer_names() {
+                    if cpu.set_reg(isa, n, u128::from(sp)).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
             if let Some(sp_name) = isa.stack_pointer.as_deref() {
                 return cpu
                     .set_reg(isa, sp_name, u128::from(sp))
@@ -722,24 +678,6 @@ pub(crate) fn set_sp_reg(cpu: &mut CpuState, isa: &IsaInfo, sp: u64) -> Result<(
         "missing stack pointer register for {}",
         isa.arch
     )))
-}
-
-fn r32(b: &[u8], off: usize, be: bool) -> Option<u32> {
-    let s: [u8; 4] = b.get(off..off + 4)?.try_into().ok()?; // HYGIENE: exact 4-byte slice
-    Some(if be {
-        u32::from_be_bytes(s)
-    } else {
-        u32::from_le_bytes(s)
-    })
-}
-
-fn r64(b: &[u8], off: usize, be: bool) -> Option<u64> {
-    let s: [u8; 8] = b.get(off..off + 8)?.try_into().ok()?; // HYGIENE: exact 8-byte slice
-    Some(if be {
-        u64::from_be_bytes(s)
-    } else {
-        u64::from_le_bytes(s)
-    })
 }
 
 #[cfg(test)]

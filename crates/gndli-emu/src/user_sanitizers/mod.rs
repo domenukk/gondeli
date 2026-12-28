@@ -5,7 +5,8 @@
 //!
 //! - [`Tsan4B`]: 4-byte-granule, 4-slot shadow-state data-race detector backed by per-thread
 //!   vector clocks (happens-before edges for thread spawn, join, mutex lock/unlock).
-//! - [`UbsanChecker`]: signed overflow (add/sub/mul), invalid shift width/negative shift,
+//! - [`UbsanChecker`]: signed overflow (add/sub/mul; interpreter-driven checks are opt-in via
+//!   [`UbsanChecker::set_check_signed_overflow`]), invalid shift width/negative shift,
 //!   division by zero / `INT_MIN / -1`, null dereference, and misaligned access checks.
 //! - [`LsanScanner`]: deterministic conservative mark-and-sweep leak detector over live
 //!   [`DropInAllocator`] allocations seeded from guest registers and mapped stack/data roots.
@@ -26,6 +27,12 @@ use crate::mem::{PAGE_SIZE, SoftMmu};
 use crate::sanitizer::CodeInjector;
 use crate::state::CpuState;
 use crate::vmi::{ViolationCode, ViolationRecord, ViolationRing};
+
+mod cxx_eh;
+#[cfg(test)]
+mod tests;
+
+pub use cxx_eh::CxxEhBudget;
 
 /// Default maximum recorded user-sanitizer findings before dropping new entries.
 pub const DEFAULT_MAX_SANITIZER_FINDINGS: usize = 4_096;
@@ -379,6 +386,7 @@ pub struct UbsanChecker {
     enabled: bool,
     trap_on_error: bool,
     check_alignment: bool,
+    check_signed_overflow: bool,
     findings: Vec<UserSanitizerFinding>,
     max_findings: usize,
     current_pc: u64,
@@ -399,6 +407,7 @@ impl UbsanChecker {
             enabled: true,
             trap_on_error: false,
             check_alignment: false,
+            check_signed_overflow: false,
             findings: Vec::new(),
             max_findings: DEFAULT_MAX_SANITIZER_FINDINGS,
             current_pc: 0,
@@ -445,6 +454,25 @@ impl UbsanChecker {
     #[must_use]
     pub const fn checks_alignment(&self) -> bool {
         self.check_alignment
+    }
+
+    /// Configure whether [`UserSanitizerSuite`]'s `CodeInjector::on_arith` hook checks P-Code
+    /// `IntAdd`/`IntSub`/`IntMult` for signed two's-complement overflow (defaults to `false`).
+    ///
+    /// P-Code does not distinguish wrapping unsigned arithmetic (pointer math, hashing, `size_t`
+    /// counters) from signed C arithmetic, so enabling this on arbitrary binaries yields false
+    /// positives; opt in only for targets known to use signed arithmetic. Direct
+    /// [`Self::check_signed_add`] / [`Self::check_signed_sub`] / [`Self::check_signed_mul`] calls
+    /// are unaffected by this flag.
+    pub fn set_check_signed_overflow(&mut self, check: bool) {
+        self.check_signed_overflow = check;
+    }
+
+    /// Return `true` when `CodeInjector::on_arith` checks `IntAdd`/`IntSub`/`IntMult` for signed
+    /// overflow.
+    #[must_use]
+    pub const fn checks_signed_overflow(&self) -> bool {
+        self.check_signed_overflow
     }
 
     /// Borrow all recorded UB findings.
@@ -819,195 +847,6 @@ fn scan_words(
     }
 }
 
-/// Deterministic budget limiting C++ exception unwinding frames, throws, and landing-pad steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CxxEhBudget {
-    /// Maximum nested active exception/unwind frame depth.
-    pub max_depth: usize,
-    /// Maximum cumulative `throw` entries.
-    pub max_throws: u64,
-    /// Maximum cumulative unwind/landing-pad dispatch steps.
-    pub max_steps: u64,
-    active_depth: usize,
-    throws: u64,
-    steps: u64,
-    #[serde(default)]
-    exceeded_throw_pc: Option<u64>,
-    #[serde(default)]
-    exceeded_depth_pc: Option<u64>,
-    #[serde(default)]
-    exceeded_step_pc: Option<u64>,
-}
-
-impl Default for CxxEhBudget {
-    fn default() -> Self {
-        Self::new(
-            DEFAULT_MAX_CXX_EH_DEPTH,
-            DEFAULT_MAX_CXX_EH_THROWS,
-            DEFAULT_MAX_CXX_EH_STEPS,
-        )
-    }
-}
-
-impl CxxEhBudget {
-    /// Create a new C++ EH budget with explicit caps.
-    #[must_use]
-    pub const fn new(max_depth: usize, max_throws: u64, max_steps: u64) -> Self {
-        Self {
-            max_depth,
-            max_throws,
-            max_steps,
-            active_depth: 0,
-            throws: 0,
-            steps: 0,
-            exceeded_throw_pc: None,
-            exceeded_depth_pc: None,
-            exceeded_step_pc: None,
-        }
-    }
-
-    /// Return current nested unwind depth.
-    #[must_use]
-    pub const fn active_depth(&self) -> usize {
-        self.active_depth
-    }
-
-    /// Return cumulative throws observed.
-    #[must_use]
-    pub const fn throws(&self) -> u64 {
-        self.throws
-    }
-
-    /// Return cumulative unwind steps observed.
-    #[must_use]
-    pub const fn steps(&self) -> u64 {
-        self.steps
-    }
-
-    /// Reset dynamic counters and recorded violations while preserving configured caps.
-    pub fn reset(&mut self) {
-        self.active_depth = 0;
-        self.throws = 0;
-        self.steps = 0;
-        self.clear_findings();
-    }
-
-    /// Clear recorded budget-exceeded findings without resetting counters.
-    pub fn clear_findings(&mut self) {
-        self.exceeded_throw_pc = None;
-        self.exceeded_depth_pc = None;
-        self.exceeded_step_pc = None;
-    }
-
-    /// Record the first violating PC for a `CxxEhBudgetExceeded` finding (`aux` `1`/`2`/`3`).
-    pub fn record_violation(&mut self, finding: &UserSanitizerFinding) {
-        if finding.kind != UserSanitizerKind::CxxEhBudgetExceeded {
-            return;
-        }
-        match finding.aux {
-            1 => {
-                self.exceeded_throw_pc.get_or_insert(finding.pc);
-            }
-            2 => {
-                self.exceeded_depth_pc.get_or_insert(finding.pc);
-            }
-            3 => {
-                self.exceeded_step_pc.get_or_insert(finding.pc);
-            }
-            _ => {}
-        }
-    }
-
-    /// Return deterministically ordered findings for each budget limit exceeded since the last
-    /// [`Self::reset`] or [`Self::clear_findings`].
-    #[must_use]
-    pub fn findings(&self) -> Vec<UserSanitizerFinding> {
-        let mut out = Vec::new();
-        if let Some(pc) = self.exceeded_throw_pc {
-            out.push(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 1,
-                detail: format!("C++ EH throw budget exceeded ({})", self.max_throws),
-            });
-        }
-        if let Some(pc) = self.exceeded_depth_pc {
-            out.push(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 2,
-                detail: format!("C++ EH unwind depth exceeded ({})", self.max_depth),
-            });
-        }
-        if let Some(pc) = self.exceeded_step_pc {
-            out.push(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 3,
-                detail: format!("C++ EH unwind step budget exceeded ({})", self.max_steps),
-            });
-        }
-        out
-    }
-
-    /// Record entry into `__cxa_throw`, returning `Err` if `max_throws` or `max_depth` is exceeded.
-    pub fn enter_throw(&mut self, pc: u64) -> Result<(), UserSanitizerFinding> {
-        if self.throws >= self.max_throws {
-            self.exceeded_throw_pc.get_or_insert(pc);
-            return Err(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 1,
-                detail: format!("C++ EH throw budget exceeded ({})", self.max_throws),
-            });
-        }
-        if self.active_depth >= self.max_depth {
-            self.exceeded_depth_pc.get_or_insert(pc);
-            return Err(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 2,
-                detail: format!("C++ EH unwind depth exceeded ({})", self.max_depth),
-            });
-        }
-        self.throws += 1;
-        self.active_depth += 1;
-        Ok(())
-    }
-
-    /// Record one unwind frame / landing-pad step, returning `Err` if `max_steps` is exceeded.
-    pub fn step_unwind(&mut self, pc: u64) -> Result<(), UserSanitizerFinding> {
-        if self.steps >= self.max_steps {
-            self.exceeded_step_pc.get_or_insert(pc);
-            return Err(UserSanitizerFinding {
-                kind: UserSanitizerKind::CxxEhBudgetExceeded,
-                tid: 0,
-                pc,
-                addr: 0,
-                aux: 3,
-                detail: format!("C++ EH unwind step budget exceeded ({})", self.max_steps),
-            });
-        }
-        self.steps += 1;
-        Ok(())
-    }
-
-    /// Record completion of a `catch` handler (`__cxa_end_catch`), decrementing active depth.
-    pub fn enter_catch(&mut self) {
-        self.active_depth = self.active_depth.saturating_sub(1);
-    }
-}
-
 /// Bundled optional user-mode sanitizers attachable to [`crate::Emulator`].
 #[derive(Clone, Debug, Default)]
 pub struct UserSanitizerSuite {
@@ -1037,6 +876,37 @@ impl UserSanitizerSuite {
             set.extend(eh.findings());
         }
         set.into_iter().collect()
+    }
+
+    /// Record entry into a C++ `throw` (`__cxa_throw`) at guest `pc` against the attached
+    /// [`CxxEhBudget`].
+    ///
+    /// Returns the budget-exceeded finding when this throw violates `max_throws` or `max_depth`;
+    /// the violation is also retained so it appears in [`Self::all_findings`]. A no-op returning
+    /// `None` when no budget is attached.
+    pub fn on_cxx_throw(&mut self, pc: u64) -> Option<UserSanitizerFinding> {
+        let eh = self.cxx_eh.as_mut()?;
+        let finding = eh.enter_throw(pc).err()?;
+        eh.record_violation(&finding);
+        Some(finding)
+    }
+
+    /// Record one C++ unwind / landing-pad dispatch step at guest `pc` against the attached
+    /// [`CxxEhBudget`], returning (and retaining for [`Self::all_findings`]) any `max_steps`
+    /// violation. A no-op returning `None` when no budget is attached.
+    pub fn on_cxx_unwind_step(&mut self, pc: u64) -> Option<UserSanitizerFinding> {
+        let eh = self.cxx_eh.as_mut()?;
+        let finding = eh.step_unwind(pc).err()?;
+        eh.record_violation(&finding);
+        Some(finding)
+    }
+
+    /// Record completion of a C++ `catch` handler (`__cxa_end_catch`), releasing one level of
+    /// active unwind depth in the attached [`CxxEhBudget`] (no-op when none is attached).
+    pub fn on_cxx_catch(&mut self) {
+        if let Some(eh) = &mut self.cxx_eh {
+            eh.enter_catch();
+        }
     }
 
     /// Forward all current `TSan4B` and `UBSan` findings into `ring`.
@@ -1099,9 +969,19 @@ impl CodeInjector for UserSanitizerSuite {
         }
         let bits = width * 8;
         u.current_pc = addr.offset;
-        // Two's-complement `IntAdd`/`IntSub`/`IntMult` are intentionally omitted here because
-        // P-Code does not distinguish wrapping unsigned arithmetic from signed C arithmetic.
+        // Two's-complement `IntAdd`/`IntSub`/`IntMult` are only checked when explicitly opted in
+        // because P-Code does not distinguish wrapping unsigned arithmetic from signed C
+        // arithmetic.
         let res = match op {
+            PcodeOp::IntAdd if u.check_signed_overflow => {
+                u.check_signed_add(addr.offset, lhs as i64, rhs as i64, bits)
+            }
+            PcodeOp::IntSub if u.check_signed_overflow => {
+                u.check_signed_sub(addr.offset, lhs as i64, rhs as i64, bits)
+            }
+            PcodeOp::IntMult if u.check_signed_overflow => {
+                u.check_signed_mul(addr.offset, lhs as i64, rhs as i64, bits)
+            }
             PcodeOp::IntDiv | PcodeOp::IntRem => {
                 u.check_div(addr.offset, lhs as i64, rhs as i64, bits, false)
             }

@@ -21,38 +21,10 @@ pub const DEFAULT_MMAP_BASE: u64 = 0x4000_0000;
 /// Default initial guest stack top address.
 pub const DEFAULT_STACK_TOP: u64 = 0x7fff_0000;
 
-/// Linux auxiliary vector key: end of vector.
-pub const AT_NULL: u64 = 0;
-/// Linux auxiliary vector key: program headers address in memory.
-pub const AT_PHDR: u64 = 3;
-/// Linux auxiliary vector key: size of one program header entry.
-pub const AT_PHENT: u64 = 4;
-/// Linux auxiliary vector key: number of program headers.
-pub const AT_PHNUM: u64 = 5;
-/// Linux auxiliary vector key: system page size.
-pub const AT_PAGESZ: u64 = 6;
-/// Linux auxiliary vector key: base address of interpreter (or `0` for static-PIE).
-pub const AT_BASE: u64 = 7;
-/// Linux auxiliary vector key: entry point of program.
-pub const AT_ENTRY: u64 = 9;
-/// Linux auxiliary vector key: real UID.
-pub const AT_UID: u64 = 11;
-/// Linux auxiliary vector key: effective UID.
-pub const AT_EUID: u64 = 12;
-/// Linux auxiliary vector key: real GID.
-pub const AT_GID: u64 = 13;
-/// Linux auxiliary vector key: effective GID.
-pub const AT_EGID: u64 = 14;
-/// Linux auxiliary vector key: architecture hardware capabilities bitmask.
-pub const AT_HWCAP: u64 = 16;
-/// Linux auxiliary vector key: `times()` clock frequency (`100` Hz).
-pub const AT_CLKTCK: u64 = 17;
-/// Linux auxiliary vector key: secure-mode boolean (`0`).
-pub const AT_SECURE: u64 = 23;
-/// Linux auxiliary vector key: 16 random bytes pointer.
-pub const AT_RANDOM: u64 = 25;
-/// Linux auxiliary vector key: filename string pointer (`argv[0]`).
-pub const AT_EXECFN: u64 = 31;
+pub use gndli_core::elf_auxv::{
+    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
+    AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID,
+};
 
 impl LinuxUserEnv {
     /// Populate a SysV/Linux initial user stack frame (`argc`, `argv`, `NULL`, `envp`, `NULL`,

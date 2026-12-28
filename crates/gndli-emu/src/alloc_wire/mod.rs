@@ -1,11 +1,9 @@
 //! Wiring for drop-in heap allocation (`alloc_dropin`), Tier-1/Tier-2 allocator detection
 //! (`alloc_detect`), 7-ISA ABI `return_from_hook`, 13 fast `mem*`/`str*` helpers, confined
-//! `Preload` `ET_DYN` validation, runtime `page_size()`, and stack redzones (`G29`).
+//! `Preload` `ET_DYN` validation, runtime `page_size()`, and explicit stack redzones (`G29`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, deterministic at output boundaries, and
 //! `wasm32-unknown-unknown`-compatible.
-
-use std::collections::BTreeMap;
 
 use gndli_core::{Address, AddressSpaceId, ArchId, FastMap, new_fast_map};
 use gndli_sleigh::IsaInfo;
@@ -15,17 +13,23 @@ use crate::alloc_detect::{
     AllocFamily, AllocKind, AllocOverrideTable, AllocScanner, DetectedAlloc, normalize_symbol_name,
 };
 use crate::alloc_dropin::{
-    DropInAllocator, DropInAllocatorConfig, DropInAllocatorMode, POISON_REDZONE, guest_memcmp,
-    guest_memcpy, guest_memmove, guest_memset, guest_strcmp, guest_strcpy, guest_strlen,
+    DropInAllocator, DropInAllocatorConfig, DropInAllocatorMode, guest_memcmp, guest_memcpy,
+    guest_memmove, guest_memset, guest_strcmp, guest_strcpy, guest_strlen,
 };
 pub use crate::alloc_mem::{
     guest_bzero, guest_memchr, guest_strchr, guest_strncmp, guest_strncpy, guest_strnlen,
 };
 use crate::error::{EmuExit, MemAccessFault, MemFaultKind, SanitizerKind};
-use crate::mem::{PAGE_SIZE, PagePerm, SoftMmu};
+use crate::mem::{PAGE_SIZE, SoftMmu};
 use crate::state::CpuState;
 use crate::value::Value;
 use crate::vmi::{AsanAndTaint, ViolationRing, VmiBus};
+
+mod stack;
+#[cfg(test)]
+mod tests;
+
+pub use stack::StackRedzoneTracker;
 
 /// Minimum allowed runtime guest page size (`4 KiB`).
 pub const MIN_RUNTIME_PAGE_SIZE: u64 = 4_096;
@@ -33,8 +37,16 @@ pub const MIN_RUNTIME_PAGE_SIZE: u64 = 4_096;
 /// Maximum allowed runtime guest page size (`64 KiB`, e.g. AArch64 64K kernels).
 pub const MAX_RUNTIME_PAGE_SIZE: u64 = 65_536;
 
-/// Default stack redzone padding in bytes on each side of a guarded frame.
+/// Suggested explicit `pad` (bytes on each side of a guarded frame) for
+/// [`StackRedzoneTracker::push_frame`].
+///
+/// This is *not* applied automatically: there is no compiler-inserted stack padding, so
+/// [`AllocWireConfig::stack_redzone`] defaults to [`STACK_REDZONE_DISABLED`] and any other value
+/// is rejected by [`AllocWireConfig::validate`].
 pub const DEFAULT_STACK_REDZONE: u64 = 16;
+
+/// The only accepted [`AllocWireConfig::stack_redzone`] value (automatic stack redzones off).
+pub const STACK_REDZONE_DISABLED: u64 = 0;
 
 /// High-level allocator interposition policy (`G29`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,7 +95,11 @@ pub struct AllocWireConfig {
     pub heap_size: u64,
     /// Runtime guest page size (`4096..=65536`, power of two).
     pub page_size: u64,
-    /// Stack redzone padding in bytes on each side of a guarded stack frame.
+    /// Automatic stack redzone padding in bytes. Must be [`STACK_REDZONE_DISABLED`] (`0`):
+    /// automatic stack redzones are unsupported because guest binaries carry no
+    /// compiler-inserted stack padding to poison, so [`Self::validate`] fails closed on any
+    /// non-zero value instead of silently ignoring it. Guard frames explicitly via
+    /// [`AllocHookRouter::stack_redzones_mut`] and [`StackRedzoneTracker::push_frame`].
     pub stack_redzone: u64,
     /// Whether execution runs in secure mode (`AT_SECURE` — denies [`AllocPolicy::Preload`]).
     pub secure: bool,
@@ -105,7 +121,7 @@ impl Default for AllocWireConfig {
             heap_base: 0x5000_0000,
             heap_size: 16 * 1024 * 1024,
             page_size: PAGE_SIZE as u64,
-            stack_redzone: DEFAULT_STACK_REDZONE,
+            stack_redzone: STACK_REDZONE_DISABLED,
             secure: false,
             deep_alloc_detect: false,
             hook_fast_mem_ops: true,
@@ -116,8 +132,18 @@ impl Default for AllocWireConfig {
 }
 
 impl AllocWireConfig {
-    /// Validate configuration invariants (power-of-two `page_size`, `Preload` denied when secure).
+    /// Validate configuration invariants (power-of-two `page_size`, `Preload` denied when secure,
+    /// and `stack_redzone == 0` because automatic stack redzones are unsupported).
     pub fn validate(&self) -> Result<(), String> {
+        if self.stack_redzone != STACK_REDZONE_DISABLED {
+            return Err(format!(
+                "unsupported stack_redzone {} (automatic stack redzones require \
+                 compiler-inserted stack padding, which guest binaries lack); set stack_redzone = \
+                 {STACK_REDZONE_DISABLED} and guard frames explicitly via \
+                 AllocHookRouter::stack_redzones_mut().push_frame(..)",
+                self.stack_redzone
+            ));
+        }
         if !self.page_size.is_power_of_two()
             || !(MIN_RUNTIME_PAGE_SIZE..=MAX_RUNTIME_PAGE_SIZE).contains(&self.page_size)
         {
@@ -253,134 +279,6 @@ pub enum HookTarget {
     Alloc(AllocKind),
     /// Fast `mem*`/`str*` memory helper.
     FastMem(FastMemOp),
-}
-
-/// Guarded stack-frame redzone interval tracked by [`StackRedzoneTracker`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StackFrameGuard {
-    frame_base: u64,
-    frame_size: u64,
-    lead_start: u64,
-    lead_end: u64,
-    trail_start: u64,
-    trail_end: u64,
-}
-
-/// Tracks leading and trailing `PagePerm::empty()` stack redzones around active guest frames.
-#[derive(Clone, Debug, Default)]
-pub struct StackRedzoneTracker {
-    space: AddressSpaceId,
-    frames: Vec<StackFrameGuard>,
-    redzones: BTreeMap<u64, u64>,
-}
-
-impl StackRedzoneTracker {
-    /// Create a tracker scoped to `space`.
-    #[must_use]
-    pub const fn new(space: AddressSpaceId) -> Self {
-        Self {
-            space,
-            frames: Vec::new(),
-            redzones: BTreeMap::new(),
-        }
-    }
-
-    /// Return the number of currently active guarded stack frames.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.frames.len()
-    }
-
-    /// Protect `pad` bytes immediately below `frame_base` and immediately above
-    /// `frame_base + frame_size` with `PagePerm::empty()` and [`POISON_REDZONE`].
-    pub fn push_frame(
-        &mut self,
-        mmu: &mut SoftMmu,
-        frame_base: u64,
-        frame_size: u64,
-        pad: u64,
-    ) -> Result<(), EmuExit> {
-        if pad == 0 {
-            return Ok(());
-        }
-        let pad = pad.min(PAGE_SIZE as u64);
-        let lead_start = frame_base.saturating_sub(pad);
-        let lead_end = frame_base;
-        let trail_start = frame_base
-            .checked_add(frame_size)
-            .ok_or_else(|| EmuExit::HostTrap("stack redzone overflow".into()))?;
-        let trail_end = trail_start
-            .checked_add(pad)
-            .ok_or_else(|| EmuExit::HostTrap("stack redzone overflow".into()))?;
-        let poison = vec![POISON_REDZONE; pad.min(PAGE_SIZE as u64) as usize];
-        for (s, e) in [(lead_start, lead_end), (trail_start, trail_end)] {
-            let len = e.saturating_sub(s);
-            if len == 0 {
-                continue;
-            }
-            let addr = Address::new(self.space, s);
-            mmu.write_bytes_raw(
-                addr,
-                &poison[..len.min(poison.len() as u64) as usize],
-                false,
-            )
-            .map_err(MemAccessFault::into_emu_exit)?;
-            mmu.protect_range(addr, len, PagePerm::empty())
-                .map_err(MemAccessFault::into_emu_exit)?;
-            self.redzones.insert(s, e);
-        }
-        self.frames.push(StackFrameGuard {
-            frame_base,
-            frame_size,
-            lead_start,
-            lead_end,
-            trail_start,
-            trail_end,
-        });
-        Ok(())
-    }
-
-    /// Pop the most recent guarded stack frame and restore `READ | WRITE` permissions on its redzones.
-    pub fn pop_frame(&mut self, mmu: &mut SoftMmu) -> Result<bool, EmuExit> {
-        let Some(g) = self.frames.pop() else {
-            return Ok(false);
-        };
-        let rw = PagePerm::MAP | PagePerm::READ | PagePerm::WRITE | PagePerm::INIT;
-        for (s, e) in [(g.lead_start, g.lead_end), (g.trail_start, g.trail_end)] {
-            let len = e.saturating_sub(s);
-            if len > 0 {
-                let _rem = self.redzones.remove(&s);
-                mmu.protect_range(Address::new(self.space, s), len, rw)
-                    .map_err(MemAccessFault::into_emu_exit)?;
-            }
-        }
-        Ok(true)
-    }
-
-    /// Classify a memory fault at `addr` if it falls inside an active stack redzone.
-    #[must_use]
-    pub fn classify_fault(&self, addr: Address) -> Option<(SanitizerKind, String)> {
-        if addr.space != self.space {
-            return None;
-        }
-        let off = addr.offset;
-        if let Some((&s, &e)) = self.redzones.range(..=off).next_back()
-            && off >= s
-            && off < e
-        {
-            return Some((
-                SanitizerKind::AsanOutOfBounds,
-                format!("stack-buffer-overflow in redzone [{s:#x}, {e:#x}) at {off:#x}"),
-            ));
-        }
-        None
-    }
-
-    /// Return the base and size of the top guarded frame, if any.
-    #[must_use]
-    pub fn top_frame(&self) -> Option<(u64, u64)> {
-        self.frames.last().map(|g| (g.frame_base, g.frame_size))
-    }
 }
 
 /// Summary descriptor for one stripped-binary function inspected by `--deep-alloc-detect`.
@@ -608,7 +506,8 @@ fn write_reg_u64(cpu: &mut CpuState, isa: &IsaInfo, name: &str, val: u64) -> Res
 }
 
 /// Breakpoint-driven dispatcher wiring [`DropInAllocator`], [`AllocScanner`], the 13 fast
-/// `mem*`/`str*` helpers, and [`StackRedzoneTracker`] into [`crate::Emulator`].
+/// `mem*`/`str*` helpers, and an explicitly driven [`StackRedzoneTracker`] into
+/// [`crate::Emulator`].
 #[derive(Clone, Debug)]
 pub struct AllocHookRouter {
     config: AllocWireConfig,

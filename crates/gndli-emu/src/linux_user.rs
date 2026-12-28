@@ -1,27 +1,33 @@
-//! Clean-room minimal Linux user-mode ABI shim (`x86_64`, `aarch64`, `arm`, `riscv64`).
+//! Clean-room `qemu-user`-style Linux user-mode ABI shim (`x86_64`, `aarch64`, `arm`,
+//! `riscv64`, plus the i386, MIPS O32/N64, PPC64, and LoongArch64 tables in
+//! [`crate::linux_abi_ext`]).
 //!
-//! Captures `stdout`/`stderr` deterministically, avoids all host OS syscalls (100%
-//! `wasm32-unknown-unknown`-compatible), and integrates with [`NondetSource`] for TTD.
+//! Captures `stdout`/`stderr` deterministically (optionally streaming them live), is hermetic
+//! by default (100% `wasm32-unknown-unknown`-compatible), can opt into a confined host
+//! `--sysroot` for dynamically linked guests, and integrates with [`NondetSource`] for TTD.
 
 use std::sync::{Arc, Mutex};
 
 use gndli_core::{Address, ArchId, FastSet, new_fast_set};
 use gndli_sleigh::IsaInfo;
 
+use crate::elf_interp::{BRK_GAP, EXEC_STACK_HEADROOM};
 use crate::error::EmuExit;
+use crate::linux_user_config::{HostFsMode, StdioHooks};
+use crate::linux_user_fs::GuestFs;
 use crate::linux_user_proc::{
     CachedSyscallAbi, ProcState, WaitSpec, echild, enoent, is_wnohang, load_exec_elf,
     read_execve_args, read_syscall_abi_cached, reset_cpu_for_exec, set_sp_reg, write_wait_status,
 };
 pub use crate::linux_user_stack::{
-    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_HWCAP, AT_NULL,
+    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
     AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, DEFAULT_BRK_BASE,
     DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, set_tls_pointer,
 };
 use crate::linux_user_stack::{align_up, set_opt_reg, write_cstr};
 use crate::linux_user_threads::{
     CLONE_THREAD, CLONE_VM, CoopStep, EAGAIN, HIGH_MMAP_BASE_64, ReservationSet, SwitchSyncInfo,
-    ThreadState, handle_sched_getaffinity, write_ret as write_syscall_ret,
+    ThreadState, handle_sched_getaffinity, write_ext_ret, write_ret as write_syscall_ret,
 };
 use crate::mem::{PAGE_SIZE, PagePerm, SoftMmu};
 use crate::overlay_handlers::{NondetSource, SyscallHandler, SyscallKind, splitmix64};
@@ -34,9 +40,11 @@ pub(crate) const EBADF: i64 = -9;
 pub(crate) const EFAULT: i64 = -14;
 pub(crate) const EINVAL: i64 = -22;
 const ENOTTY: i64 = -25;
-const ESPIPE: i64 = -29;
-const ENOENT: i64 = -2;
 const ENOSYS: i64 = -38;
+/// Linux `SIGURG` (Go async preemption signal; benign under `tgkill`).
+const SIGURG: u64 = 23;
+/// `128 + signo` shell-style exit code base for fatal signals.
+const SIGNAL_EXIT_BASE: i32 = 128;
 
 // x86-64 arch_prctl subcodes.
 const ARCH_SET_GS: u64 = 0x1001;
@@ -74,6 +82,9 @@ pub struct LinuxUserEnv {
     pub(crate) vmi: Option<VmiBus>,
     pub(crate) user_sanitizers: Option<Arc<Mutex<UserSanitizerSuite>>>,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) fs: GuestFs,
+    pub(crate) host_fs_mode: HostFsMode,
+    pub(crate) stdio: StdioHooks,
     abi_cache: Option<Box<CachedSyscallAbi>>,
 }
 
@@ -115,6 +126,9 @@ impl LinuxUserEnv {
             vmi: None,
             user_sanitizers: None,
             exit_code: None,
+            fs: GuestFs::default(),
+            host_fs_mode: HostFsMode::HermeticOnly,
+            stdio: StdioHooks::default(),
             abi_cache: None,
         }
     }
@@ -242,7 +256,7 @@ impl LinuxUserEnv {
     }
 }
 
-/// Canonical Linux syscall normalized across `x86_64`, `aarch64`, `arm`, and `riscv64`.
+/// Canonical Linux syscall normalized across every supported user ABI.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SysOp {
     Exit,
@@ -310,6 +324,22 @@ pub(crate) enum SysOp {
     Readlinkat,
     Access,
     Tgkill,
+    Open,
+    Stat,
+    Lstat,
+    Stat64,
+    Lstat64,
+    Pread64,
+    Faccessat,
+    Faccessat2,
+    Getdents64,
+    Readlink,
+    SetThreadArea,
+    Getcwd,
+    Dup,
+    Dup3,
+    Llseek,
+    OldMmap,
     Unknown,
 }
 
@@ -323,9 +353,12 @@ impl SyscallHandler for LinuxUserEnv {
         _kind: SyscallKind,
         nondet: Option<&mut dyn NondetSource>,
     ) -> Result<Option<i32>, EmuExit> {
-        let resolved = read_syscall_abi_cached(&mut self.abi_cache, cpu, isa, addr)?;
-        let (abi, ret_vn) = (resolved.abi, resolved.ret_vn);
-        let op = crate::linux_user_helpers::decode_syscall_num(isa.arch, abi.num);
+        let resolved = read_syscall_abi_cached(&mut self.abi_cache, cpu, mmu, isa, addr)?;
+        let (abi, ret_vn, ext) = (resolved.abi, resolved.ret_vn, resolved.ext);
+        let op = match ext {
+            Some(ext_abi) => ext_abi.decode(abi.num),
+            None => crate::linux_user_helpers::decode_syscall_num(isa.arch, abi.num),
+        };
         let space = isa.default_space;
         let ptr_size: usize = if isa.addr_bits <= 32 { 4 } else { 8 };
         let endian = isa.endian;
@@ -402,20 +435,9 @@ impl SyscallHandler for LinuxUserEnv {
                     }
                 }
             }
-            SysOp::Mmap | SysOp::Mmap2 => crate::linux_user_helpers::handle_mmap(
-                mmu,
-                space,
-                isa.addr_bits,
-                abi.args[0],
-                abi.args[1],
-                abi.args[2],
-                abi.args[3],
-                abi.args[4],
-                abi.args[5],
-                &mut self.mmap_next,
-                &mut self.mmap_high_next,
-                &mut self.reserved,
-            ),
+            SysOp::Mmap | SysOp::Mmap2 | SysOp::OldMmap => {
+                self.dispatch_mmap(op, mmu, isa, &abi.args)
+            }
             SysOp::Munmap => crate::linux_user_helpers::handle_munmap(
                 mmu,
                 space,
@@ -433,6 +455,7 @@ impl SyscallHandler for LinuxUserEnv {
             ),
             SysOp::Close => {
                 let fd = abi.args[0] as i32;
+                self.guest_file_close(fd);
                 let _e = self.epoll_fds.remove(&fd);
                 let _p = self.pipe_fds.remove(&fd);
                 self.procs.close_pipe_fd(fd);
@@ -523,7 +546,32 @@ impl SyscallHandler for LinuxUserEnv {
                 }
             }
             SysOp::Pipe | SysOp::Pipe2 => self.handle_pipe(mmu, space, endian, abi.args[0]),
-            SysOp::Lseek => ESPIPE,
+            SysOp::Open
+            | SysOp::Openat
+            | SysOp::Stat
+            | SysOp::Lstat
+            | SysOp::Stat64
+            | SysOp::Lstat64
+            | SysOp::Newfstatat
+            | SysOp::Fstatat64
+            | SysOp::Fstat
+            | SysOp::Fstat64
+            | SysOp::Statx
+            | SysOp::Pread64
+            | SysOp::Lseek
+            | SysOp::Llseek
+            | SysOp::Access
+            | SysOp::Faccessat
+            | SysOp::Faccessat2
+            | SysOp::Readlink
+            | SysOp::Readlinkat
+            | SysOp::Getdents64
+            | SysOp::Getcwd
+            | SysOp::Dup
+            | SysOp::Dup3 => self
+                .handle_fs_syscall(op, mmu, isa, &abi.args)
+                .unwrap_or(ENOSYS),
+            SysOp::SetThreadArea => self.handle_set_thread_area(cpu, mmu, isa, abi.args[0]),
             SysOp::Ioctl => ENOTTY,
             SysOp::Fcntl => {
                 crate::linux_user_helpers::handle_fcntl(abi.args[0] as i32, abi.args[1])
@@ -531,31 +579,6 @@ impl SyscallHandler for LinuxUserEnv {
             SysOp::Poll | SysOp::Ppoll => {
                 crate::linux_user_helpers::handle_poll(mmu, space, endian, abi.args[0], abi.args[1])
             }
-            SysOp::Fstat => crate::linux_user_helpers::write_stdio_stat(
-                mmu,
-                space,
-                isa.arch,
-                endian,
-                abi.args[0] as i32,
-                abi.args[1],
-                false,
-            ),
-            SysOp::Fstat64 => crate::linux_user_helpers::write_stdio_stat(
-                mmu,
-                space,
-                isa.arch,
-                endian,
-                abi.args[0] as i32,
-                abi.args[1],
-                true,
-            ),
-            SysOp::Newfstatat => crate::linux_user_helpers::handle_newfstatat(
-                mmu, space, isa.arch, endian, &abi.args, false,
-            ),
-            SysOp::Fstatat64 => crate::linux_user_helpers::handle_newfstatat(
-                mmu, space, isa.arch, endian, &abi.args, true,
-            ),
-            SysOp::Statx => crate::linux_user_helpers::handle_statx(mmu, space, endian, &abi.args),
             SysOp::Ugetrlimit => {
                 crate::linux_user_helpers::handle_ugetrlimit(mmu, space, endian, abi.args[1])
             }
@@ -636,12 +659,15 @@ impl SyscallHandler for LinuxUserEnv {
                 write_cstr(&mut uts[65..130], "gondeli");
                 write_cstr(&mut uts[130..195], "6.8.0");
                 write_cstr(&mut uts[195..260], "#1 SMP");
-                let machine = match isa.arch {
-                    ArchId::X86_64 => "x86_64",
-                    ArchId::Aarch64 => "aarch64",
-                    ArchId::Arm | ArchId::Thumb => "armv7l",
-                    ArchId::Riscv64 => "riscv64",
-                    _ => "unknown",
+                let machine = match (ext, isa.arch) {
+                    (Some(ext_abi), _) => {
+                        ext_abi.uname_machine(endian == gndli_core::Endianness::Big)
+                    }
+                    (None, ArchId::X86_64) => "x86_64",
+                    (None, ArchId::Aarch64) => "aarch64",
+                    (None, ArchId::Arm | ArchId::Thumb) => "armv7l",
+                    (None, ArchId::Riscv64) => "riscv64",
+                    (None, _) => "unknown",
                 };
                 write_cstr(&mut uts[260..325], machine);
                 if mmu.write_bytes(Address::new(space, buf), &uts).is_err() {
@@ -811,13 +837,20 @@ impl SyscallHandler for LinuxUserEnv {
             SysOp::Execve => match read_execve_args(mmu, space, isa, &abi.args) {
                 Err(e) => e,
                 Ok((path, argv, envp)) => {
-                    let Some(image) = self.procs.exec_images.get(&path).cloned() else {
+                    let Some(image) = self.resolve_exec_image(&path) else {
                         write_syscall_ret(cpu, isa, enoent(), addr)?;
                         return Ok(None);
                     };
+                    let interp = match self.resolve_exec_interp(&image) {
+                        Ok(interp) => interp,
+                        Err(e) => {
+                            write_syscall_ret(cpu, isa, e, addr)?;
+                            return Ok(None);
+                        }
+                    };
                     let prev_mem = mmu.snapshot();
                     let prev_cpu = cpu.clone();
-                    match load_exec_elf(&image, mmu, space, isa) {
+                    match load_exec_elf(&image, interp.as_deref(), mmu, space, isa) {
                         Err(e) => e,
                         Ok(loaded) => {
                             reset_cpu_for_exec(cpu, isa, &loaded);
@@ -830,7 +863,7 @@ impl SyscallHandler for LinuxUserEnv {
                                     cpu,
                                     mmu,
                                     isa,
-                                    DEFAULT_STACK_TOP - 0x1000,
+                                    DEFAULT_STACK_TOP - EXEC_STACK_HEADROOM,
                                     &argv_refs,
                                     &envp_refs,
                                     &loaded.auxv,
@@ -841,8 +874,8 @@ impl SyscallHandler for LinuxUserEnv {
                                 mmu.restore(&prev_mem);
                                 EFAULT
                             } else {
-                                self.set_brk_base(loaded.max_end.saturating_add(0x10000));
-                                self.mmap_next = DEFAULT_MMAP_BASE;
+                                self.set_brk_base(loaded.max_end.saturating_add(BRK_GAP));
+                                self.mmap_next = loaded.mmap_floor;
                                 self.mmap_high_next = HIGH_MMAP_BASE_64;
                                 self.reserved = ReservationSet::default();
                                 self.tid_address = 0;
@@ -860,14 +893,16 @@ impl SyscallHandler for LinuxUserEnv {
             },
             SysOp::Cacheflush => 0,
             SysOp::Rseq | SysOp::Unknown => ENOSYS,
-            SysOp::Openat | SysOp::Readlinkat | SysOp::Access => ENOENT,
             SysOp::Tgkill => {
                 let sig = abi.args[2];
-                // Probe (`0`), `SIGURG` (23, Go async preemption), or `SIG_IGN` (`1`) are benign.
-                if sig == 0 || sig == 23 || self.threads.handler_addr(sig, ptr_size, endian) == 1 {
+                // Probe (`0`), `SIGURG` (Go async preemption), or `SIG_IGN` (`1`) are benign.
+                if sig == 0
+                    || sig == SIGURG
+                    || self.threads.handler_addr(sig, ptr_size, endian) == 1
+                {
                     0
                 } else {
-                    let code = 128 + (sig as i32);
+                    let code = SIGNAL_EXIT_BASE + (sig as i32);
                     return self.finish_proc_exit(code, cpu, mmu, isa);
                 }
             }
@@ -883,7 +918,9 @@ impl SyscallHandler for LinuxUserEnv {
                 ret: Some(ret),
             }));
         }
-        if !cpu.write_varnode_u64_le(ret_vn, ret as u64) {
+        if let Some(ext_abi) = ext {
+            write_ext_ret(cpu, isa, ext_abi, ret, addr)?;
+        } else if !cpu.write_varnode_u64_le(ret_vn, ret as u64) {
             write_syscall_ret(cpu, isa, ret, addr)?;
         }
         Ok(None)
