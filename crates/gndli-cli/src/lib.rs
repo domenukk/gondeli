@@ -3,18 +3,24 @@
 #![forbid(unsafe_code)]
 
 pub mod args;
+mod args_diff;
 mod args_patch;
+mod args_query_ext;
+pub mod args_source;
 mod args_srv;
 mod args_sub;
 mod args_v2;
 pub mod args_vcs;
 pub mod args_world;
+pub mod args_ws;
 pub mod commands;
 mod commands_agent;
+mod commands_diff;
 mod commands_disasm;
 mod commands_ext;
 mod commands_objdump;
 mod commands_patch;
+mod commands_query_ext;
 mod commands_source;
 mod commands_spec;
 mod commands_sys;
@@ -22,6 +28,7 @@ mod commands_v2;
 mod commands_vcs;
 pub mod commands_w2;
 mod commands_world;
+mod commands_ws;
 pub mod docs_gen;
 pub mod drcov;
 mod dto;

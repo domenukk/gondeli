@@ -906,12 +906,19 @@ pub(crate) fn tool_verify_rungs(
 ) -> Result<VerifyRungsResponse, AgentError> {
     let rungs: Vec<String> = args.rungs.clone().map_or_else(Vec::new, |r| r.into_vec());
     let use_z3 = args.use_z3.unwrap_or(false) || args.z3.unwrap_or(false);
-    let report = session.verify_rungs(
+    let dyn_opts = crate::session_verify_dyn::DynRungOptions {
+        f3_inputs: args.f3_inputs.clone().unwrap_or_default(),
+        max_insns: args.max_insns,
+        f4_checkpoint_interval: args.f4_checkpoint_interval,
+        f4_parity: args.f4_parity.clone(),
+    };
+    let report = session.verify_rungs_with(
         &rungs,
         args.func.as_ref().map(|f| f.as_str()),
         args.cand_func.as_ref().map(|f| f.as_str()),
         args.cand_spans.as_deref(),
         use_z3,
+        &dyn_opts,
     )?;
     let outcomes: Vec<VerifyRungOutcomeDto> = report
         .outcomes

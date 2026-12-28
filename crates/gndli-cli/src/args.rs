@@ -215,6 +215,8 @@ pub enum QueryMode {
         /// Explicitly run the built-in fleet CWE scan suite.
         cwe_scan: bool,
     },
+    /// Extract a bounded backward/forward CPG program slice seeded at an address.
+    CpgSlice(gndli_agent::CpgSliceRequest),
 }
 
 /// Options for `gndli info`.
@@ -247,6 +249,8 @@ pub struct LoadArgs {
     pub arch: Option<ArchId>,
     /// Optional C-header (`.h`) or Ghidra `.gdt` type archive paths to import on load.
     pub type_archives: Vec<PathBuf>,
+    /// Optional FID database (JSON `FidIndex` or reference binary) for `LIB:*` demarcation.
+    pub fid_db: Option<PathBuf>,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
@@ -490,6 +494,8 @@ pub struct UnpackArgs {
     pub input: PathBuf,
     /// Destination path for the unpacked output binary.
     pub out: PathBuf,
+    /// Ordered `--transform NAME[:ARG]` stage specs (empty selects UPX auto-unpack).
+    pub transforms: Vec<String>,
     /// Emit structured JSON metadata.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
@@ -515,6 +521,8 @@ pub struct VerifyArgs {
     pub profile: String,
     /// Mark exported source as unverified (causes `VerifyRecompEngine` to downgrade `Pass` to `Inconclusive`).
     pub unverified_source: bool,
+    /// Dynamic `F3`/`F4` rung options and the external `qemu-user` oracle.
+    pub ext: crate::args_query_ext::VerifyExtArgs,
     /// Optional SLEIGH processor directory override.
     pub sleigh_dir: Option<PathBuf>,
     /// Optional `.gisa` cache directory.
@@ -536,6 +544,9 @@ pub struct DiffArgs {
     pub bin_b: PathBuf,
     /// Diff engine mode (`fast` or `bsim`).
     pub mode: DiffMode,
+    /// Optional FID database (JSON `FidIndex` or reference binary) for `LIB:*` demarcation and
+    /// the `BSim` `FidMatch` stage.
+    pub fid_db: Option<PathBuf>,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).

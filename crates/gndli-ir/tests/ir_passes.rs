@@ -454,7 +454,6 @@ fn egraph_mba_simplification_and_adversarial_bomb() {
     let tight_cfg = EgraphConfig {
         node_limit: 128,
         iter_limit: 12,
-        time_limit_ms: 25,
         max_input_nodes: 256,
         inline_depth: 128,
     };

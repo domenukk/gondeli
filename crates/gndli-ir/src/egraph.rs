@@ -24,11 +24,6 @@ pub struct EgraphConfig {
     pub node_limit: usize,
     /// Maximum equality-saturation iterations per expression (default `12`).
     pub iter_limit: usize,
-    /// Legacy wall-clock limit field retained for configuration compatibility (default `25`).
-    /// Saturation and [`run_egraph_pass`] enforce deterministic `node_limit`, `iter_limit`, and
-    /// per-function e-node budgets instead of wall-clock timers so output is strictly identical
-    /// across host CPU loads.
-    pub time_limit_ms: u64,
     /// Maximum AST size of a single input tree submitted to the e-graph (default `256`).
     pub max_input_nodes: usize,
     /// Maximum depth when inlining single-def `Assign` operands into an e-graph tree (default `64`).
@@ -40,7 +35,6 @@ impl Default for EgraphConfig {
         Self {
             node_limit: 4_096,
             iter_limit: 12,
-            time_limit_ms: 25,
             max_input_nodes: 256,
             inline_depth: 64,
         }
@@ -54,7 +48,8 @@ pub struct EgraphResult {
     pub expr: ExprId,
     /// `true` when the returned expression is strictly smaller than the input.
     pub simplified: bool,
-    /// `true` when `node_limit`, `iter_limit`, `time_limit_ms`, or `max_input_nodes` was hit.
+    /// `true` when `node_limit`, `iter_limit`, or `max_input_nodes` was hit (no wall-clock limit
+    /// exists: budgets are deterministic so output is identical across host CPU loads).
     pub budget_exhausted: bool,
     /// Initial AST node count.
     pub before_cost: usize,

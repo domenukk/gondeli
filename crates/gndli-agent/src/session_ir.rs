@@ -3,7 +3,7 @@
 //! Kept in a dedicated module to keep `session.rs` and `session_ops.rs` well below the
 //! 1,200-LOC repository cap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gndli_core::{Address, AnalysisPolicy, BlockId, DecompilePolicy, FuncId, ProgramView};
@@ -13,8 +13,8 @@ use gndli_ir::{
 };
 use gndli_lift::Lifter;
 use gndli_loader::{
-    BsimDiffReport, MigrationApplyReport, MigrationOptions, MigrationPlan, MigrationStatus,
-    apply_migration, plan_migration,
+    BlockSpanMapping, BsimDiffReport, MigrationApplyReport, MigrationOptions, MigrationPlan,
+    MigrationStatus, apply_migration_with_block_mappings, plan_migration,
 };
 use gndli_query::{
     LiveConcolicReport, LiveSeedState, LiveSymbexConfig, SymTarget, SymbolicMemRange,
@@ -401,6 +401,20 @@ impl ProjectSession {
         opts: &MigrationOptions,
         dry_run: bool,
     ) -> Result<(MigrationPlan, Option<MigrationApplyReport>), AgentError> {
+        self.migrate_from_with_block_mappings(old_view, report, &BTreeMap::new(), opts, dry_run)
+    }
+
+    /// Variant of [`Self::migrate_from`] relocating interior annotations of modified functions
+    /// through `block_mappings` (keyed by new-program [`FuncId`]) via
+    /// [`apply_migration_with_block_mappings`].
+    pub fn migrate_from_with_block_mappings(
+        &self,
+        old_view: &ProgramView,
+        report: &BsimDiffReport,
+        block_mappings: &BTreeMap<FuncId, Vec<BlockSpanMapping>>,
+        opts: &MigrationOptions,
+        dry_run: bool,
+    ) -> Result<(MigrationPlan, Option<MigrationApplyReport>), AgentError> {
         let mut inner = self.lock()?;
         if !dry_run {
             self.in_flight.ensure_idle("migrate program database")?;
@@ -413,7 +427,7 @@ impl ProjectSession {
         }
         let apply_rep = {
             let db = inner.db.as_mut().ok_or(AgentError::NoProjectLoaded)?;
-            apply_migration(old_view, db, &plan, opts)?
+            apply_migration_with_block_mappings(old_view, db, &plan, block_mappings, opts)?
         };
         let committed_view = inner.view()?;
         let new_rev = committed_view.revision();

@@ -218,6 +218,84 @@ pub fn parse_agent_transform(
     }
 }
 
+/// Maximum stages accepted by [`parse_transform_chain`] (CLI `--transform` repetitions).
+pub const MAX_TRANSFORM_CHAIN_STAGES: usize = 16;
+
+/// Separator between a stage name and its argument in [`parse_transform_spec`] (`NAME:ARG`).
+const TRANSFORM_SPEC_NAME_SEP: char = ':';
+/// Separator between `key=value` parameters in a stage argument.
+const TRANSFORM_SPEC_PARAM_SEP: char = ',';
+/// Separator between a parameter key and its value.
+const TRANSFORM_SPEC_KV_SEP: char = '=';
+
+/// Parse one transform stage spec `NAME[:ARG]` (e.g. `zlib`, `xor:5a3c`,
+/// `slice:offset=16,len=256`, `fit:image_name=kernel`).
+///
+/// `ARG` is a comma-separated `key=value` list forwarded to [`parse_agent_transform`]; as a
+/// shorthand, `xor` accepts a bare hex key (`key_hex`) and `fit` a bare image name.
+pub fn parse_transform_spec(spec: &str) -> Result<AgentTransformStage, AgentError> {
+    let mut parts = spec.trim().splitn(2, TRANSFORM_SPEC_NAME_SEP);
+    let name = parts.next().map(str::trim).unwrap_or_default();
+    if name.is_empty() {
+        return Err(AgentError::InvalidArgument(format!(
+            "empty transform stage name in `{spec}` (expected NAME[:ARG])"
+        )));
+    }
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arg) = parts.next().map(str::trim).filter(|a| !a.is_empty()) {
+        if arg.contains(TRANSFORM_SPEC_KV_SEP) {
+            for pair in arg.split(TRANSFORM_SPEC_PARAM_SEP) {
+                let mut kv = pair.splitn(2, TRANSFORM_SPEC_KV_SEP);
+                let key = kv.next().map(str::trim).unwrap_or_default();
+                let value = kv.next().map(str::trim).ok_or_else(|| {
+                    AgentError::InvalidArgument(format!(
+                        "transform parameter `{pair}` in `{spec}` must be key=value"
+                    ))
+                })?;
+                if key.is_empty() {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "empty transform parameter key in `{spec}`"
+                    )));
+                }
+                if params.insert(key.to_string(), value.to_string()).is_some() {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "duplicate transform parameter `{key}` in `{spec}`"
+                    )));
+                }
+            }
+        } else {
+            let primary = match name.to_ascii_lowercase().as_str() {
+                "xor" => "key_hex",
+                "fit" => "image_name",
+                other => {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "transform stage `{other}` takes key=value parameters (got `{arg}`)"
+                    )));
+                }
+            };
+            let _prev = params.insert(primary.to_string(), arg.to_string());
+        }
+    }
+    parse_agent_transform(name, &[], &params, MAX_TRANSFORM_BYTES)
+}
+
+/// Parse an ordered chain of stage specs via [`parse_transform_spec`], rejecting empty chains
+/// and chains longer than [`MAX_TRANSFORM_CHAIN_STAGES`].
+pub fn parse_transform_chain<S: AsRef<str>>(
+    specs: &[S],
+) -> Result<Vec<AgentTransformStage>, AgentError> {
+    if specs.is_empty() || specs.len() > MAX_TRANSFORM_CHAIN_STAGES {
+        return Err(AgentError::InvalidArgument(format!(
+            "transform chain must contain 1..={MAX_TRANSFORM_CHAIN_STAGES} stages (got {})",
+            specs.len()
+        )));
+    }
+    specs
+        .iter()
+        .map(|s| parse_transform_spec(s.as_ref()))
+        .collect()
+}
+
 fn parse_emulate_params(
     params: &BTreeMap<String, String>,
     max_bytes: usize,

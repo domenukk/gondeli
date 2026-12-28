@@ -23,12 +23,25 @@ from gndli import (  # noqa: E402
 )
 
 
-def _sleigh_dir() -> Path:
+def _sleigh_dir() -> Path | str:
+    """External SLEIGH dir from the environment, else `""` (built-in Tier-1 bundle).
+
+    Every ISA these tests use (x86-64, AArch64, ARM, and the bundled boards) is Tier-1, so they
+    run without any external Ghidra specs; only non-Tier-1 ISAs would need to skip.
+    """
     for key in ("GONDELI_SLEIGH_DIR", "GONDELI_GHIDRA_SLA_DIR"):
         raw = os.environ.get(key)
         if raw and Path(raw).is_dir():
             return Path(raw)
-    raise unittest.SkipTest("set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR")
+    return ""
+
+
+# `crates/gndli-ffi/src/world.rs` (`WorldIsaResolver::new`) drops an empty `sleigh_dir`, so World
+# specs that load ISAs still need an explicit external directory (no bundled-spec fallback yet).
+WORLD_NEEDS_EXTERNAL_SPECS = (
+    "World specs need an explicit external sleigh_dir (gndli-ffi world.rs WorldIsaResolver drops \"\"); "
+    "set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR"
+)
 
 
 class TestWorldBindings(unittest.TestCase):
@@ -74,6 +87,8 @@ class TestWorldBindings(unittest.TestCase):
 
     def test_sub_snapshots_and_cross_world_rejection(self) -> None:
         sd = _sleigh_dir()
+        if not sd:
+            self.skipTest(WORLD_NEEDS_EXTERNAL_SPECS)
         spec = {
             "quantum_ps": 1000,
             "machines": [

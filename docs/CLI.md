@@ -98,8 +98,10 @@ gndli info <binary> [--base HEX] [--arch NAME] [--scan-pattern PAT]... [--secure
 Load a binary into `ProgramDb`, optionally importing C-header (`.h`) or Ghidra `.gdt` type archives (`--type-archive`, repeatable) and persisting commits to a write-ahead log (`--wal`).
 
 ```text
-gndli load <binary> [--wal PATH] [--base HEX] [--arch NAME] [--type-archive PATH]... [--secure[=BOOL]] [--json]
+gndli load <binary> [--wal PATH] [--base HEX] [--arch NAME] [--type-archive PATH]... [--fid-db PATH] [--secure[=BOOL]] [--json]
 ```
+
+- `--fid-db PATH` loads a function-ID database (a JSON `FidIndex` or a reference binary hashed via `FidIndex::from_program_view`) through the bounded, symlink-checked reader and seeds `LIB:*` library demarcations (`demarcate_program` + `seed_library_demarcations`) into the loaded `ProgramDb`; JSON output adds a `fid` summary.
 
 ### `disasm`
 
@@ -222,7 +224,7 @@ gndli world serve <spec.toml|json> [--bind 127.0.0.1:8090] [--allow-non-loopback
 Run a stratified-Datalog GNDQL query, the built-in CWE security scan, or bounded concolic symbolic execution.
 
 ```text
-gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay[=BOOL]] | --taint-concolic [--target-addr HEX] | --fleet DIR [--expr E | --cwe-scan])
+gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay[=BOOL]] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --fleet DIR [--expr E | --cwe-scan])
             [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3[=BOOL]] [--bitwuzla[=BOOL]] [--secure[=BOOL]] [--json]
 ```
 
@@ -230,6 +232,7 @@ gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symb
 - `--promote-f3` attempts `F1 -> F3` witness promotion via `PltStubHandler` and `SinkOracle`.
 - `--symbex-snapshot` seeds bounded concolic execution from a serialized `LiveSeedState` JSON snapshot (with optional concrete emulator replay verification).
 - `--taint-concolic` runs taint-guided concolic exploration with LUT auto-concretization after a bounded taint-enabled emulation pass.
+- `--cpg-slice ADDR` extracts a bounded, deterministic Code Property Graph slice (CFG, control-dependence, and SSA def-use edges) seeded at `ADDR` (`--dir backward` by default, or `forward`/`both`); the enclosing function is auto-detected unless `--func` is given, and `--max-hops` (`<= 64`, default 3), `--max-nodes` (default 256), and `--max-edges` (default 1024) bound the result (`truncated: true` when a budget is hit). The same slice is available as MCP `query(action="cpg_slice")`.
 - `--fleet DIR` executes a fleet-wide GNDQL query (`--expr`) or CWE scan suite (`--cwe-scan`, default) over a persisted read-only `FleetIndex` directory (omit `<binary>`).
 - `--z3` invokes external `z3` for `--symbex-target`, `--taint-concolic`, or `--cwe-scan --promote-f3` (plain static GNDQL/CWE queries emit a diagnostic note instead of invoking SMT).
 - `--bitwuzla` invokes external `bitwuzla` (`BitwuzlaCliSolver`, mutually exclusive with `--z3`, forbidden in `--secure` mode).
@@ -239,20 +242,26 @@ gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symb
 Evaluate fidelity verification rungs (`f0..f5`), or run sandboxed L0/L1/L2 recompilation verification (`--recomp`).
 
 ```text
-gndli verify <binary> [--rungs f0,f1] [--func NAME|ADDR] [--candidate NAME|ADDR] [--z3[=BOOL]]
-             [--recomp [--profile faithful|c11|rust2024] [--unverified-source[=BOOL]]]
+gndli verify <binary> [--rungs f0,f1,f2,f3,f4,f5] [--func NAME|ADDR] [--candidate NAME|ADDR] [--z3[=BOOL]]
+             [--f3-input NAME=V[,NAME=V]...]... [--max-insns N] [--f4-checkpoint N] [--f4-orig PATH --f4-cand PATH]
+             [--recomp [--profile faithful|c11|rust2024] [--unverified-source[=BOOL]]
+                       [--oracle-bin PATH [--qemu PATH] --oracle-case ARGS... [--oracle-timeout-ms N]]]
              [--sleigh-dir DIR] [--cache DIR] [--secure[=BOOL]] [--no-decompile[=BOOL]] [--json]
 ```
 
-- `--recomp` invokes `VerifyRecompEngine` (host-only; forbidden under `--secure` and `--no-decompile`).
+- `f3` differentially executes `--func` vs `--candidate` in an isolated emulator with a synthetic caller frame and compares return values over each `--f3-input` vector (`argN=V` positional arguments or raw SLEIGH register names, decimal or `0x` hex); deterministic default vectors are used when none are given, and diverging inputs are shrunk to a minimal counterexample.
+- `f4` compares two pre-recorded `TtdParityRun` JSON files (`--f4-orig`/`--f4-cand`) or performs a live deterministic TTD record/replay of `--func` (or the program entry) checking the replayed state digest; `--max-insns` bounds each run (default `100000`) and `--f4-checkpoint` sets the TTD checkpoint interval.
+- `--recomp` invokes `VerifyRecompEngine` (host-only; forbidden under `--secure` and `--no-decompile`). `--oracle-bin PATH` (with optional `--qemu PATH`) additionally runs each `--oracle-case` argv against an external `qemu-user` reference oracle inside `bwrap`; all oracle flags require `--recomp` and are rejected under `--secure`.
 
 ### `diff`
 
 Deterministically diff two binaries and report matched/unmatched functions and similarity in basis points.
 
 ```text
-gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--secure[=BOOL]] [--json]
+gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--fid-db PATH] [--secure[=BOOL]] [--json]
 ```
+
+- Both modes run through `diff_programs_with_mode_and_options`; `--fid-db PATH` seeds `LIB:*` demarcations into both programs and enables the BSim `FidMatch` stage (`BsimDiffOptions::with_fid`), reporting a `fid` summary in JSON.
 
 - `--mode fast` (default) runs the 4-pass byte-signature matcher.
 - `--mode bsim` runs the 11-stage `BinDiff`/`BSim` cascade plus `StructDriftAnalyzer` reporting.
@@ -262,8 +271,10 @@ gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--secure[=BOOL]] [--json]
 Unpack a UPX-packed ELF using the pure-Rust NRV2B/2D/2E unpacker.
 
 ```text
-gndli unpack <input> -o|--out <output> [--secure[=BOOL]] [--json]
+gndli unpack <input> -o|--out <output> [--transform|-t NAME[:ARG]]... [--secure[=BOOL]] [--json]
 ```
+
+- `--transform` (repeatable, at most 16 stages) runs an ordered payload transform chain through `ProjectSession::run_payload_transform_chain` instead of UPX auto-unpacking. `NAME` is one of `upx`, `xor`, `zlib`, `gzip`, `slice`, `ihex`, `srec`, `uf2`, `uimage`, `esp_idf`, `fit`, `emulate_unpack`, or `lua`; `ARG` is `key=value[,key=value]` (e.g. `slice:offset=16,len=256`) with `xor:HEXKEY` and `fit:IMAGE` shorthands (e.g. `--transform xor:5a --transform zlib --transform uimage`). Emulation and Lua stages are rejected under `--secure`.
 
 ### `patch`
 
@@ -336,8 +347,10 @@ Unified server entrypoint wrapping `mcp`, `collab`, and `web`.
 gndli serve mcp [MCP FLAGS...]
 gndli serve collab [COLLAB FLAGS...]
 gndli serve web [WEB FLAGS...]
-gndli serve daemon [--target ID] [--bind 127.0.0.1:PORT] [--registry PATH] [--tap-socket PATH] [--dry-run|--once] [--secure[=BOOL]] [--json]
+gndli serve daemon [--target ID] [--bind 127.0.0.1:PORT] [--registry PATH [--prune-older-than SECS]] [--tap-socket PATH] [--dry-run|--once] [--secure[=BOOL]] [--json]
 ```
+
+- `gndli serve daemon --registry PATH --prune-older-than SECS` first removes registry entries started more than `SECS` seconds ago (`SessionRegistry::prune_older_than`) so crashed daemons do not grow the registry without bound.
 
 - `gndli serve mcp` defaults to **`--profile v2`** (16 compact orthogonal composite `snake_case` tools: `project`, `inspect`, `disasm`, `decomp`, `mutate`, `query`, `verify`, `emu`, `sys`, `world`, `patch`, `diff`, `source`, `agents`, `export`, `fuzz`).
 - `gndli serve daemon --tap-socket PATH` accepts length-prefixed `ExternalPeer` Unix-socket connections via an active non-blocking `accept_one()` loop (capped at 16 concurrent peers) while running the collab relay.
@@ -351,7 +364,9 @@ gndli project info <binary> [--base HEX] [--arch NAME] [--secure[=BOOL]] [--json
 gndli project source-mount <binary> --root DIR [--id ID] [--role ROLE] [--license LIC] [--path-remap FROM=TO]... [--project DIR] [--secure[=BOOL]] [--json]
 gndli project source-list --project DIR [--exclude-source-role|--exclude-role ROLE]... [--secure[=BOOL]] [--json]
 gndli project source-unmount --project DIR --id ID [--secure[=BOOL]] [--json]
-gndli project source-audit <binary> --root DIR [--func FN] [--path-remap FROM=TO]... [--exclude-source-role|--exclude-role ROLE] [--r8-mapping PATH] [--supply-chain PATH] [--sleigh-dir DIR] [--cache DIR] [--secure[=BOOL]] [--json]
+gndli project source-audit <binary> --root DIR [--scope binary|source|both] [--func FN] [--path-remap FROM=TO]... [--exclude-source-role|--exclude-role ROLE]
+                           [--tier-a FILE.json] [--layouts FILE.json] [--jni FILE.json] [--align FILE:LINE=FUNC]...
+                           [--allow-tier-b [--compile-commands FILE]] [--r8-mapping PATH] [--supply-chain PATH] [--sleigh-dir DIR] [--cache DIR] [--secure[=BOOL]] [--json]
 gndli project check-docs [--path docs/CLI.md] [--update[=BOOL]] [--secure[=BOOL]] [--json]
 gndli project annotate <binary> --addr HEX --text STR [--key comment|bookmark] [--wal PATH] [--secure[=BOOL]] [--json]
 gndli project vcs init [DIR] [--project-name STR] [--name STR] [--email STR] [--secure[=BOOL]] [--json]
@@ -373,7 +388,13 @@ gndli project vcs push|fetch [DIR] [--remote origin] [--bookmark main] [--secure
 gndli project index build [DIR] -o|--out FILE [--no-decompile[=BOOL]] [--secure[=BOOL]] [--json]
 gndli project index query --index FILE (--code-addr HEX | --code-name NAME | --symbols PREFIX | --xrefs-to HEX | --xrefs-from HEX) [--limit N] [--no-decompile[=BOOL]]
 gndli project check [DIR] [--secure[=BOOL]] [--json]
+gndli project workspace init [--project DIR] [--name NAME] [--secure[=BOOL]] [--json]
+gndli project workspace add-target [--project DIR] --id ID --binary PATH [--label TEXT] [--role ROLE] [--base HEX] [--entry HEX] [--json]
+gndli project workspace resolve [--project DIR] --addr TARGET:HEX [--secure[=BOOL]] [--json]
 ```
+
+- `project source-audit --scope binary|source|both` selects which tier pipeline stages run after the base audit: Tier-A DWARF/`--tier-a` ingestion (`ingest_tier_a_into`), `SourceToBinaryAligner` (`--align`), `LayoutDriftChecker` (`--layouts`), and `link_jni_natives` (`--jni`); skipped stages are listed in `tiers.skipped_stages`. `--allow-tier-b` opts into running `compile_commands.json` entries (`--compile-commands`) through the bwrap `TierBRunner` and is rejected under `--secure`. The same pipeline is exposed as MCP `source(action="audit_tiers")`.
+- `project workspace` manages multi-binary `SocWorkspace` topologies backed by `jj` (`init_jj`, `register_target` + `save_topology`, `resolve_global`); `init` and `add-target` write the project and are rejected under `--secure`, while `resolve` is read-only. Builds without the `vcs-jj` feature fail cleanly.
 
 - `project source-mount --project DIR` persists validated `SourceMountEntry` descriptors (including `--path-remap FROM=TO` rules) atomically to `<DIR>/.gndli/source_mounts.json` (forbidden under `--secure`, as is `source-unmount`; `source-list` is read-only and allowed under `--secure`). Without `--project`, `source-mount` validates the mount ephemerally and explicitly reports `persisted: false`.
 - `project vcs` uses an embedded non-colocated `jj-lib` repository under `.gndli/jj/` with lazy sharded TOML (`targets/<id>/shards/<kind>/<bucket_3hex>.toml`), BLAKE3 CAS blobs (`blobs/`), disposable rebuildable `.gndli/index.redb`, and strict `WAL -> TOML -> jj` commit ordering with crash recovery (`project vcs recover`).

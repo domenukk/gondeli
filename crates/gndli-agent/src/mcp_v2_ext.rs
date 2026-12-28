@@ -1,41 +1,32 @@
-//! Extended strongly-typed MCP v2 composite tool handlers (`diff`, `fuzz`, `source`, `sarif`,
+//! Extended strongly-typed MCP v2 composite tool handlers (`fuzz`, `source`, `sarif`,
 //! `api_hash`, `symbex_snapshot`) and thin re-exported helpers bridging `gndli-sleigh`,
 //! `gndli-loader`, and `gndli-query` for `gndli-cli`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use gndli_core::{Address, FastSet, FuncId, Perms, SourceCopyleftKind, SourceRole, new_fast_set};
-use gndli_lift::{BlockKey, CfgEdgeKind, LiftedFunction, Lifter, lift_function};
-use gndli_loader::{
-    BasicBlockFeatures, BsimDiffOptions, DiffMode, LiftedFunctionFeatures, LoadOptions,
-    compute_byte_signatures, diff_basic_blocks, diff_programs, diff_programs_bsim,
-    diff_programs_bsim_with_features, load_bytes,
-};
+use gndli_core::{FastSet, SourceCopyleftKind, SourceRole, new_fast_set};
 use gndli_query::{
-    ApiHashAlgo, Finding, LiveConcolicReport, LiveSymbexConfig, MAX_SOURCE_BYTES, PromotionConfig,
-    SarifLog, SourceAuditInput, SourceCheckHint, SourceMountEntry, SourceMountRegistry,
-    SourceScope, SourceSpan, audit_source_vs_binary, callee_names_from_view, classify_source_line,
-    findings_to_sarif_log, resolve_api_hash,
+    ApiHashAlgo, Finding, LiveConcolicReport, LiveSymbexConfig, PromotionConfig, SarifLog,
+    SourceMountEntry, findings_to_sarif_log, resolve_api_hash,
 };
 use serde::Serialize;
 
-use crate::codec::format_hex_addr;
 use crate::error::AgentError;
+pub(crate) use crate::mcp_diff::handle_diff_tool;
 use crate::mcp_tools::{SourceOverlayToolResponse, resolve_smt_backend, tool_source_overlay};
 use crate::mcp_tools_args::SourceOverlayArgs;
 use crate::mcp_tools_dto::{
-    ApiHashResponse, DiffBlocksResponse, DiffBsimMatchDto, DiffBsimResponse, DiffFastMatchDto,
-    DiffFastResponse, DiffMigrateResponse, SourceAuditDto, SourceAuditFindingDto, SourceMountDto,
-    SourceMountListDto, SourceUnmountDto,
+    ApiHashResponse, SourceAuditDto, SourceMountDto, SourceMountListDto, SourceUnmountDto,
 };
 use crate::mcp_types::PathRemapEntry;
-use crate::mcp_v2_args::{DiffAction, DiffArgs, FuzzArgs, QueryArgs, SourceAction, SourceArgs};
+use crate::mcp_v2_args::{FuzzArgs, QueryArgs, SourceAction, SourceArgs};
 use crate::sandbox::SandboxMode;
-use crate::session::{AgentWorkspace, ProjectSession, read_regular_file_bounded_checked};
+use crate::session::{AgentWorkspace, ProjectSession};
 use crate::session_fuzz::{FuzzRunRequest, FuzzRunSummary};
 use crate::session_gate::AuditSourcesExtDto;
+use crate::session_overlay_ext::OverlayEnrichDto;
+use crate::session_source_tiers::SourceTierAuditDto;
 use crate::session_types::SourceResolveDto;
 
 /// Maximum fuzz iterations permitted via a single MCP `fuzz` tool call.
@@ -50,27 +41,11 @@ const DEFAULT_FUZZ_INSNS_PER_ITER: u64 = 10_000;
 /// Default mutated input buffer size for MCP fuzzing.
 const DEFAULT_FUZZ_INPUT_MAX_LEN: usize = 64;
 
-/// Maximum source files scanned during a single `source-audit` walk.
-const MAX_AUDIT_SOURCE_FILES: usize = 256;
-
-/// Maximum binary functions audited during a single `source-audit` call.
-const MAX_AUDIT_FUNCTIONS: usize = 256;
-
 /// Maximum concolic paths permitted in `symbex_snapshot`.
 const MAX_LIVE_SYMBEX_PATHS: usize = 10_000;
 
 /// Maximum number of `path_remap` rules accepted on a single `SourceMount` operation.
 pub const MAX_PATH_REMAPS: usize = 256;
-
-/// Polymorphic strongly-typed response for `diff` actions.
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub(crate) enum DiffToolResponse {
-    Migrate(Box<DiffMigrateResponse>),
-    Blocks(Box<DiffBlocksResponse>),
-    Bsim(DiffBsimResponse),
-    Fast(DiffFastResponse),
-}
 
 /// Polymorphic strongly-typed response for `source` actions.
 #[derive(Clone, Debug, Serialize)]
@@ -83,12 +58,14 @@ pub(crate) enum SourceToolResponse {
     Audit(SourceAuditDto),
     AuditExt(AuditSourcesExtDto),
     Resolve(SourceResolveDto),
+    AuditTiers(Box<SourceTierAuditDto>),
+    OverlayEnrich(Box<OverlayEnrichDto>),
 }
 
 /// Parse and syntactically validate a single `FROM=TO` compile-path remap specification.
 ///
 /// Root-confinement and normalization checks are additionally enforced by
-/// [`SourceMountRegistry::mount`].
+/// [`gndli_query::SourceMountRegistry::mount`].
 pub fn parse_path_remap_entry(raw: &str) -> Result<(String, String), AgentError> {
     let Some((from, to)) = raw.split_once('=') else {
         return Err(AgentError::InvalidArgument(format!(
@@ -261,137 +238,6 @@ impl ProjectSession {
         })
     }
 
-    /// Audit external source lines under `root` against lifted binary `MidFunc`s with explicit
-    /// compile-path `path_remap` rules applied via [`SourceMountRegistry::resolve_path`] to bridge
-    /// compile-time DWARF line annotations and on-disk source files (`C3`).
-    pub fn audit_sources_with_remap_dto(
-        &self,
-        root: &Path,
-        role: SourceRole,
-        func_selector: Option<&str>,
-        exclude_roles: &[SourceRole],
-        path_remap: Vec<(String, String)>,
-    ) -> Result<SourceAuditDto, AgentError> {
-        if path_remap.len() > MAX_PATH_REMAPS {
-            return Err(AgentError::InvalidArgument(format!(
-                "`path_remap` exceeds maximum of {MAX_PATH_REMAPS} entries"
-            )));
-        }
-        let sandbox = self.sandbox_mode()?;
-        if sandbox.is_secure() {
-            sandbox.check_regular_dir(root)?;
-        }
-        let mut registry = SourceMountRegistry::default().with_scope(SourceScope::Both);
-        for &r in exclude_roles {
-            registry.exclude_role(r);
-        }
-        registry
-            .mount(SourceMountEntry {
-                id: "audit".to_string(),
-                root_label: root.display().to_string(),
-                role,
-                license: SourceCopyleftKind::Unknown,
-                path_remap,
-            })
-            .map_err(|err| AgentError::InvalidArgument(err.to_string()))?;
-        let mut inner = self.lock()?;
-        let view = inner.view()?;
-        let callees = callee_names_from_view(&view);
-
-        // Index DWARF line annotations after resolving each compile-time path through `path_remap`.
-        let mut remapped_dwarf_pcs: BTreeMap<(String, u32), Address> = BTreeMap::new();
-        if !registry.is_role_excluded(role) {
-            for ann in view.annotations() {
-                if ann.key != "dwarf.line" {
-                    continue;
-                }
-                if let Some((raw_file, line_str)) = ann.text.rsplit_once(':')
-                    && let Ok(line_no) = line_str.trim().parse::<u32>()
-                    && let Ok(resolved) = registry.resolve_path("audit", raw_file.trim())
-                {
-                    let _prev = remapped_dwarf_pcs
-                        .entry((resolved, line_no))
-                        .or_insert(ann.addr);
-                }
-            }
-        }
-
-        let mut target_fids: Vec<(Address, FuncId)> = if let Some(sel) = func_selector {
-            let f = crate::session_mut::resolve_func_in_view(&view, sel, inner.default_space())?;
-            vec![(f.entry, f.id)]
-        } else {
-            let mut v: Vec<(Address, FuncId)> = view
-                .functions()
-                .filter(|f| {
-                    view.segment_at(f.entry)
-                        .is_some_and(|s| s.perms.contains(Perms::EXECUTE))
-                })
-                .map(|f| (f.entry, f.id))
-                .collect();
-            v.sort();
-            v
-        };
-        target_fids.truncate(MAX_AUDIT_FUNCTIONS);
-
-        let mut checks = Vec::new();
-        let mut files_scanned = 0usize;
-        if !registry.is_role_excluded(role) && root.is_dir() {
-            let default_pc = target_fids
-                .first()
-                .map_or(Address::new(inner.default_space(), 0), |(a, _)| *a);
-            let ctx = SourceHintWalkCtx {
-                root,
-                role,
-                default_pc,
-                sandbox,
-                registry: &registry,
-                dwarf_pcs: &remapped_dwarf_pcs,
-            };
-            collect_source_hints(&ctx, root, &mut files_scanned, &mut checks)?;
-        }
-
-        let mut findings = Vec::new();
-        let mut funcs_audited = 0usize;
-        let has_isa = inner.isa.is_some()
-            || inner.resolved_sleigh_dir().is_some()
-            || inner.cache_dir.is_some();
-        if has_isa {
-            for (_entry, fid) in target_fids {
-                if let Ok(mid) = inner.mid_for_func(fid)
-                    && !mid.blocks.is_empty()
-                {
-                    funcs_audited += 1;
-                    let input = SourceAuditInput {
-                        checks: checks.clone(),
-                        secret_params: Vec::new(),
-                        callee_names: callees.clone(),
-                    };
-                    findings.extend(audit_source_vs_binary(&mid, &input, &registry));
-                }
-            }
-        }
-        let items: Vec<SourceAuditFindingDto> = findings
-            .iter()
-            .map(|f| SourceAuditFindingDto {
-                id: f.id.clone(),
-                rule_id: f.rule_id.clone(),
-                cwe: f.cwe.clone(),
-                severity: f.severity.to_string(),
-                fidelity: f.fidelity.to_string(),
-                site_addr: format_hex_addr(f.site_addr.offset),
-                message: f.message.clone(),
-            })
-            .collect();
-        Ok(SourceAuditDto {
-            root: root.display().to_string(),
-            files_scanned,
-            hints_collected: checks.len(),
-            functions_audited: funcs_audited,
-            finding_count: items.len(),
-            findings: items,
-        })
-    }
-
     /// Legacy untyped compatibility wrapper for `gndli-cli`; prefer [`Self::audit_sources_with_remap_dto`].
     pub fn audit_sources(
         &self,
@@ -422,267 +268,6 @@ impl ProjectSession {
             path_remap,
         )?)?)
     }
-}
-
-struct SourceHintWalkCtx<'a> {
-    root: &'a Path,
-    role: SourceRole,
-    default_pc: Address,
-    sandbox: SandboxMode,
-    registry: &'a SourceMountRegistry,
-    dwarf_pcs: &'a BTreeMap<(String, u32), Address>,
-}
-
-fn collect_source_hints(
-    ctx: &SourceHintWalkCtx<'_>,
-    dir: &Path,
-    files_scanned: &mut usize,
-    out: &mut Vec<SourceCheckHint>,
-) -> Result<(), AgentError> {
-    if *files_scanned >= MAX_AUDIT_SOURCE_FILES {
-        return Ok(());
-    }
-    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        if *files_scanned >= MAX_AUDIT_SOURCE_FILES {
-            break;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_source_hints(ctx, &path, files_scanned, out)?;
-        } else if meta.is_file() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            if !matches!(
-                ext.as_deref(),
-                Some("c" | "h" | "cc" | "cpp" | "hpp" | "rs" | "go")
-            ) {
-                continue;
-            }
-            let raw = read_regular_file_bounded_checked(&path, MAX_SOURCE_BYTES, ctx.sandbox)?;
-            let Ok(text) = String::from_utf8(raw) else {
-                continue;
-            };
-            *files_scanned += 1;
-            let rel = path
-                .strip_prefix(ctx.root)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
-            let resolved_file = match ctx.registry.resolve_path("audit", &rel) {
-                Ok(resolved) => resolved,
-                Err(_err) => rel.clone(),
-            };
-            for (idx, line) in text.lines().enumerate() {
-                if let Some(kind) = classify_source_line(line) {
-                    let line_no = (idx + 1) as u32;
-                    let (pc, unverified_source) =
-                        match ctx.dwarf_pcs.get(&(resolved_file.clone(), line_no)) {
-                            Some(&matched_pc) => (matched_pc, false),
-                            None => (ctx.default_pc, true),
-                        };
-                    out.push(SourceCheckHint {
-                        pc,
-                        span: SourceSpan {
-                            file: resolved_file.clone(),
-                            line: line_no,
-                            col: 1,
-                            role: ctx.role,
-                            unverified_source,
-                        },
-                        source_line: line.trim().to_string(),
-                        kind,
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Diff two workspace targets or the active target against another binary input.
-pub(crate) fn handle_diff_tool(
-    workspace: &AgentWorkspace,
-    args: &DiffArgs,
-    sandbox: SandboxMode,
-) -> Result<DiffToolResponse, AgentError> {
-    let sess_a = match args.target_a.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(tid) => workspace
-            .get_session(tid)
-            .ok_or_else(|| AgentError::NotFound {
-                kind: "target",
-                id: tid.to_string(),
-            })?,
-        None => workspace.active_session(),
-    };
-    let view_a = sess_a.view()?;
-    let (label_b, db_b_owned, sess_b_opt) =
-        if let Some(tid) = args.target_b.as_deref().filter(|s| !s.trim().is_empty()) {
-            let sb = workspace
-                .get_session(tid)
-                .ok_or_else(|| AgentError::NotFound {
-                    kind: "target",
-                    id: tid.to_string(),
-                })?;
-            (tid.to_string(), None, Some(sb))
-        } else {
-            let bytes = args.input.read_bytes_checked(sandbox)?;
-            let (db, _rep) = load_bytes(&bytes, &LoadOptions::default())?;
-            ("inline".to_string(), Some(db), None)
-        };
-    let view_b = match (&db_b_owned, &sess_b_opt) {
-        (Some(db), _) => db.view(),
-        (_, Some(sb)) => sb.view()?,
-        _ => return Err(AgentError::NoProjectLoaded),
-    };
-    let mode_raw = args.mode.as_deref().unwrap_or("fast");
-    let mode = DiffMode::parse(mode_raw).ok_or_else(|| {
-        AgentError::InvalidArgument(format!(
-            "invalid diff mode `{mode_raw}` (expected fast|bsim)"
-        ))
-    })?;
-    let label_a = args
-        .target_a
-        .as_deref()
-        .unwrap_or_else(|| workspace.active_id())
-        .to_string();
-
-    if args.action == DiffAction::Migrate {
-        let target_sess = sess_b_opt.ok_or_else(|| {
-            AgentError::InvalidArgument(
-                "diff.migrate requires `target_b` referencing a named workspace session"
-                    .to_string(),
-            )
-        })?;
-        let report = diff_programs_bsim(&view_a, &view_b, &BsimDiffOptions::default());
-        let opts = args.options.clone().unwrap_or_default();
-        let dry_run = args.dry_run.unwrap_or(false);
-        let (plan, applied) = target_sess.migrate_from(&view_a, &report, &opts, dry_run)?;
-        return Ok(DiffToolResponse::Migrate(Box::new(DiffMigrateResponse {
-            action: "migrate",
-            mode: "bsim",
-            target_a: label_a,
-            target_b: label_b,
-            dry_run,
-            similarity_bps: report.cascade.similarity_bps,
-            struct_drifts: report.struct_drifts,
-            invariant_struct_count: report.invariant_struct_count,
-            plan,
-            applied,
-        })));
-    }
-    if args.action == DiffAction::DiffBlocks {
-        let fa_sel = args
-            .func_a
-            .as_ref()
-            .or(args.func.as_ref())
-            .map(|s| s.as_str())
-            .ok_or_else(|| {
-                AgentError::InvalidArgument("diff.diff_blocks requires `func_a`".to_string())
-            })?;
-        let fb_sel = args
-            .func_b
-            .as_ref()
-            .or(args.cand_func.as_ref())
-            .map(|s| s.as_str())
-            .unwrap_or(fa_sel);
-        let lifted_a = lift_func_for_diff(&sess_a, &view_a, fa_sel)?;
-        let lifted_b = match sess_b_opt {
-            Some(ref sb) => lift_func_for_diff(sb, &view_b, fb_sel)?,
-            None => lift_func_for_diff(&sess_a, &view_b, fb_sel)?,
-        };
-        let bbs_a = lifted_to_bb_features(&lifted_a, &view_a);
-        let bbs_b = lifted_to_bb_features(&lifted_b, &view_b);
-        let report = diff_basic_blocks(&bbs_a, &bbs_b);
-        return Ok(DiffToolResponse::Blocks(Box::new(DiffBlocksResponse {
-            action: "diff_blocks",
-            target_a: label_a,
-            target_b: label_b,
-            func_a: fa_sel.to_string(),
-            func_b: fb_sel.to_string(),
-            blocks_a: bbs_a.len(),
-            blocks_b: bbs_b.len(),
-            report,
-        })));
-    }
-
-    if mode == DiffMode::Bsim {
-        let use_lifted = args.use_lifted.unwrap_or(false);
-        let report = if use_lifted {
-            let lifted_a = extract_lifted_bsim_features(&sess_a, &view_a)?;
-            let lifted_b = match sess_b_opt {
-                Some(ref sb) => extract_lifted_bsim_features(sb, &view_b)?,
-                None => extract_lifted_bsim_features(&sess_a, &view_b)?,
-            };
-            diff_programs_bsim_with_features(
-                &view_a,
-                &view_b,
-                &lifted_a,
-                &lifted_b,
-                &BsimDiffOptions::default(),
-            )
-        } else {
-            diff_programs_bsim(&view_a, &view_b, &BsimDiffOptions::default())
-        };
-        let matched: Vec<DiffBsimMatchDto> = report
-            .cascade
-            .matched
-            .iter()
-            .map(|m| DiffBsimMatchDto {
-                addr_a: format_hex_addr(m.addr_a.offset),
-                name_a: m.name_a.clone(),
-                addr_b: format_hex_addr(m.addr_b.offset),
-                name_b: m.name_b.clone(),
-                stage: format!("{:?}", m.stage),
-                confidence_bps: m.confidence.bps(),
-            })
-            .collect();
-        return Ok(DiffToolResponse::Bsim(DiffBsimResponse {
-            mode: "bsim",
-            target_a: label_a,
-            target_b: label_b,
-            similarity_bps: report.cascade.similarity_bps,
-            matched_count: report.cascade.matched.len(),
-            unmatched_a_count: report.cascade.unmatched_a.len(),
-            unmatched_b_count: report.cascade.unmatched_b.len(),
-            invariant_struct_count: report.invariant_struct_count,
-            struct_drifts: report.struct_drifts,
-            matched,
-        }));
-    }
-
-    let sigs_a = compute_byte_signatures(&view_a);
-    let sigs_b = compute_byte_signatures(&view_b);
-    let diff = diff_programs(&view_a, &view_b, &sigs_a, &sigs_b);
-    let matched: Vec<DiffFastMatchDto> = diff
-        .matched
-        .iter()
-        .map(|m| DiffFastMatchDto {
-            addr_a: format_hex_addr(m.addr_a.offset),
-            name_a: m.name_a.clone(),
-            addr_b: format_hex_addr(m.addr_b.offset),
-            name_b: m.name_b.clone(),
-            kind: format!("{:?}", m.kind),
-            confidence_bps: m.confidence.bps(),
-        })
-        .collect();
-    Ok(DiffToolResponse::Fast(DiffFastResponse {
-        mode: "fast",
-        target_a: label_a,
-        target_b: label_b,
-        similarity_bps: diff.similarity_bps,
-        matched_count: diff.matched.len(),
-        unmatched_a_count: diff.unmatched_a.len(),
-        unmatched_b_count: diff.unmatched_b.len(),
-        matched,
-    }))
 }
 
 /// Run a bounded deterministic coverage-guided fuzz campaign on the active target.
@@ -735,10 +320,11 @@ pub(crate) fn handle_fuzz_tool(
     sess.fuzz_run(&req)
 }
 
-/// Handle `source` overlay and `SourceMount` actions.
+/// Handle `source` overlay and `SourceMount` actions under the effective `sandbox`.
 pub(crate) fn handle_source_tool(
     workspace: &AgentWorkspace,
     args: &SourceArgs,
+    sandbox: SandboxMode,
 ) -> Result<SourceToolResponse, AgentError> {
     let sess = workspace.active_session();
     match args.action {
@@ -828,6 +414,42 @@ pub(crate) fn handle_source_tool(
                 args.func.as_ref().map(|f| f.as_str()),
                 &excl,
             )?))
+        }
+        SourceAction::AuditTiers => {
+            let root = args.root.as_deref().ok_or_else(|| {
+                AgentError::InvalidArgument("source.audit_tiers requires `root`".to_string())
+            })?;
+            let role = match args.role.as_deref() {
+                Some(r) => parse_source_role(r)?,
+                None => SourceRole::FirstParty,
+            };
+            let excl =
+                parse_exclude_roles(args.exclude_role.as_deref(), args.exclude_roles.as_deref())?;
+            let path_remap = match args.path_remap.as_deref() {
+                Some(entries) => PathRemapEntry::validate_list(entries)?,
+                None => Vec::new(),
+            };
+            let req = args.tiers.to_request(
+                Path::new(root),
+                role,
+                args.func.as_ref().map(|f| f.as_str()),
+                excl,
+                path_remap,
+            );
+            if let Some(ref tb) = req.tier_b {
+                crate::session_source_tiers::check_tier_b_allowed(tb, sandbox)?;
+            }
+            Ok(SourceToolResponse::AuditTiers(Box::new(
+                sess.source_audit_tiers_dto(&req)?,
+            )))
+        }
+        SourceAction::OverlayEnrich => {
+            let sel = args.func.as_ref().map(|f| f.as_str()).ok_or_else(|| {
+                AgentError::InvalidArgument("source.overlay_enrich requires `func`".to_string())
+            })?;
+            Ok(SourceToolResponse::OverlayEnrich(Box::new(
+                sess.source_overlay_enriched_dto(sel, &args.enrich.to_request())?,
+            )))
         }
         SourceAction::Resolve => {
             let selector = args.selector.as_deref().ok_or_else(|| {
@@ -922,202 +544,4 @@ pub(crate) fn handle_query_extra(args: &QueryArgs) -> Result<ApiHashResponse, Ag
         hash: format!("0x{hash:08x}"),
         matches,
     })
-}
-
-fn lift_func_for_diff(
-    sess: &ProjectSession,
-    view: &gndli_core::ProgramView,
-    selector: &str,
-) -> Result<LiftedFunction, AgentError> {
-    let default_space = view
-        .default_space()
-        .map_or(gndli_core::DEFAULT_RAM_SPACE, |s| s.id);
-    let frec = crate::session_mut::resolve_func_in_view(view, selector, default_space)?;
-    let mut inner = sess.lock()?;
-    let isa = inner.ensure_isa()?;
-    let lifter = Lifter::from_compiled_isa_arc(isa, std::sync::Arc::clone(&inner.lift_cache));
-    Ok(lift_function(&lifter, view, frec.entry, None)?)
-}
-
-fn extract_lifted_bsim_features(
-    sess: &ProjectSession,
-    view: &gndli_core::ProgramView,
-) -> Result<BTreeMap<u64, LiftedFunctionFeatures>, AgentError> {
-    let mut out = BTreeMap::new();
-    let mut inner = sess.lock()?;
-    let isa = inner.ensure_isa()?;
-    let const_space = isa.info().const_space;
-    let lifter = Lifter::from_compiled_isa_arc(isa, std::sync::Arc::clone(&inner.lift_cache));
-    for f in view.functions() {
-        if !view
-            .segment_at(f.entry)
-            .is_some_and(|s| s.perms.contains(Perms::EXECUTE))
-        {
-            continue;
-        }
-        let Ok(lf) = lift_function(&lifter, view, f.entry, None) else {
-            continue;
-        };
-        let block_count = u32::try_from(lf.blocks.len()).unwrap_or(u32::MAX);
-        let mut edge_count = 0u32;
-        let mut edge_hasher = blake3::Hasher::new();
-        let _d = edge_hasher.update(b"gndli::cfg_edges::v1\0");
-        let mut md_acc: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut call_sequence = Vec::new();
-        let mut mnemonics = Vec::new();
-        let mut constants = BTreeSet::new();
-        for (idx, bb) in lf.blocks.values().enumerate() {
-            let deg = bb.edges.len() as u64;
-            md_acc ^= ((idx as u64) << 16) ^ deg;
-            md_acc = md_acc.wrapping_mul(0x0100_0000_01b3);
-            for inst in &bb.insts {
-                mnemonics.push(inst.decoded.mnemonic.to_ascii_lowercase());
-                for op in &inst.decoded.ops {
-                    for inp in &op.inputs {
-                        if inp.space == const_space
-                            && inp.offset > 0xff
-                            && inp.offset != u64::MAX
-                            && inp.offset != u64::from(u32::MAX)
-                            && constants.len() < 1_024
-                        {
-                            let _ins = constants.insert(inp.offset);
-                        }
-                    }
-                }
-            }
-            for e in &bb.edges {
-                if e.kind == CfgEdgeKind::Call {
-                    if let Some(t) = e.target
-                        && let Some(label) = view
-                            .function_at(t)
-                            .map(|tf| tf.name.clone())
-                            .or_else(|| view.symbols_at(t).first().map(|s| s.name.clone()))
-                    {
-                        call_sequence.push(label);
-                    }
-                } else {
-                    edge_count = edge_count.saturating_add(1);
-                    let src_rel = bb.range.start.wrapping_sub(f.entry.offset);
-                    let dst_rel = e
-                        .target
-                        .map_or(u64::MAX, |t| t.offset.wrapping_sub(f.entry.offset));
-                    let _u1 = edge_hasher.update(&src_rel.to_le_bytes());
-                    let _u2 = edge_hasher.update(&dst_rel.to_le_bytes());
-                }
-            }
-        }
-        let cfg_edge_hash = (edge_count > 0).then(|| *edge_hasher.finalize().as_bytes());
-        let md_index = (block_count > 0).then_some(md_acc.max(1));
-        let _prev = out.insert(
-            f.entry.offset,
-            LiftedFunctionFeatures {
-                md_index,
-                cfg_edge_hash,
-                block_count,
-                edge_count,
-                loop_count: 0,
-                call_sequence,
-                call_seq_hash: None,
-                constants,
-                string_refs: BTreeSet::new(),
-                mnemonics,
-                bsim: None,
-                spp: None,
-                sig: None,
-            },
-        );
-    }
-    Ok(out)
-}
-
-fn resolve_bb_target_id(
-    key_to_id: &BTreeMap<BlockKey, u64>,
-    target: Address,
-    ctx: gndli_sleigh::ContextState,
-) -> Option<u64> {
-    if let Some(&id) = key_to_id.get(&(target, ctx)) {
-        return Some(id);
-    }
-    key_to_id
-        .iter()
-        .find(|&(&(addr, _), _)| addr == target)
-        .map(|(_, &id)| id)
-}
-
-fn lifted_to_bb_features(
-    lf: &LiftedFunction,
-    view: &gndli_core::ProgramView,
-) -> Vec<BasicBlockFeatures> {
-    let mut key_to_id: BTreeMap<BlockKey, u64> = BTreeMap::new();
-    for (idx, &key) in lf.blocks.keys().enumerate() {
-        let _prev = key_to_id.insert(key, idx as u64);
-    }
-    let mut preds_map: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for (&key, bb) in &lf.blocks {
-        let src_id = key_to_id.get(&key).copied().unwrap_or(0);
-        for e in &bb.edges {
-            if e.kind != CfgEdgeKind::Call
-                && let Some(t) = e.target
-                && let Some(dst_id) =
-                    resolve_bb_target_id(&key_to_id, t, e.target_context.unwrap_or(key.1))
-            {
-                preds_map.entry(dst_id).or_default().push(src_id);
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(lf.blocks.len());
-    for (&key, bb) in &lf.blocks {
-        let start = key.0;
-        let id = key_to_id.get(&key).copied().unwrap_or(0);
-        let mut raw_bytes = Vec::new();
-        let mut mnemonics = Vec::new();
-        for inst in &bb.insts {
-            mnemonics.push(inst.decoded.mnemonic.to_ascii_lowercase());
-            if let Ok(bs) = view.read_bytes(inst.decoded.addr, usize::from(inst.decoded.len)) {
-                raw_bytes.extend_from_slice(&bs);
-            }
-        }
-        let byte_len = u32::try_from(raw_bytes.len()).unwrap_or(u32::MAX);
-        let bytes_hash = (!raw_bytes.is_empty()).then(|| *blake3::hash(&raw_bytes).as_bytes());
-        let mut succs = Vec::new();
-        let mut callees = BTreeSet::new();
-        for e in &bb.edges {
-            if e.kind == CfgEdgeKind::Call {
-                if let Some(t) = e.target
-                    && let Some(label) = view
-                        .function_at(t)
-                        .map(|tf| tf.name.clone())
-                        .or_else(|| view.symbols_at(t).first().map(|s| s.name.clone()))
-                {
-                    let _ins = callees.insert(label);
-                }
-            } else if let Some(t) = e.target
-                && let Some(dst_id) =
-                    resolve_bb_target_id(&key_to_id, t, e.target_context.unwrap_or(key.1))
-            {
-                succs.push(dst_id);
-            }
-        }
-        let is_exit = succs.is_empty();
-        let mut preds = preds_map.remove(&id).unwrap_or_default();
-        preds.sort_unstable();
-        preds.dedup();
-        out.push(BasicBlockFeatures {
-            id,
-            addr: start,
-            byte_len,
-            bytes_hash,
-            mnemonics,
-            spp: None,
-            preds,
-            succs,
-            string_refs: BTreeSet::new(),
-            constants: BTreeSet::new(),
-            callees,
-            is_entry: key == (lf.entry, lf.entry_context),
-            is_exit,
-            ..BasicBlockFeatures::default()
-        });
-    }
-    out
 }

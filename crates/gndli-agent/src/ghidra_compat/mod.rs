@@ -895,6 +895,7 @@ fn dispatch_ghidra_compat_inner(
                     use_z3: args.use_z3,
                     z3: args.z3,
                     budget: args.budget,
+                    ..VerifyRungsArgs::default()
                 },
             ),
             max_b,

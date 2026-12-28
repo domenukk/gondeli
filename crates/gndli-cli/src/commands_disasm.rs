@@ -4,13 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 use gndli_agent::gndli_sleigh::{DisasmMode, DisasmOptions, DisasmSyntax, Disassembler};
 use gndli_agent::{
     DisasmLine, ProjectSession, decode_hex, encode_hex, format_hex_addr, parse_address,
 };
-use gndli_core::{Address, ArchId, Perms};
+use gndli_core::{Address, ArchId, DEFAULT_RAM_SPACE, Perms, ProgramView};
 use gndli_loader::LoadOptions;
 
 use crate::args::{DisasmArgs, resolve_sleigh_dir_for};
@@ -21,6 +22,36 @@ use crate::error::CliError;
 
 /// Maximum bytes accepted on stdin for `gndli disasm --stdin` (`4 MiB`).
 const MAX_DISASM_STDIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Annotation key written by the Ghidra-compat `set_disassembly_comment` tool at an instruction.
+const DISASM_COMMENT_KEY: &str = "comment.disasm";
+
+/// JSON output for `gndli disasm <binary>` plus `comment.disasm` annotations keyed by line `addr`
+/// (the `comments` map is omitted when empty, keeping the legacy schema byte-identical).
+#[derive(serde::Serialize)]
+struct DisasmBinaryCommentedOutput<'a> {
+    #[serde(flatten)]
+    base: DisasmBinaryOutput<'a>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    comments: BTreeMap<String, String>,
+}
+
+/// Collect `comment.disasm` annotation text for each disassembled line, keyed by `line.addr`.
+fn collect_disasm_comments(view: &ProgramView, lines: &[DisasmLine]) -> BTreeMap<String, String> {
+    let space = view.default_space().map_or(DEFAULT_RAM_SPACE, |s| s.id);
+    let mut out = BTreeMap::new();
+    for line in lines {
+        let Ok(off) = parse_address(&line.addr) else {
+            continue;
+        };
+        if let Some(ann) = view.annotation(Address::new(space, off), DISASM_COMMENT_KEY)
+            && !ann.text.trim().is_empty()
+        {
+            out.insert(line.addr.clone(), ann.text.clone());
+        }
+    }
+    out
+}
 
 fn write_json<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> Result<(), CliError> {
     serde_json::to_writer_pretty(&mut *out, value)?;
@@ -231,36 +262,153 @@ pub(crate) fn cmd_disasm<W: Write>(args: &DisasmArgs, out: &mut W) -> Result<(),
         }
     };
 
+    let comments = collect_disasm_comments(&session.view()?, &lines);
     if args.json {
         write_json(
             out,
-            &DisasmBinaryOutput {
-                binary: args.binary.display().to_string(),
-                count: lines.len(),
-                instructions: &lines,
+            &DisasmBinaryCommentedOutput {
+                base: DisasmBinaryOutput {
+                    binary: args.binary.display().to_string(),
+                    count: lines.len(),
+                    instructions: &lines,
+                },
+                comments,
             },
         )
     } else {
-        write_disasm_lines(&lines, out)
+        write_disasm_lines(&lines, &comments, out)
     }
 }
 
-fn write_disasm_lines<W: Write>(lines: &[DisasmLine], out: &mut W) -> Result<(), CliError> {
+/// Write `gndli disasm <binary>` text lines, rendering `comment.disasm` annotations Ghidra-style
+/// as end-of-line comments (`; text`); extra comment lines continue on aligned `;` lines.
+fn write_disasm_lines<W: Write>(
+    lines: &[DisasmLine],
+    comments: &BTreeMap<String, String>,
+    out: &mut W,
+) -> Result<(), CliError> {
     for line in lines {
-        if line.operands.is_empty() {
-            writeln!(
-                out,
-                "{:<14} {:<24} {}",
-                line.addr, line.bytes, line.mnemonic
-            )?;
+        let insn = if line.operands.is_empty() {
+            format!("{:<14} {:<24} {}", line.addr, line.bytes, line.mnemonic)
         } else {
-            writeln!(
-                out,
+            format!(
                 "{:<14} {:<24} {} {}",
                 line.addr, line.bytes, line.mnemonic, line.operands
-            )?;
+            )
+        };
+        let mut comment_lines = comments
+            .get(&line.addr)
+            .map(|t| t.lines())
+            .into_iter()
+            .flatten();
+        match comment_lines.next() {
+            Some(first) => writeln!(out, "{insn}  ; {first}")?,
+            None => writeln!(out, "{insn}")?,
+        }
+        for more in comment_lines {
+            writeln!(out, "{:<width$}  ; {more}", "", width = insn.len())?;
         }
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use gndli_core::{Annotation, Confidence, Endianness, ProgramDb, Provenance, ProvenanceKind};
+
+    use super::*;
+
+    const INSN_ADDR: u64 = 0x1004;
+
+    fn line(addr: u64, mnemonic: &str, operands: &str) -> DisasmLine {
+        DisasmLine {
+            addr: format_hex_addr(addr),
+            len: 1,
+            bytes: "90".to_string(),
+            mnemonic: mnemonic.to_string(),
+            operands: operands.to_string(),
+        }
+    }
+
+    fn view_with_comment(space: gndli_core::AddressSpaceId, text: &str) -> ProgramView {
+        let mut db = ProgramDb::new(ArchId::X86_64, Endianness::Little);
+        let mut tx = db.begin();
+        tx.put_annotation(Annotation {
+            addr: Address::new(space, INSN_ADDR),
+            key: DISASM_COMMENT_KEY.to_string(),
+            text: text.to_string(),
+            provenance: Provenance {
+                kind: ProvenanceKind::Agent,
+                confidence: Confidence(10_000),
+                revision: 0,
+                source_note: "test".to_string(),
+            },
+        })
+        .expect("annotation");
+        let _rev = tx.commit().expect("commit");
+        db.view()
+    }
+
+    #[test]
+    fn disasm_renders_comment_disasm_annotations_as_eol_comments() {
+        let lines = vec![
+            line(INSN_ADDR - 1, "nop", ""),
+            line(INSN_ADDR, "mov", "eax, 1"),
+        ];
+        let view = view_with_comment(DEFAULT_RAM_SPACE, "set return\nsecond line");
+        let comments = collect_disasm_comments(&view, &lines);
+        assert_eq!(comments.len(), 1);
+        let mut buf = Vec::new();
+        write_disasm_lines(&lines, &comments, &mut buf).expect("write");
+        let text = String::from_utf8(buf).expect("utf8");
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows.len(), 3, "{text}");
+        assert!(!rows[0].contains(';'), "{text}");
+        assert!(rows[1].ends_with("mov eax, 1  ; set return"), "{text}");
+        assert!(rows[2].trim_start().starts_with("; second line"), "{text}");
+
+        let mut json = Vec::new();
+        write_json(
+            &mut json,
+            &DisasmBinaryCommentedOutput {
+                base: DisasmBinaryOutput {
+                    binary: "b".to_string(),
+                    count: lines.len(),
+                    instructions: &lines,
+                },
+                comments,
+            },
+        )
+        .expect("json");
+        let json = String::from_utf8(json).expect("utf8");
+        assert!(json.contains("\"comments\""), "{json}");
+        assert!(json.contains("set return"), "{json}");
+    }
+
+    #[test]
+    fn disasm_without_comments_keeps_legacy_output() {
+        let lines = vec![line(INSN_ADDR, "ret", "")];
+        let view = view_with_comment(DEFAULT_RAM_SPACE, "  ");
+        let comments = collect_disasm_comments(&view, &lines);
+        assert!(comments.is_empty());
+        let mut buf = Vec::new();
+        write_disasm_lines(&lines, &comments, &mut buf).expect("write");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(!text.contains(';'), "{text}");
+        let mut json = Vec::new();
+        write_json(
+            &mut json,
+            &DisasmBinaryCommentedOutput {
+                base: DisasmBinaryOutput {
+                    binary: "b".to_string(),
+                    count: lines.len(),
+                    instructions: &lines,
+                },
+                comments,
+            },
+        )
+        .expect("json");
+        assert!(!String::from_utf8(json).expect("utf8").contains("comments"));
+    }
 }

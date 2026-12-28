@@ -15,11 +15,12 @@ use gndli_loader::LoadOptions;
 
 use crate::args::{
     DecompileArgs, DecompileFormat, EmuArgs, McpArgs, QueryArgs, QueryFormat, QueryMode,
-    VerifyArgs, resolve_sleigh_dir_for,
+    resolve_sleigh_dir_for,
 };
 use crate::cli_version;
 use crate::commands::read_regular_file_bounded_checked;
 pub(crate) use crate::commands_disasm::cmd_disasm;
+pub(crate) use crate::commands_query_ext::cmd_verify;
 use crate::commands_v2::{check_lua_cli_allowed, write_session_drcov};
 #[cfg(feature = "lua")]
 use crate::commands_v2::{load_cli_lua_script, write_lua_text_report};
@@ -82,7 +83,7 @@ impl Drop for LiftCacheFlushGuard<'_> {
     }
 }
 
-fn load_into_session(
+pub(crate) fn load_into_session(
     binary: &Path,
     sleigh_dir: Option<&Path>,
     cache: Option<&Path>,
@@ -842,6 +843,9 @@ pub(crate) fn cmd_query<W: Write, E: Write>(
                 Ok(())
             }
         }
+        QueryMode::CpgSlice(req) => {
+            crate::commands_query_ext::cmd_query_cpg_slice(&session, args, req, out)
+        }
         QueryMode::Fleet { .. } => unreachable!("handled before load_into_session"),
     }
 }
@@ -909,66 +913,6 @@ fn run_gndql_expr<W: Write, E: Write>(
                 let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
                 writeln!(out, "  {}", cells.join("\t"))?;
             }
-        }
-        out.flush()?;
-        Ok(())
-    }
-}
-
-pub(crate) fn cmd_verify<W: Write>(args: &VerifyArgs, out: &mut W) -> Result<(), CliError> {
-    if args.recomp {
-        args.decompile_policy.check("verify_recomp")?;
-        if args.sandbox.is_secure() {
-            return Err(CliError::runtime(
-                "sandbox violation: recompilation verification (--recomp) is forbidden in --secure mode",
-            ));
-        }
-        let profile = gndli_agent::parse_build_profile(&args.profile)?;
-        let (session, _report) = load_into_session(
-            &args.binary,
-            args.sleigh_dir.as_deref(),
-            args.cache.as_deref(),
-            args.sandbox,
-        )?;
-        session.set_decompile_policy(args.decompile_policy)?;
-        let report = session.verify_recomp_dto(profile, args.unverified_source, None, None)?;
-        if args.json {
-            return write_json(out, &report);
-        }
-        writeln!(
-            out,
-            "recomp profile={} binary={}",
-            args.profile,
-            args.binary.display()
-        )?;
-        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
-        out.flush()?;
-        return Ok(());
-    }
-    if args.use_z3 {
-        args.sandbox.check_z3()?;
-    }
-    let (session, _report) = load_into_session(
-        &args.binary,
-        args.sleigh_dir.as_deref(),
-        args.cache.as_deref(),
-        args.sandbox,
-    )?;
-    let report = session.verify_rungs(
-        &args.rungs,
-        args.func.as_deref(),
-        args.candidate.as_deref(),
-        None,
-        args.use_z3,
-    )?;
-    if args.json {
-        write_json(out, &report)
-    } else {
-        writeln!(out, "subject:  {}", report.subject)?;
-        writeln!(out, "revision: {}", report.revision.seq)?;
-        writeln!(out, "digest:   {}", encode_hex(&report.digest))?;
-        for outcome in &report.outcomes {
-            writeln!(out, "  {}: {:?}", outcome.rung, outcome.status)?;
         }
         out.flush()?;
         Ok(())

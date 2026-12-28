@@ -209,8 +209,113 @@ struct PromotedLocal {
 }
 
 /// Promote named non-overlapping DWARF local variables out of `stack_frame[]` on a display-only
-/// AST clone (leaving `out.ast` untouched for compilable `export_tu` / `export_rs_tu` output).
+/// AST clone (leaving `out.ast` untouched for compilable `export_tu` / `export_rs_tu` output),
+/// then apply user `var.rename.<old>` annotations via [`apply_display_var_renames`].
 pub(crate) fn promote_display_dwarf_locals(func: &mut AstFunc, view: &ProgramView) {
+    promote_dwarf_locals_inner(func, view);
+    apply_display_var_renames(func, view);
+}
+
+/// Annotation key prefix written by the Ghidra-compat `rename_variable` tool on a function entry
+/// (`var.rename.<old_name>` -> annotation text `<new_name>`).
+pub(crate) const VAR_RENAME_KEY_PREFIX: &str = "var.rename.";
+
+/// Collect `old -> new` display variable renames from `var.rename.<old>` annotations at `entry`.
+///
+/// New names are sanitized to C identifiers; empty or identity renames are dropped.
+#[must_use]
+pub(crate) fn collect_var_renames(view: &ProgramView, entry: Address) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for ann in view.annotations_at(entry) {
+        let Some(old) = ann.key.strip_prefix(VAR_RENAME_KEY_PREFIX) else {
+            continue;
+        };
+        let new_raw = ann.text.trim();
+        if old.is_empty() || new_raw.is_empty() {
+            continue;
+        }
+        let new_name = sanitize_c_ident(new_raw, "var");
+        if new_name != old {
+            out.insert(old.to_string(), new_name);
+        }
+    }
+    out
+}
+
+/// Rename parameters, locals, inner `VarDecl`s, and every `Var` reference on a display-only AST
+/// clone according to `var.rename.<old>` annotations at the function entry.
+///
+/// Renames are applied simultaneously (so swaps work). A rename is skipped when its target name
+/// collides with another variable that is not itself being renamed away, or when two renames
+/// target the same new name, so the display output never aliases two distinct variables.
+pub(crate) fn apply_display_var_renames(func: &mut AstFunc, view: &ProgramView) {
+    let requested = collect_var_renames(view, func.entry);
+    if requested.is_empty() {
+        return;
+    }
+    let mut existing: BTreeSet<String> = func
+        .params
+        .iter()
+        .chain(func.locals.iter())
+        .map(|v| v.name.clone())
+        .collect();
+    crate::ast_cleanup::collect_used_vars_stmts(&func.body, &mut existing, 0);
+    let mut renames: BTreeMap<String, String> = requested
+        .into_iter()
+        .filter(|(old, _)| existing.contains(old))
+        .collect();
+    // Drop renames until the simultaneous `old -> new` mapping over all names is injective.
+    loop {
+        let mut final_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for name in &existing {
+            let fin = renames.get(name).map_or(name.as_str(), String::as_str);
+            *final_counts.entry(fin).or_insert(0) += 1;
+        }
+        let clashing: BTreeSet<String> = renames
+            .iter()
+            .filter(|(_, n)| final_counts.get(n.as_str()).copied().unwrap_or(0) > 1)
+            .map(|(o, _)| o.clone())
+            .collect();
+        if clashing.is_empty() {
+            break;
+        }
+        renames.retain(|o, _| !clashing.contains(o));
+    }
+    if renames.is_empty() {
+        return;
+    }
+    for v in func.params.iter_mut().chain(func.locals.iter_mut()) {
+        if let Some(n) = renames.get(&v.name) {
+            v.name.clone_from(n);
+        }
+    }
+    crate::display_refine::walk_stmts_mut(&mut func.body, 0, &mut |st| {
+        if let AstStmtKind::VarDecl { var, .. } = &mut st.kind
+            && let Some(n) = renames.get(&var.name)
+        {
+            var.name.clone_from(n);
+        }
+    });
+    crate::display_refine::walk_stmt_exprs_mut(&mut func.body, 0, &mut |e, _is_lhs| {
+        rename_vars_in_expr(e, &renames, 0);
+    });
+}
+
+fn rename_vars_in_expr(e: &mut AstExpr, renames: &BTreeMap<String, String>, depth: usize) {
+    if depth > crate::ast::MAX_AST_DEPTH {
+        return;
+    }
+    if let AstExprKind::Var(name) = &mut e.kind
+        && let Some(n) = renames.get(name.as_str())
+    {
+        name.clone_from(n);
+    }
+    crate::display_refine::for_each_child_expr_mut(e, &mut |c| {
+        rename_vars_in_expr(c, renames, depth + 1);
+    });
+}
+
+fn promote_dwarf_locals_inner(func: &mut AstFunc, view: &ProgramView) {
     const STACK_POS_SLACK: u64 = 128;
     let Some(frame_len) = func.locals.iter().find_map(|v| {
         if v.name == "stack_frame"
@@ -809,5 +914,147 @@ fn rewrite_dwarf_expr(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gndli_core::{
+        Annotation, ArchId, Confidence, DEFAULT_RAM_SPACE, Endianness, ProgramDb, Provenance,
+        ProvenanceKind,
+    };
+
+    use super::*;
+
+    const ENTRY: u64 = 0x1000;
+    const I32: AstType = AstType::Int {
+        bits: 32,
+        signed: true,
+    };
+
+    fn var(name: &str) -> AstVar {
+        AstVar {
+            name: name.to_string(),
+            ty: I32,
+            type_id: None,
+            stack_offset: None,
+        }
+    }
+
+    fn vref(name: &str) -> AstExpr {
+        AstExpr::var(name.to_string(), I32, None)
+    }
+
+    fn view_with(renames: &[(&str, &str)]) -> ProgramView {
+        let mut db = ProgramDb::new(ArchId::X86_64, Endianness::Little);
+        let mut tx = db.begin();
+        for (old, new_name) in renames {
+            tx.put_annotation(Annotation {
+                addr: Address::new(DEFAULT_RAM_SPACE, ENTRY),
+                key: format!("{VAR_RENAME_KEY_PREFIX}{old}"),
+                text: (*new_name).to_string(),
+                provenance: Provenance {
+                    kind: ProvenanceKind::User,
+                    confidence: Confidence(10_000),
+                    revision: 0,
+                    source_note: "test".to_string(),
+                },
+            })
+            .expect("annotation");
+        }
+        let _rev = tx.commit().expect("commit");
+        db.view()
+    }
+
+    fn func() -> AstFunc {
+        let body = vec![
+            AstStmt::new(
+                AstStmtKind::VarDecl {
+                    var: var("v3"),
+                    init: Some(vref("param_1")),
+                },
+                None,
+            ),
+            AstStmt::new(
+                AstStmtKind::Assign {
+                    lhs: vref("v1"),
+                    rhs: AstExpr::new(
+                        AstExprKind::Binary {
+                            op: crate::ast::AstBinaryOp::Add,
+                            lhs: Box::new(vref("v2")),
+                            rhs: Box::new(vref("v3")),
+                        },
+                        I32,
+                        None,
+                    ),
+                },
+                None,
+            ),
+            AstStmt::new(AstStmtKind::Return(Some(vref("v1"))), None),
+        ];
+        AstFunc {
+            name: "f".to_string(),
+            original_name: "f".to_string(),
+            entry: Address::new(DEFAULT_RAM_SPACE, ENTRY),
+            ret_ty: I32,
+            ret_type_id: None,
+            params: vec![var("param_1")],
+            variadic: false,
+            locals: vec![var("v1"), var("v2")],
+            body,
+            lifted_op_count: 1,
+            calling_conv: None,
+            arity_mismatch_count: 0,
+        }
+    }
+
+    fn all_names(f: &AstFunc) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = f
+            .params
+            .iter()
+            .chain(f.locals.iter())
+            .map(|v| v.name.clone())
+            .collect();
+        crate::ast_cleanup::collect_used_vars_stmts(&f.body, &mut out, 0);
+        out
+    }
+
+    #[test]
+    fn var_rename_annotations_rename_params_locals_decls_and_refs() {
+        let view = view_with(&[("param_1", "len"), ("v1", "count"), ("v3", "tmp value")]);
+        let mut f = func();
+        apply_display_var_renames(&mut f, &view);
+        assert_eq!(f.params[0].name, "len");
+        assert_eq!(f.locals[0].name, "count");
+        let names = all_names(&f);
+        for gone in ["param_1", "v1", "v3"] {
+            assert!(!names.contains(gone), "{gone} still present: {names:?}");
+        }
+        for want in ["len", "count", "tmp_value", "v2"] {
+            assert!(names.contains(want), "{want} missing: {names:?}");
+        }
+        let (c, _map) = crate::print_c::emit_c_func(&f, &crate::print_c::PrintCConfig::default());
+        assert!(c.contains("count = v2 + tmp_value"), "{c}");
+    }
+
+    #[test]
+    fn var_rename_skips_collisions_and_supports_swaps() {
+        // `v1 -> v2` collides with an unrenamed `v2`; `v1 <-> param_1` swap is fine.
+        let view = view_with(&[("v1", "v2")]);
+        let mut f = func();
+        apply_display_var_renames(&mut f, &view);
+        assert_eq!(f.locals[0].name, "v1");
+
+        let view = view_with(&[("v1", "param_1"), ("param_1", "v1")]);
+        let mut f = func();
+        apply_display_var_renames(&mut f, &view);
+        assert_eq!(f.params[0].name, "v1");
+        assert_eq!(f.locals[0].name, "param_1");
+
+        // Two renames onto the same target are both dropped; unknown old names are ignored.
+        let view = view_with(&[("v1", "x"), ("v2", "x"), ("nope", "y")]);
+        let mut f = func();
+        apply_display_var_renames(&mut f, &view);
+        assert_eq!(all_names(&f), all_names(&func()));
     }
 }

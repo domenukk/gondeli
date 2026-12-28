@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use gndli_query::PinnedSpan;
+use gndli_query::{DiffInput, PinnedSpan};
 use gndli_sleigh::SpecModel;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -18,6 +18,7 @@ use crate::mcp_types::{
 use crate::mcp_v2_args::{
     BatchOpInput, EndianArg, ProtoParamInput, RungsInput, SysBoardPreset, TaintMemRangeInput,
 };
+use crate::session_verify_dyn::F4ParityPair;
 use crate::types_parse::TypeSpec;
 
 /// Parameters for `load_binary`.
@@ -388,6 +389,16 @@ pub struct VerifyRungsArgs {
     pub use_z3: Option<bool>,
     /// Alias for `use_z3`.
     pub z3: Option<bool>,
+    /// `F3` differential input vectors (`{"args": {"arg0": 1}}`); defaults are used when empty.
+    #[schemars(with = "Option<SchemaArray>")]
+    pub f3_inputs: Option<Vec<DiffInput>>,
+    /// Per-run instruction budget for `F3`/`F4` (`1..=50000000`).
+    pub max_insns: Option<u64>,
+    /// `F4` TTD checkpoint interval (instructions).
+    pub f4_checkpoint_interval: Option<u64>,
+    /// Pre-recorded `F4` TTD parity runs (`{"orig": {...}, "cand": {...}}`).
+    #[schemars(with = "Option<SchemaObject>")]
+    pub f4_parity: Option<F4ParityPair>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,

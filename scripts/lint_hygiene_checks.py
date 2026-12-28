@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Rust code-stripping, print_stderr, Gate P+, and web-asset checks for `lint_hygiene.py`."""
+"""Rust code-stripping, print_stderr, typed-JSON, and web-asset checks for `lint_hygiene.py`."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ LOCAL_TYPE_RE = re.compile(
 MACRO_RULES_RE = re.compile(r"^\s*macro_rules!\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
 IMPL_START_RE = re.compile(r"^\s*(?:unsafe\s+)?impl(?:\b|<)")
 GATE_SKIP_FILENAMES = {"lib.rs", "main.rs", "mod.rs", "tests.rs", "build.rs"}
+# Lines without any of these characters need no comment/string/char-literal stripping.
+_STRIP_SPECIAL_RE = re.compile(r"[/\"']")
 
 
 def has_nearby_marker(lines: list[str], idx: int, pattern: re.Pattern[str], lookback: int) -> bool:
@@ -74,6 +76,8 @@ def strip_rust_line_with_raw(
     line: str, block_depth: int, raw_hashes: int | None
 ) -> tuple[str, int, int | None]:
     """Strip Rust comments (including nested `/* /* */ */`), strings, and raw strings across lines."""
+    if block_depth == 0 and raw_hashes is None and not _STRIP_SPECIAL_RE.search(line):
+        return line, 0, None
     out: list[str] = []
     i = 0
     n = len(line)
@@ -357,46 +361,6 @@ def collect_crate_modules(src_dir: Path) -> tuple[set[Path], set[Path]]:
     return declared_prod, declared_test
 
 
-def _is_gate_candidate(src_dir: Path, path: Path) -> bool:
-    if path.is_symlink() or path.name in GATE_SKIP_FILENAMES:
-        return False
-    rel_parts = path.relative_to(src_dir).parts
-    return "bin" not in rel_parts[:-1]
-
-
-def _parse_impl_header(header: str) -> tuple[bool, str | None]:
-    """Return `(is_trait_impl, target_type_ident)` from an `impl ... {` header."""
-    body = re.sub(r"^\s*(?:unsafe\s+)?impl\b", "", header, count=1).strip()
-    if body.startswith("<"):
-        angle = 0
-        for idx, ch in enumerate(body):
-            angle += (ch == "<") - (ch == ">")
-            if angle == 0:
-                body = body[idx + 1 :].strip()
-                break
-    angle, for_pos, cut_pos = 0, None, len(body)
-    for i, ch in enumerate(body):
-        if ch in "<>":
-            angle = max(0, angle + (1 if ch == "<" else -1))
-        elif angle == 0:
-            if ch == "{" or (
-                (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_"))
-                and re.match(r"where\b", body[i:])
-            ):
-                cut_pos = i
-                break
-            if (
-                for_pos is None
-                and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_"))
-                and re.match(r"for\b", body[i:])
-            ):
-                for_pos = i
-    head = body[:cut_pos].strip()
-    target = re.sub(r"<.*>", "", head[for_pos + 3 :] if for_pos is not None else head)
-    match = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)", target.split("::")[-1].strip())
-    return for_pos is not None, (match.group(1) if match else None)
-
-
 def _iter_prod_src_dirs(root: Path) -> list[Path]:
     dirs: list[Path] = []
     for base in (root / "crates", root / "platforms" / "crates"):
@@ -531,183 +495,6 @@ def check_typed_json(root: Path, errors: list[str]) -> None:
                 errors.append(
                     f"{rel}:{start_ln}: `use serde_json::{{..., Value/Map, ...}}` disallowed in "
                     "production code (use typed serde structs or add `// HYGIENE: <reason>`)"
-                )
-
-
-def _scan_module_exports(
-    prod_lines: list[tuple[int, str]],
-) -> tuple[bool, set[str], list[tuple[str, str]], set[str], list[tuple[str, str, str]]]:
-    """Return `(has_ffi, local_types, top_items, trait_targets, impl_methods)`."""
-    depth, has_ffi, pending_macro = 0, False, False
-    local_types: set[str] = set()
-    top_items: list[tuple[str, str]] = []
-    trait_targets: set[str] = set()
-    impl_methods: list[tuple[str, str, str]] = []
-    impl_buf: list[str] = []
-    in_impl_depth: int | None = None
-    cur_target: str | None = None
-    for _, code in prod_lines:
-        stripped = code.strip()
-        if FFI_EXPORT_RE.search(stripped):
-            has_ffi = True
-        if depth == 0:
-            if impl_buf or (IMPL_START_RE.match(stripped) and ("{" in stripped or ";" not in stripped)):
-                impl_buf.append(stripped)
-                if "{" in stripped:
-                    is_trait, cur_target = _parse_impl_header(" ".join(impl_buf))
-                    impl_buf = []
-                    if is_trait and cur_target:
-                        trait_targets.add(cur_target)
-                    elif cur_target:
-                        in_impl_depth = 1
-                        inline_body = stripped.split("{", 1)[1].strip()
-                        pm = PUB_ITEM_RE.match(inline_body)
-                        if pm and pm.group(2) == "fn":
-                            impl_methods.append((pm.group(1).replace(" ", ""), pm.group(3), cur_target))
-                elif ";" in stripped:
-                    impl_buf = []
-            else:
-                if "#[macro_export]" in stripped:
-                    pending_macro = True
-                if lt := LOCAL_TYPE_RE.match(stripped):
-                    local_types.add(lt.group(1))
-                if pm := PUB_ITEM_RE.match(stripped):
-                    top_items.append((pm.group(1).replace(" ", ""), pm.group(3)))
-                    pending_macro = False
-                elif pending_macro and (mm := MACRO_RULES_RE.match(stripped)):
-                    top_items.append(("pub", mm.group(1)))
-                    pending_macro = False
-        elif in_impl_depth is not None and depth == in_impl_depth and cur_target:
-            pm = PUB_ITEM_RE.match(stripped)
-            if pm and pm.group(2) == "fn":
-                impl_methods.append((pm.group(1).replace(" ", ""), pm.group(3), cur_target))
-        depth += code.count("{") - code.count("}")
-        if in_impl_depth is not None and depth < in_impl_depth:
-            in_impl_depth, cur_target = None, None
-    return has_ffi, local_types, top_items, trait_targets, impl_methods
-
-
-def check_gate_p_plus(root: Path, errors: list[str]) -> None:
-    """Gate P+: detect phantom modules and zero-caller unwired islands under `crates/*/src/`."""
-    crates_dir = root / "crates"
-    if not crates_dir.is_dir():
-        return
-    crate_mods: dict[str, tuple[set[Path], set[Path]]] = {}
-    all_test_files: set[Path] = set()
-    for crate_dir in sorted(crates_dir.iterdir(), key=lambda p: p.name):
-        src_dir = crate_dir / "src"
-        if not src_dir.is_dir():
-            continue
-        prod_m, test_m = collect_crate_modules(src_dir)
-        crate_mods[crate_dir.name] = (prod_m, test_m)
-        all_test_files.update(test_m)
-        for path in sorted(src_dir.rglob("*.rs")):
-            if not _is_gate_candidate(src_dir, path):
-                continue
-            rp = path.resolve()
-            if rp in test_m:
-                continue
-            if rp not in prod_m:
-                rel = path.relative_to(root)
-                errors.append(
-                    f"{rel}: phantom module (not declared by any `mod` in {crate_dir.name}/src/)"
-                )
-
-    caller_paths = sorted(
-        list(crates_dir.glob("*/src/**/*.rs"))
-        + list(crates_dir.glob("*/examples/**/*.rs"))
-        + list((root / "fuzz").glob("src/**/*.rs"))
-    )
-    global_refs: dict[str, set[Path]] = {}
-    crate_refs: dict[tuple[str, str], set[Path]] = {}
-    crate_reexports: dict[tuple[str, str], set[Path]] = {}
-    prod_cache: dict[Path, list[tuple[int, str]]] = {}
-
-    for path in caller_paths:
-        if path.is_symlink() or path.name == "tests.rs" or path.resolve() in all_test_files:
-            continue
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        rel = path.relative_to(root)
-        in_crate_src = len(rel.parts) >= 3 and rel.parts[0] == "crates" and rel.parts[2] == "src"
-        cname = rel.parts[1] if rel.parts[0] == "crates" else "__fuzz__"
-        prod_lines = strip_rust_code_no_cfg_test(lines)
-        if in_crate_src:
-            prod_cache[path] = prod_lines
-        in_pub_use = False
-        for _, code in prod_lines:
-            stripped = code.strip()
-            if in_pub_use or PUB_USE_RE.match(stripped):
-                if in_crate_src:
-                    for ident in IDENT_RE.findall(stripped):
-                        crate_reexports.setdefault((cname, ident), set()).add(path)
-                in_pub_use = ";" not in stripped
-                continue
-            if MOD_DECL_RE.match(stripped):
-                continue
-            for ident in IDENT_RE.findall(stripped):
-                global_refs.setdefault(ident, set()).add(path)
-                if in_crate_src:
-                    crate_refs.setdefault((cname, ident), set()).add(path)
-
-    for crate_dir in sorted(crates_dir.iterdir(), key=lambda p: p.name):
-        src_dir = crate_dir / "src"
-        if not src_dir.is_dir():
-            continue
-        cname = crate_dir.name
-        prod_m, test_m = crate_mods[cname]
-        for path in sorted(src_dir.rglob("*.rs")):
-            if not _is_gate_candidate(src_dir, path):
-                continue
-            rp = path.resolve()
-            if rp in test_m or rp not in prod_m:
-                continue
-            prod_lines = prod_cache.get(path, [])
-            has_ffi, local_types, top_items, trait_impl_targets, impl_methods = (
-                _scan_module_exports(prod_lines)
-            )
-            if has_ffi:
-                continue
-            ext_trait_wired = any(
-                t not in local_types and bool(global_refs.get(t, set()) - {path})
-                for t in trait_impl_targets
-            )
-            if ext_trait_wired:
-                continue
-            ext_methods = [(v, n, t) for v, n, t in impl_methods if t not in local_types]
-            if not top_items and not ext_methods:
-                continue
-            wired = False
-            for vis, name in top_items:
-                refs = (
-                    global_refs.get(name, set()) if vis == "pub" else crate_refs.get((cname, name), set())
-                )
-                if refs - {path}:
-                    wired = True
-                    break
-            if not wired:
-                for vis, name, target in ext_methods:
-                    refs = (
-                        global_refs.get(name, set())
-                        if vis == "pub"
-                        else crate_refs.get((cname, name), set())
-                    )
-                    if (refs - {path}) and (global_refs.get(target, set()) - {path}):
-                        wired = True
-                        break
-            if not wired:
-                rel = path.relative_to(root)
-                first_item = top_items[0][1] if top_items else ext_methods[0][1]
-                reexp = sum(
-                    1 for _, name in top_items if crate_reexports.get((cname, name), set()) - {path}
-                )
-                sample_names = [n for _, n in top_items[:4]] or [n for _, n, _ in ext_methods[:4]]
-                total = len(top_items) + len(ext_methods)
-                errors.append(
-                    f"{rel}:{first_item}: unwired island (0 non-test callers; "
-                    f"{total} pub item(s), {reexp} re-exported only; sample: {', '.join(sample_names)})"
                 )
 
 

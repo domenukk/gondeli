@@ -59,10 +59,11 @@ def _build_reset_opts(
 
 
 def _resolve_sleigh(sleigh_dir: str | os.PathLike[str] | None) -> str:
-    val = sleigh_dir or os.environ.get("GONDELI_SLEIGH_DIR") or os.environ.get("GONDELI_GHIDRA_SLA_DIR")
-    if not val:
-        raise ValueError("specify `sleigh_dir` or set GONDELI_SLEIGH_DIR / GONDELI_GHIDRA_SLA_DIR")
-    return os.fspath(val)
+    """Forward an explicit `sleigh_dir` verbatim (`""` selects the built-in Tier-1 bundle);
+    otherwise use GONDELI_SLEIGH_DIR / GONDELI_GHIDRA_SLA_DIR, falling back to `""`."""
+    if sleigh_dir is not None:
+        return os.fspath(sleigh_dir)
+    return os.environ.get("GONDELI_SLEIGH_DIR") or os.environ.get("GONDELI_GHIDRA_SLA_DIR") or ""
 
 
 class MachineSnapshot:

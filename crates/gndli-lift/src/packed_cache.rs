@@ -18,6 +18,8 @@
 //! `rename`.
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File, OpenOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
@@ -32,7 +34,7 @@ use gndli_core::Address;
 #[cfg(not(target_arch = "wasm32"))]
 use gndli_core::{AddrRange, FastMap, new_fast_map};
 #[cfg(not(target_arch = "wasm32"))]
-use gndli_sleigh::ContextState;
+use gndli_sleigh::{CompiledIsa, ContextState};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,6 +73,28 @@ const MAX_PACKED_SHARD_FRAME_LEN: u64 = (PACKED_SHARD_HEADER_LEN as u64)
 
 #[cfg(not(target_arch = "wasm32"))]
 static SHARD_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// BLAKE3 domain separator for semantic storage digests (never equal to a raw `spec_digest`).
+const SEMANTIC_STORAGE_DOMAIN: &[u8] = b"gndli-packed-shard-semantic-v1\0";
+
+/// Derive the storage digest under which a semantically-bound ISA's lifts are persisted.
+///
+/// Commits to the display-independent constructor `semantic_digest`
+/// ([`CompiledIsa::spec_semantic_digest`]) plus `meta_bytes`: the canonical `postcard` encodings
+/// of the ISA's static metadata (endianness, spaces, registers, context fields, default context),
+/// system overlay, and `exec_only` flag, so two ISAs only share cached lifts when every
+/// decode/P-Code input except display print pieces matches.
+#[must_use]
+pub fn semantic_storage_digest(semantic_digest: &[u8; 32], meta_bytes: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(SEMANTIC_STORAGE_DOMAIN);
+    h.update(semantic_digest);
+    for part in meta_bytes {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    *h.finalize().as_bytes()
+}
 
 /// Compute the deterministic shard index in `0..shard_count` for `addr` (zero OS RNG).
 #[must_use]
@@ -327,6 +351,8 @@ pub struct PackedShardCache {
     decoded_insns: AtomicU64,
     pcode_ops: AtomicU64,
     block_puts: AtomicU64,
+    /// Caller `spec_digest` -> storage digest remap installed by [`Self::bind_isa`].
+    semantic_keys: Mutex<BTreeMap<[u8; 32], [u8; 32]>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +399,7 @@ impl PackedShardCache {
             decoded_insns: AtomicU64::new(0),
             pcode_ops: AtomicU64::new(0),
             block_puts: AtomicU64::new(0),
+            semantic_keys: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -423,15 +450,67 @@ impl PackedShardCache {
         self.shards.iter().filter(|m| lock_shard(m).dirty).count()
     }
 
+    /// Key lifts of `isa` on its display-independent semantic digest instead of its raw
+    /// `spec_digest`, so display-only `.slaspec` edits (print pieces, whitespace) keep hitting
+    /// previously persisted lifts while any matching/operand/P-Code change invalidates them.
+    ///
+    /// Returns the storage digest, or `None` (legacy exact `spec_digest` keying is kept) when
+    /// the ISA exposes no per-constructor semantic hashes or its metadata cannot be encoded.
+    ///
+    /// Reused entries carry the cached P-Code **and** the mnemonic/operand text of the spec that
+    /// first lifted them; callers that render disassembly text should only bind display-free
+    /// (`exec_only`) ISAs.
+    pub fn bind_isa(&self, isa: &CompiledIsa) -> Option<[u8; 32]> {
+        let hashes = isa.ctor_semantic_hashes();
+        if hashes.is_empty() {
+            return None;
+        }
+        let info_bytes = match postcard::to_allocvec(isa.info()) {
+            Ok(b) => b,
+            Err(_err) => return None,
+        };
+        let overlay_bytes = match postcard::to_allocvec(isa.overlay()) {
+            Ok(b) => b,
+            Err(_err) => return None,
+        };
+        let exec_only = [u8::from(isa.is_exec_only())];
+        let semantic = gndli_sleigh::combine_ctor_semantic_hashes(&hashes);
+        let storage =
+            semantic_storage_digest(&semantic, &[&info_bytes, &overlay_bytes, &exec_only]);
+        self.bind_storage_digest(isa.spec_digest(), storage);
+        Some(storage)
+    }
+
+    /// Store and look up lifts requested under `spec_digest` using `storage_digest` instead
+    /// (see [`Self::bind_isa`] and [`semantic_storage_digest`]).
+    pub fn bind_storage_digest(&self, spec_digest: [u8; 32], storage_digest: [u8; 32]) {
+        let mut map = match self.semantic_keys.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _prev = map.insert(spec_digest, storage_digest);
+    }
+
+    /// Resolve the storage digest for a caller `spec_digest` (identity when unbound).
+    fn storage_digest(&self, spec_digest: [u8; 32]) -> [u8; 32] {
+        let map = match self.semantic_keys.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.get(&spec_digest).copied().unwrap_or(spec_digest)
+    }
+
     /// Insert or replace a lifted [`BasicBlock`] for `spec_digest` (no disk I/O until [`Self::save`]).
     ///
     /// Inconsistent blocks (empty, zero-length instruction, span mismatch, address mismatch, or
     /// instruction `spec_digest != spec_digest`) are ignored so [`Self::save`] never persists
     /// records that [`Self::open`] would reject.
-    pub fn put_block(&self, spec_digest: [u8; 32], block: BasicBlock) {
+    pub fn put_block(&self, spec_digest: [u8; 32], mut block: BasicBlock) {
         let Some(first) = block.insts.first() else {
             return;
         };
+        let first_addr = first.key.addr;
+        let first_ctx = first.key.context;
         let valid = block.insts.iter().all(|inst| {
             let expected_span = inst.decoded.len.checked_add(inst.decoded.delay_slot_bytes);
             inst.decoded.len > 0
@@ -442,8 +521,12 @@ impl PackedShardCache {
         if !valid {
             return;
         }
-        let key = (spec_digest, first.key.addr, first.key.context);
-        let idx = shard_index_for_addr(first.key.addr, self.shard_count);
+        let storage = self.storage_digest(spec_digest);
+        for inst in &mut block.insts {
+            inst.key.spec_digest = storage;
+        }
+        let key = (storage, first_addr, first_ctx);
+        let idx = shard_index_for_addr(first_addr, self.shard_count);
         let mut slot = lock_shard(&self.shards[idx]);
         slot.mark_dirty();
         let entry_ver = slot.version;
@@ -459,7 +542,7 @@ impl PackedShardCache {
         ctx: ContextState,
         mem_peek: &mut dyn FnMut(Address, usize) -> Option<Vec<u8>>,
     ) -> Option<BasicBlock> {
-        let key = (spec_digest, entry, ctx);
+        let key = (self.storage_digest(spec_digest), entry, ctx);
         let idx = shard_index_for_addr(entry, self.shard_count);
         let (snap_ver, checks): (u64, Vec<(Address, u8, [u8; 32])>) = {
             let slot = lock_shard(&self.shards[idx]);
@@ -488,7 +571,13 @@ impl PackedShardCache {
         });
         if same_entry {
             if verified {
-                return slot.blocks.get(&key).map(|(_, b)| b.clone());
+                return slot.blocks.get(&key).map(|(_, b)| {
+                    let mut out = b.clone();
+                    for inst in &mut out.insts {
+                        inst.key.spec_digest = spec_digest;
+                    }
+                    out
+                });
             }
             let _evicted = slot.blocks.remove(&key);
             slot.mark_dirty();
@@ -666,7 +755,7 @@ impl LiftCache for PackedShardCache {
         ctx: ContextState,
         mem_peek: &mut dyn FnMut(Address, usize) -> Option<Vec<u8>>,
     ) -> Option<LiftedInst> {
-        let key = (spec_digest, addr, ctx);
+        let key = (self.storage_digest(spec_digest), addr, ctx);
         let idx = shard_index_for_addr(addr, self.shard_count);
         let candidate = {
             let slot = lock_shard(&self.shards[idx]);
@@ -690,7 +779,9 @@ impl LiftCache for PackedShardCache {
             && inst.key.bytes_hash == candidate.1
         {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(inst.clone());
+            let mut out = inst.clone();
+            out.key.spec_digest = spec_digest;
+            return Some(out);
         }
         if !verified
             && slot
@@ -705,7 +796,7 @@ impl LiftCache for PackedShardCache {
         None
     }
 
-    fn put(&self, inst: LiftedInst) {
+    fn put(&self, mut inst: LiftedInst) {
         self.decoded_insns.fetch_add(1, Ordering::Relaxed);
         self.pcode_ops
             .fetch_add(inst.decoded.ops.len() as u64, Ordering::Relaxed);
@@ -716,6 +807,7 @@ impl LiftCache for PackedShardCache {
         {
             return;
         }
+        inst.key.spec_digest = self.storage_digest(inst.key.spec_digest);
         let key = (inst.key.spec_digest, inst.key.addr, inst.key.context);
         let idx = shard_index_for_addr(inst.key.addr, self.shard_count);
         let mut slot = lock_shard(&self.shards[idx]);
@@ -770,5 +862,185 @@ impl LiftCache for PackedShardCache {
             pcode_ops: self.pcode_ops.load(Ordering::Relaxed),
             blocks: self.block_puts.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod semantic_cache_tests {
+    //! A4.1: `PackedShardCache::bind_isa` keys persisted lifts on the display-independent
+    //! `CtorSemanticHash` digest, so display-only `.slaspec` edits keep cached lifts while semantic
+    //! edits (and unbound callers) never observe them.
+
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::semantic_storage_digest;
+    use crate::{BasicBlock, LiftCache, LiftedInst, PackedShardCache};
+    use gndli_core::{AddrRange, Address, BlockId, DEFAULT_RAM_SPACE};
+    use gndli_sleigh::{CompileConfig, CompiledIsa, ContextState, DecodedInst};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    const INST_ADDR: u64 = 0x1000;
+    const BLOCK_ADDR: u64 = 0x2000;
+    const NOP: [u8; 1] = [0x00];
+    const INC: [u8; 1] = [0x01];
+
+    const PREAMBLE: &str = "\
+    define endian=little;
+    define alignment=1;
+    define space ram type=ram_space size=4 default;
+    define space register type=register_space size=4;
+    define register offset=0 size=4 [ pc r0 r1 ];
+    define token op(8) opc=(0,7);
+    ";
+    const BASE_CTORS: &str = "\
+    :nop is opc=0x00 { }
+    :inc is opc=0x01 { r0 = r0 + 1; }
+    ";
+    const DISPLAY_CTORS: &str = "\
+    :NOP_ALIAS is opc=0x00 { }
+    :INC_R0    is opc=0x01 { r0 = r0 + 1; }
+    ";
+    const SEMANTIC_CTORS: &str = "\
+    :nop is opc=0x00 { }
+    :inc is opc=0x01 { r0 = r0 + 2; }
+    ";
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gndli_w14_low_semcache_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clear stale temp dir");
+        }
+        dir
+    }
+
+    fn isa(ctors: &str, exec_only: bool) -> CompiledIsa {
+        let src = format!("{PREAMBLE}{ctors}");
+        let cfg = CompileConfig::default().with_exec_only(exec_only);
+        CompiledIsa::from_slaspec_str("w14low.slaspec", &src, cfg).expect("compile slaspec")
+    }
+
+    fn inst(spec: [u8; 32], offset: u64, raw: &[u8]) -> LiftedInst {
+        let decoded = DecodedInst {
+            addr: Address::new(DEFAULT_RAM_SPACE, offset),
+            len: u8::try_from(raw.len()).expect("len"),
+            mnemonic: "inc".to_string(),
+            operands_text: String::new(),
+            ops: Vec::new(),
+            delay_slot_bytes: 0,
+            next_context: ContextState::ZERO,
+            context_commits: Vec::new(),
+        };
+        LiftedInst::from_decoded(spec, ContextState::ZERO, raw, decoded).expect("from_decoded")
+    }
+
+    fn block(spec: [u8; 32]) -> BasicBlock {
+        BasicBlock {
+            id: BlockId(1),
+            range: AddrRange::from_len(DEFAULT_RAM_SPACE, BLOCK_ADDR, 1).expect("range"),
+            insts: vec![inst(spec, BLOCK_ADDR, &NOP)],
+            edges: Vec::new(),
+        }
+    }
+
+    fn peek(addr: Address, len: usize) -> Option<Vec<u8>> {
+        match addr.offset {
+            INST_ADDR => Some(INC[..len.min(INC.len())].to_vec()),
+            BLOCK_ADDR => Some(NOP[..len.min(NOP.len())].to_vec()),
+            _ => None,
+        }
+    }
+
+    fn lookup(cache: &PackedShardCache, spec: [u8; 32]) -> Option<LiftedInst> {
+        let addr = Address::new(DEFAULT_RAM_SPACE, INST_ADDR);
+        cache.get_verified(spec, addr, ContextState::ZERO, &mut peek)
+    }
+
+    fn lookup_block(cache: &PackedShardCache, spec: [u8; 32]) -> Option<BasicBlock> {
+        let addr = Address::new(DEFAULT_RAM_SPACE, BLOCK_ADDR);
+        cache.get_block_verified(spec, addr, ContextState::ZERO, &mut peek)
+    }
+
+    #[test]
+    fn display_only_slaspec_edit_keeps_semantically_keyed_lifts() {
+        let base = isa(BASE_CTORS, true);
+        let display = isa(DISPLAY_CTORS, true);
+        let semantic = isa(SEMANTIC_CTORS, true);
+        assert_ne!(base.spec_digest(), display.spec_digest());
+        assert_eq!(base.spec_semantic_digest(), display.spec_semantic_digest());
+
+        let dir = temp_dir("display");
+        let writer = PackedShardCache::open_default(&dir).expect("open");
+        let storage = writer.bind_isa(&base).expect("bind base");
+        assert_ne!(storage, base.spec_digest());
+        writer.put(inst(base.spec_digest(), INST_ADDR, &INC));
+        writer.put_block(base.spec_digest(), block(base.spec_digest()));
+        assert!(writer.save().expect("save") > 0);
+        drop(writer);
+
+        // Display-only edit: same storage digest, persisted lift hits and is re-keyed to the caller.
+        let reader = PackedShardCache::open_default(&dir).expect("reopen");
+        assert_eq!(reader.bind_isa(&display), Some(storage));
+        let hit = lookup(&reader, display.spec_digest()).expect("display-only edit must hit");
+        assert_eq!(hit.key.spec_digest, display.spec_digest());
+        let blk = lookup_block(&reader, display.spec_digest()).expect("block hit");
+        assert!(
+            blk.insts
+                .iter()
+                .all(|i| i.key.spec_digest == display.spec_digest())
+        );
+
+        // Semantic edit: different storage digest, so no stale P-Code is ever returned.
+        let sem_cache = PackedShardCache::open_default(&dir).expect("reopen sem");
+        let sem_storage = sem_cache.bind_isa(&semantic).expect("bind semantic");
+        assert_ne!(sem_storage, storage);
+        assert!(lookup(&sem_cache, semantic.spec_digest()).is_none());
+        assert!(lookup_block(&sem_cache, semantic.spec_digest()).is_none());
+
+        // Unbound (legacy exact `spec_digest`) callers never alias semantically keyed entries.
+        let legacy = PackedShardCache::open_default(&dir).expect("reopen legacy");
+        assert!(lookup(&legacy, base.spec_digest()).is_none());
+        assert!(lookup(&legacy, display.spec_digest()).is_none());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn semantic_storage_digest_commits_to_metadata_and_exec_only() {
+        let full = isa(BASE_CTORS, false);
+        let exec = isa(BASE_CTORS, true);
+        let dir = temp_dir("meta");
+        let cache = PackedShardCache::open_default(&dir).expect("open");
+        let full_storage = cache.bind_isa(&full).expect("bind full");
+        let exec_storage = cache.bind_isa(&exec).expect("bind exec");
+        assert_ne!(
+            full_storage, exec_storage,
+            "exec_only must be part of the storage digest"
+        );
+        let sem = full.spec_semantic_digest();
+        assert_ne!(
+            semantic_storage_digest(&sem, &[b"a"]),
+            semantic_storage_digest(&sem, &[b"b"])
+        );
+        assert_ne!(
+            semantic_storage_digest(&sem, &[b"ab"]),
+            semantic_storage_digest(&sem, &[b"a", b"b"]),
+            "length-prefixed parts must not collide on concatenation"
+        );
+
+        // Explicit binding round-trips through put/get with caller-visible spec digests intact.
+        let spec = [0x5au8; 32];
+        cache.bind_storage_digest(spec, full_storage);
+        cache.put(inst(spec, INST_ADDR, &INC));
+        let hit = lookup(&cache, spec).expect("bound hit");
+        assert_eq!(hit.key.spec_digest, spec);
+        assert!(lookup(&cache, full.spec_digest()).is_some());
+        assert!(!dir.exists(), "no save was requested");
     }
 }

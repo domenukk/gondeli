@@ -404,8 +404,8 @@ pub(crate) fn check_tool_policy_probe(
         }
         "source" => {
             let action = probe.action.as_deref().unwrap_or("overlay");
-            if action == "overlay" {
-                policy.check_decompile("source.overlay")?;
+            if matches!(action, "overlay" | "overlay_enrich") {
+                policy.check_decompile(&format!("source.{action}"))?;
             }
         }
         "verify" => {

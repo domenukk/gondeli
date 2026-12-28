@@ -7,17 +7,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gndli_core::{Address, ArchId, BlockId, ProgramView, TypeDef, TypeId, TypeStore};
+use gndli_core::{Address, BlockId, ProgramView, TypeDef, TypeId, TypeStore};
 use gndli_sleigh::CompiledIsa;
 
 use crate::dom::DomTree;
 use crate::error::IrError;
 use crate::ir::{
     BinaryOp, CallTarget, CastKind, EffectId, EffectOp, ExprId, InferredType, IrDiagnosticKind,
-    LoadGuard, MidFunc, PureExpr, SlotId, SlotInfo, Terminator, TypeLock, ValueId, ValueOrigin,
-    sext_u128,
+    LoadGuard, MidFunc, PureExpr, SlotId, SlotInfo, Terminator, TypeLock, ValueOrigin, sext_u128,
 };
 use crate::ssa;
+
+mod outgoing;
+use outgoing::{OutgoingArgCtx, call_outgoing_arg_window, cspec_stack_align};
 
 /// Abstract affine stack-offset lattice for an SSA value or expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,8 +505,14 @@ pub fn promote_stack_slots_with_isa(
     });
     let mut block_exit_sp: BTreeMap<BlockId, StackVal> = BTreeMap::new();
     let assign_defs = crate::opt::build_def_expr_map(func);
-    let mut plt_cache: BTreeMap<Address, Option<String>> = BTreeMap::new();
-    const DEFAULT_OUTGOING_ARG_WINDOW: i64 = 64;
+    let mut out_ctx = OutgoingArgCtx {
+        func,
+        view,
+        isa,
+        defs: &assign_defs,
+        plt_cache: BTreeMap::new(),
+        stack_align: cspec_stack_align(isa),
+    };
     let ret_slot = if func.stack_growth_positive {
         0
     } else {
@@ -548,16 +556,7 @@ pub fn promote_stack_slots_with_isa(
                     {
                         0
                     } else {
-                        call_outgoing_arg_window(
-                            func,
-                            view,
-                            isa,
-                            &assign_defs,
-                            &mut plt_cache,
-                            target,
-                            args,
-                            DEFAULT_OUTGOING_ARG_WINDOW,
-                        )
+                        call_outgoing_arg_window(&mut out_ctx, target, args)
                     };
                     let window = ret_slot.saturating_add(arg_win);
                     match active_sp {
@@ -970,7 +969,7 @@ fn enclosing_dwarf_range(locals: &[DwarfLocalInfo], off: i64) -> Option<(i64, i6
     best
 }
 
-fn is_aggregate_tid(types: &TypeStore, tid: TypeId) -> bool {
+pub(super) fn is_aggregate_tid(types: &TypeStore, tid: TypeId) -> bool {
     let r = match types.resolve_typedefs(tid) {
         Ok(v) => v,
         Err(_err) => tid,
@@ -984,143 +983,6 @@ fn is_aggregate_tid(types: &TypeStore, tid: TypeId) -> bool {
                 | TypeDef::Opaque { .. }
         )
     )
-}
-
-#[allow(clippy::too_many_arguments)] // HYGIENE: internal helper sizing ABI outgoing arg window
-fn call_outgoing_arg_window(
-    func: &MidFunc,
-    view: Option<&ProgramView>,
-    isa: Option<&CompiledIsa>,
-    defs: &BTreeMap<ValueId, ExprId>,
-    plt_cache: &mut BTreeMap<Address, Option<String>>,
-    target: &CallTarget,
-    args: &[ExprId],
-    default_win: i64,
-) -> i64 {
-    let (Some(v), CallTarget::Direct(addr)) = (view, target) else {
-        return default_win;
-    };
-    let (max_int, max_flt, ptr_bytes): (usize, usize, i64) = match v.arch() {
-        ArchId::X86_64 => (6, 8, 8),
-        ArchId::Aarch64 | ArchId::Riscv64 => (8, 8, 8),
-        ArchId::Riscv32 => (8, 8, 4),
-        ArchId::Arm | ArchId::Thumb => (4, 0, 4),
-        _ => return default_win,
-    };
-    let types = v.types();
-    if let Some(frec) = v.function_at(*addr)
-        && let Some(sig_id) = frec.signature
-    {
-        let rsig = match types.resolve_typedefs(sig_id) {
-            Ok(r) => r,
-            Err(_err) => sig_id,
-        };
-        if let Some(TypeDef::FuncProto {
-            params, variadic, ..
-        }) = types.get(rsig)
-            && !variadic
-            && params.iter().all(|p| !is_aggregate_tid(types, p.ty))
-        {
-            let mut int_n = 0usize;
-            let mut flt_n = 0usize;
-            for p in params {
-                let pr = match types.resolve_typedefs(p.ty) {
-                    Ok(r) => r,
-                    Err(_err) => p.ty,
-                };
-                if matches!(types.get(pr), Some(TypeDef::Float { .. })) {
-                    flt_n += 1;
-                } else {
-                    let sz = match types.size_of(pr) {
-                        Ok(Some(s)) => s,
-                        Ok(None) => ptr_bytes as u64,
-                        Err(_err) => ptr_bytes as u64,
-                    };
-                    if ptr_bytes == 4 && sz > 4 {
-                        int_n = ((int_n + 1) & !1) + 2;
-                    } else {
-                        int_n += 1;
-                    }
-                }
-            }
-            if flt_n <= max_flt {
-                if int_n <= max_int {
-                    return 0;
-                }
-                return ((int_n - max_int) as i64)
-                    .saturating_mul(ptr_bytes)
-                    .saturating_add(8);
-            }
-        }
-    }
-    let mut cand_names: Vec<String> = Vec::new();
-    if let Some(f) = v.function_at(*addr)
-        && !f.name.is_empty()
-        && !f.name.starts_with("sub_")
-    {
-        cand_names.push(f.name.clone());
-    }
-    for s in v.symbols_at(*addr) {
-        if !s.name.is_empty() && !s.name.starts_with('$') {
-            cand_names.push(s.name.clone());
-        }
-    }
-    if let Some(ci) = isa
-        && let Some(plt_name) = plt_cache
-            .entry(*addr)
-            .or_insert_with(|| crate::plt::resolve_plt_symbol_name(v, ci, *addr))
-            .clone()
-    {
-        cand_names.push(plt_name);
-    }
-    for raw in &cand_names {
-        let base = raw.split('@').next().unwrap_or(raw.as_str());
-        if let Some(arity) = known_libc_int_arity(base) {
-            return if arity <= max_int { 0 } else { default_win };
-        }
-        if let Some(fmt_idx) = fmt_arg_index(base)
-            && let Some(&fmt_expr) = args.get(fmt_idx)
-            && let Some((int_specs, flt_specs)) =
-                crate::plt::count_ro_fmt_args(func, v, defs, fmt_expr, ptr_bytes == 4)
-            && fmt_idx + 1 + int_specs <= max_int
-            && flt_specs <= max_flt
-        {
-            return 0;
-        }
-    }
-    default_win
-}
-
-fn known_libc_int_arity(name: &str) -> Option<usize> {
-    Some(match name {
-        "rand" => 0,
-        "malloc" | "free" | "strlen" | "strdup" | "puts" | "putchar" | "fflush" | "fclose"
-        | "ftell" | "perror" | "atoi" | "atol" | "atoll" | "exit" | "_exit" | "_Exit" | "abort"
-        | "getenv" | "system" | "srand" | "abs" | "labs" | "close" | "__stack_chk_fail" => 1,
-        "calloc" | "realloc" | "strcmp" | "strcpy" | "strcat" | "strchr" | "strrchr" | "strstr"
-        | "fputs" | "fputc" | "fopen" | "__aeabi_uidiv" | "__aeabi_idiv" | "__aeabi_uidivmod"
-        | "__aeabi_idivmod" | "__udivsi3" | "__divsi3" | "__umodsi3" | "__modsi3" => 2,
-        "memcpy" | "memmove" | "memset" | "memcmp" | "strnlen" | "strncmp" | "strncpy"
-        | "strncat" | "fseek" | "strtol" | "strtoul" | "strtoll" | "strtoull" | "read"
-        | "write" | "open" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8"
-        | "__aeabi_memmove" | "__aeabi_memset" | "__aeabi_memclr" | "__aeabi_memclr4"
-        | "__aeabi_memclr8" => 3,
-        "fread" | "fwrite" | "qsort" | "__memcpy_chk" | "__memmove_chk" | "__memset_chk"
-        | "__strcpy_chk" | "__strncpy_chk" | "__aeabi_uldivmod" | "__aeabi_ldivmod"
-        | "__udivdi3" | "__divdi3" | "__umoddi3" | "__moddi3" => 4,
-        "bsearch" => 5,
-        _ => return None,
-    })
-}
-
-fn fmt_arg_index(name: &str) -> Option<usize> {
-    match name {
-        "printf" => Some(0),
-        "fprintf" | "sprintf" | "__printf_chk" => Some(1),
-        "snprintf" | "__fprintf_chk" | "__sprintf_chk" => Some(2),
-        "__snprintf_chk" => Some(3),
-        _ => None,
-    }
 }
 
 /// Helper checking whether a block belongs to a stack-aligned frame (`entry_sp` offset map).

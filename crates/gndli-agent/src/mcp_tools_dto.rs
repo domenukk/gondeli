@@ -789,6 +789,12 @@ pub struct DiffMigrateResponse {
     pub plan: MigrationPlan,
     /// Applied migration report (`None` when `dry_run == true`).
     pub applied: Option<MigrationApplyReport>,
+    /// Lifted basic-block span mapping summary (`None` when `dry_run == true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_mapping: Option<crate::session_diff_fid::MigrationBlockMapDto>,
+    /// FID library demarcation summary (present when `fid_db` was supplied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fid: Option<crate::session_diff_fid::FidDiffSummaryDto>,
 }
 
 /// Response for `diff(action="diff_blocks")`.
@@ -852,6 +858,9 @@ pub struct DiffBsimResponse {
     pub struct_drifts: Vec<StructDriftEntry>,
     /// Matched function pairs.
     pub matched: Vec<DiffBsimMatchDto>,
+    /// FID library demarcation summary (present when `fid_db` was supplied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fid: Option<crate::session_diff_fid::FidDiffSummaryDto>,
 }
 
 /// Matched function entry inside [`DiffFastResponse`].
@@ -890,6 +899,9 @@ pub struct DiffFastResponse {
     pub unmatched_b_count: usize,
     /// Matched function pairs.
     pub matched: Vec<DiffFastMatchDto>,
+    /// FID library demarcation summary (present when `fid_db` was supplied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fid: Option<crate::session_diff_fid::FidDiffSummaryDto>,
 }
 
 /// Response for `query(action="api_hash")`.

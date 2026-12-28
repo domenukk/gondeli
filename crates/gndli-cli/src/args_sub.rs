@@ -9,15 +9,14 @@ use gndli_agent::{
     parse_no_decompile_flag,
 };
 use gndli_core::BytePattern;
-use gndli_loader::DiffMode;
 
 use crate::args::{
     CliCommand, DEFAULT_DISASM_COUNT, DEFAULT_EMU_MAX_INSNS, DecompileArgs, DecompileFormat,
-    DiffArgs, DisasmArgs, EmuArgs, EmuObservabilityFlags, InfoArgs, IrArgs, LoadArgs, QueryArgs,
-    QueryFormat, QueryMode, UnpackArgs, VerifyArgs, parse_arch, parse_disasm_mode,
-    parse_disasm_syntax, parse_hex_u64, parse_u64, parse_usize, reject_extra, split_flag,
-    take_positional, take_val,
+    DisasmArgs, EmuArgs, EmuObservabilityFlags, InfoArgs, IrArgs, LoadArgs, QueryArgs, QueryFormat,
+    QueryMode, VerifyArgs, parse_arch, parse_disasm_mode, parse_disasm_syntax, parse_hex_u64,
+    parse_u64, parse_usize, reject_extra, split_flag, take_positional, take_val,
 };
+pub(crate) use crate::args_diff::{parse_diff, parse_unpack};
 use crate::error::CliError;
 use crate::obs::try_parse_obs_flag;
 
@@ -127,6 +126,7 @@ pub(crate) fn parse_load(
     let mut base = None;
     let mut arch = None;
     let mut type_archives = Vec::new();
+    let mut fid_db = None;
     let mut pos = Vec::new();
     let mut literal = false;
     let mut iter = rest.iter();
@@ -138,6 +138,7 @@ pub(crate) fn parse_load(
         if !literal && arg.starts_with('-') {
             let (flag, inline) = split_flag(arg);
             match flag {
+                "--fid-db" => fid_db = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
                 "--wal" => wal = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
                 "--base" => base = Some(parse_hex_u64(&take_val(flag, inline, &mut iter)?, flag)?),
                 "--arch" => arch = Some(parse_arch(&take_val(flag, inline, &mut iter)?)?),
@@ -161,6 +162,7 @@ pub(crate) fn parse_load(
         base,
         arch,
         type_archives,
+        fid_db,
         json,
         sandbox: policy.sandbox,
     }))
@@ -584,6 +586,7 @@ pub(crate) fn parse_query(
     let mut promote_f3 = false;
     let mut z3 = false;
     let mut bitwuzla = false;
+    let mut cpg_ext = crate::args_query_ext::QueryExtFlags::default();
     let mut format = if policy.format == crate::commands_w2::OutputFormat::Sarif {
         QueryFormat::Sarif
     } else if json {
@@ -660,6 +663,16 @@ pub(crate) fn parse_query(
                         mode = Some(QueryMode::TaintConcolic { target_addr: None });
                     }
                 }
+                "--cpg-slice" => {
+                    if mode.is_some() {
+                        return Err(CliError::usage(
+                            "--cpg-slice cannot be combined with another query mode",
+                        ));
+                    }
+                    let addr = take_val(flag, inline, &mut iter)?;
+                    mode = Some(crate::args_query_ext::cpg_slice_mode(addr)?);
+                }
+                _ if cpg_ext.try_parse(flag, inline, &mut iter)? => {}
                 "--fleet" => {
                     if fleet_dir.is_some() {
                         return Err(CliError::usage("specify --fleet at most once"));
@@ -735,7 +748,7 @@ pub(crate) fn parse_query(
         let binary = PathBuf::from(take_positional(&mut it, "binary")?);
         reject_extra(&mut it)?;
         let mode = mode.ok_or_else(|| {
-            CliError::usage("query requires one of --file, --expr, --cwe-scan, --symbex-target, --symbex-snapshot, --taint-concolic, or --fleet")
+            CliError::usage("query requires one of --file, --expr, --cwe-scan, --symbex-target, --symbex-snapshot, --taint-concolic, --cpg-slice, or --fleet")
         })?;
         (binary, mode)
     };
@@ -762,6 +775,7 @@ pub(crate) fn parse_query(
             "--target-addr requires --symbex-snapshot or --taint-concolic; --symbolic-reg requires --symbex-snapshot",
         ));
     }
+    cpg_ext.apply(&mut mode)?;
     if z3 && bitwuzla {
         return Err(CliError::usage("specify at most one of --z3 or --bitwuzla"));
     }
@@ -822,6 +836,7 @@ pub(crate) fn parse_verify(
     let mut recomp = false;
     let mut profile = "faithful".to_string();
     let mut unverified_source = false;
+    let mut ext = crate::args_query_ext::VerifyExtArgs::default();
     let mut sleigh_dir = None;
     let mut cache = None;
     let mut pos = Vec::new();
@@ -876,6 +891,7 @@ pub(crate) fn parse_verify(
                 }
                 "--cache" => cache = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
                 "--json" => json = true,
+                _ if ext.try_parse(flag, inline, &mut iter)? => {}
                 _ if policy.try_parse_flag(flag, inline)? => {}
                 _ => {
                     return Err(CliError::usage(format!(
@@ -890,6 +906,7 @@ pub(crate) fn parse_verify(
     let mut it = pos.into_iter();
     let binary = PathBuf::from(take_positional(&mut it, "binary")?);
     reject_extra(&mut it)?;
+    ext.validate(recomp, policy.sandbox.is_secure())?;
     Ok(CliCommand::Verify(VerifyArgs {
         binary,
         rungs,
@@ -899,98 +916,11 @@ pub(crate) fn parse_verify(
         recomp,
         profile,
         unverified_source,
+        ext,
         sleigh_dir,
         cache,
         json,
         sandbox: policy.sandbox,
         decompile_policy: policy.decompile,
-    }))
-}
-
-pub(crate) fn parse_diff(
-    rest: &[String],
-    mut json: bool,
-    mut policy: GlobalPolicy,
-) -> Result<CliCommand, CliError> {
-    let mut mode = DiffMode::Fast;
-    let mut pos = Vec::new();
-    let mut literal = false;
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        if !literal && arg == "--" {
-            literal = true;
-            continue;
-        }
-        if !literal && arg.starts_with('-') {
-            let (flag, inline) = split_flag(arg);
-            match flag {
-                "--mode" => {
-                    let raw = take_val(flag, inline, &mut iter)?;
-                    mode = DiffMode::parse(&raw).ok_or_else(|| {
-                        CliError::usage(format!(
-                            "invalid diff --mode `{raw}` (expected fast or bsim)"
-                        ))
-                    })?;
-                }
-                "--json" if inline.is_none() => json = true,
-                _ if policy.try_parse_flag(flag, inline)? => {}
-                _ => return Err(CliError::usage(format!("unknown option `{arg}` for diff"))),
-            }
-        } else {
-            pos.push(arg.clone());
-        }
-    }
-    let mut it = pos.into_iter();
-    let bin_a = PathBuf::from(take_positional(&mut it, "bin_a")?);
-    let bin_b = PathBuf::from(take_positional(&mut it, "bin_b")?);
-    reject_extra(&mut it)?;
-    Ok(CliCommand::Diff(DiffArgs {
-        bin_a,
-        bin_b,
-        mode,
-        json,
-        sandbox: policy.sandbox,
-    }))
-}
-
-pub(crate) fn parse_unpack(
-    rest: &[String],
-    mut json: bool,
-    mut policy: GlobalPolicy,
-) -> Result<CliCommand, CliError> {
-    let mut out = None;
-    let mut pos = Vec::new();
-    let mut literal = false;
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        if !literal && arg == "--" {
-            literal = true;
-            continue;
-        }
-        if !literal && arg.starts_with('-') {
-            let (flag, inline) = split_flag(arg);
-            match flag {
-                "--out" | "-o" => out = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
-                "--json" => json = true,
-                _ if policy.try_parse_flag(flag, inline)? => {}
-                _ => {
-                    return Err(CliError::usage(format!(
-                        "unknown option `{flag}` for unpack"
-                    )));
-                }
-            }
-        } else {
-            pos.push(arg.clone());
-        }
-    }
-    let mut it = pos.into_iter();
-    let input = PathBuf::from(take_positional(&mut it, "input")?);
-    reject_extra(&mut it)?;
-    let out = out.ok_or_else(|| CliError::usage("unpack requires --out <output>"))?;
-    Ok(CliCommand::Unpack(UnpackArgs {
-        input,
-        out,
-        json,
-        sandbox: policy.sandbox,
     }))
 }

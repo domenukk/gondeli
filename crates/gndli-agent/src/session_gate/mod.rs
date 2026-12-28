@@ -534,6 +534,11 @@ impl ProjectSession {
             Some(n) => gndli_lift::PackedShardCache::open(path, n)?,
             None => gndli_lift::PackedShardCache::open_default(path)?,
         };
+        // A4.1: display-free (exec-only) ISAs key lifts on their semantic digest so display-only
+        // `.slaspec` edits keep cached lifts; display-rendering ISAs keep exact `spec_digest` keys.
+        if let Some(isa) = inner.isa.as_deref().filter(|i| i.is_exec_only()) {
+            let _storage_digest = cache.bind_isa(isa);
+        }
         let arc = Arc::new(cache);
         inner.lift_cache = Arc::clone(&arc) as Arc<dyn gndli_lift::LiftCache>;
         inner.packed_lift_cache = Some(arc);

@@ -13,7 +13,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "Usage: gndli info <binary> [--base HEX] [--arch NAME] [--scan-pattern PAT]... [--json]\n"
         }
         Some("load") => {
-            "Usage: gndli load <binary> [--wal PATH] [--base HEX] [--arch NAME] [--type-archive PATH] [--json]\n"
+            "Usage: gndli load <binary> [--wal PATH] [--base HEX] [--arch NAME] [--type-archive PATH] [--fid-db PATH] [--json]\n"
         }
         Some("disasm") => concat!(
             "Usage: gndli disasm <binary> [--func NAME|ADDR] [--arch NAME] [--count N] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--json]\n",
@@ -49,20 +49,33 @@ pub fn usage(topic: Option<&str>) -> &'static str {
         ),
         Some("world") => crate::args_world::WORLD_USAGE,
         Some("query") => concat!(
-            "Usage: gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay] | --taint-concolic [--target-addr HEX] | --fleet DIR [--expr E | --cwe-scan]) [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3|--bitwuzla] [--secure] [--json]\n",
+            "Usage: gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --fleet DIR [--expr E | --cwe-scan]) [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3|--bitwuzla] [--secure] [--json]\n",
             "  --promote-f3      Promote --cwe-scan findings from F1 to F2/F3 using PltStubHandler + SinkOracle\n",
             "  --taint-concolic  Run taint-guided concolic exploration with LUT auto-concretization\n",
+            "  --cpg-slice ADDR  Extract a bounded backward/forward Code Property Graph slice seeded at ADDR\n",
             "  --fleet DIR       Query a persisted read-only FleetIndex directory (<binary> is omitted)\n",
             "  --format          Output format: text, json, or sarif (SARIF 2.1.0 requires --cwe-scan)\n",
             "  --z3              Use external z3 SMT solver for --symbex-target/--taint-concolic or --cwe-scan --promote-f3 (plain static GNDQL/CWE queries do not invoke SMT)\n",
         ),
-        Some("verify") => {
-            "Usage: gndli verify <binary> [--rungs f0,f1] [--func NAME|ADDR] [--candidate NAME|ADDR] [--z3] [--recomp [--profile faithful|c11|rust2024] [--unverified-source]] [--sleigh-dir DIR] [--cache DIR] [--secure] [--no-decompile] [--json]\n"
-        }
-        Some("diff") => {
-            "Usage: gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--secure] [--json]\n"
-        }
-        Some("unpack") => "Usage: gndli unpack <input> --out <output> [--secure] [--json]\n",
+        Some("verify") => concat!(
+            "Usage: gndli verify <binary> [--rungs f0,f1,f2,f3,f4,f5] [--func NAME|ADDR] [--candidate NAME|ADDR] [--z3] [--recomp [--profile faithful|c11|rust2024] [--unverified-source] [--oracle-bin PATH [--qemu PATH] --oracle-case ARGS... [--oracle-timeout-ms N]]] [--sleigh-dir DIR] [--cache DIR] [--secure] [--no-decompile] [--json]\n",
+            "  --f3-input NAME=V[,NAME=V]...  F3 differential input vector (argN or register names; repeatable)\n",
+            "  --max-insns N                  Per-run instruction budget for F3/F4\n",
+            "  --f4-checkpoint N              F4 TTD checkpoint interval\n",
+            "  --f4-orig PATH --f4-cand PATH  Compare pre-recorded TtdParityRun JSON files for F4\n",
+            "  --oracle-bin PATH              External qemu-user reference oracle for --recomp (forbidden with --secure)\n",
+        ),
+        Some("diff") => concat!(
+            "Usage: gndli diff <bin_a> <bin_b> [--mode fast|bsim] [--fid-db PATH] [--secure] [--json]\n",
+            "  --fid-db PATH     FID database (JSON FidIndex or reference binary): seeds LIB:* demarcations and enables the BSim FidMatch stage\n",
+        ),
+        Some("unpack") => concat!(
+            "Usage: gndli unpack <input> --out <output> [--transform NAME[:ARG]]... [--secure] [--json]\n",
+            "  --transform, -t   Apply an ordered payload transform stage (repeatable, max 16; without it UPX auto-unpack runs)\n",
+            "                    NAME: upx|xor|zlib|gzip|slice|ihex|srec|uf2|uimage|esp_idf|fit|emulate_unpack|lua\n",
+            "                    ARG:  key=value[,key=value] (e.g. slice:offset=16,len=256); xor:HEXKEY and fit:IMAGE shorthands\n",
+            "                    Example: --transform xor:5a --transform zlib --transform uimage\n",
+        ),
         Some("patch") => concat!(
             "Usage: gndli patch <input> [--out <output>] (--at HEX (--hex HEX | --asm \"...\" | --nop-len N | --detour HEX) | --apply PATCH | --inject NAME (--hex HEX | --payload-file PATH) [--perms r|rw|rx|rwx] | --caves)\n",
             "         [--bps-out PATH] [--ips-out PATH] [--patch-mode in-place|grow-segment] [--file-offset] [--fat-slice IDX]\n",
@@ -78,16 +91,21 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "Usage: gndli rehost <binary> [--board aarch64_virt|aarch64_virt_el2|arm_virt|riscv64_virt|cortex_m33_tz|dual_chip_soc|x86_64_pc] [--profile FILE] [--load-addr HEX] [--entry HEX] [--uart-base HEX] [--max-rounds N] [--steps-per-round N] [--target-output STR] [--out PATH] [--profile-format json|toml] [--fuzz-config-out PATH] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
         }
         Some("serve") => {
-            "Usage: gndli serve <mcp|collab|web|daemon> [ARGS...]\n  Note: `gndli serve mcp` defaults to --profile v2 (16 compact tools); `gndli mcp` defaults to --profile full (31 tools).\n"
+            "Usage: gndli serve <mcp|collab|web|daemon> [ARGS...]\n  daemon [--target ID] [--bind ADDR] [--registry PATH [--prune-older-than SECS]] [--tap-socket PATH] [--dry-run]\n  Note: `gndli serve mcp` defaults to --profile v2 (16 compact tools); `gndli mcp` defaults to --profile full (31 tools).\n"
         }
         Some("project") => concat!(
-            "Usage: gndli project <info|source-mount|source-list|source-unmount|source-audit|check-docs|annotate|vcs|index|check> [ARGS...]\n",
+            "Usage: gndli project <info|source-mount|source-list|source-unmount|source-audit|check-docs|annotate|vcs|index|check|workspace> [ARGS...]\n",
             "  info <binary> [--base HEX] [--arch NAME] [--json]\n",
             "  source-mount <binary> --root DIR [--id ID] [--role ROLE] [--license LIC] [--path-remap FROM=TO]... [--project DIR] [--json]\n",
             "  source-list --project DIR [--exclude-source-role ROLE]... [--json]\n",
             "  source-unmount --project DIR --id ID [--json]\n",
-            "  source-audit <binary> --root DIR [--func FN] [--path-remap FROM=TO]... [--exclude-source-role ROLE] [--r8-mapping PATH] [--supply-chain PATH] [--sleigh-dir DIR] [--cache DIR] [--json]\n",
+            "  source-audit <binary> --root DIR [--scope binary|source|both] [--func FN] [--path-remap FROM=TO]... [--exclude-source-role ROLE] [--tier-a FILE.json] [--layouts FILE.json] [--jni FILE.json] [--align FILE:LINE=FUNC]... [--allow-tier-b [--compile-commands FILE]] [--r8-mapping PATH] [--supply-chain PATH] [--sleigh-dir DIR] [--cache DIR] [--json]\n",
+            "    (--allow-tier-b runs compile_commands.json entries inside bwrap and is rejected under --secure)\n",
             "  check-docs [--path docs/CLI.md] [--update] [--secure] [--json]\n",
+            "  workspace init [--project DIR] [--name NAME] [--json]\n",
+            "  workspace add-target [--project DIR] --id ID --binary PATH [--label TEXT] [--role ROLE] [--base HEX] [--entry HEX] [--json]\n",
+            "  workspace resolve [--project DIR] --addr TARGET:HEX [--json]\n",
+            "    (workspace init/add-target write the project and are rejected under --secure)\n",
         ),
         Some("mcp") => {
             "Usage: gndli mcp [--profile v2|full|ghidra-compat] [--tools core,static,decomp,dynamic,query,patch,agents] [--max-bytes N] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--secure] [--no-decompile]\n"

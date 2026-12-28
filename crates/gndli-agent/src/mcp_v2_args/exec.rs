@@ -16,6 +16,7 @@ use crate::mcp_types::{
     BinaryInputArgs, BudgetArgs, FuncSelector, HexAddr, PathRemapEntry, SchemaArray, SchemaObject,
 };
 use crate::rehost::RehostConfig;
+pub use crate::session_source_tiers::mcp_args::{SourceEnrichArgs, SourceTierArgs};
 
 /// Action selector for the MCP v2 `emu` composite tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -306,6 +307,9 @@ pub struct DiffArgs {
     pub target_a: Option<String>,
     /// Destination target session ID.
     pub target_b: Option<String>,
+    /// Optional FID database path (JSON `FidIndex` or reference binary) used for `LIB:*`
+    /// demarcation and the `BSim` `FidMatch` stage.
+    pub fid_db: Option<String>,
     /// Inline binary input when `target_b` is omitted.
     #[serde(flatten)]
     pub input: BinaryInputArgs,
@@ -334,6 +338,10 @@ pub enum SourceAction {
     AuditExt,
     /// Resolve `@file:line` or `@Struct.field` selector.
     Resolve,
+    /// Scoped audit with Tier-A/Tier-B ingestion, alignment, layout drift, and JNI linking.
+    AuditTiers,
+    /// Decompiled overlay enriched with diff markers, watch badges, and TTD registers.
+    OverlayEnrich,
 }
 
 /// Policy-narrowed `source` action enum under `--no-decompile` (excludes `overlay`).
@@ -354,6 +362,8 @@ pub enum SourceNoDecompAction {
     AuditExt,
     /// Resolve `@file:line` or `@Struct.field`.
     Resolve,
+    /// Scoped Tier-A/Tier-B/alignment/layout/JNI audit.
+    AuditTiers,
 }
 
 /// License-family selector for `source.mount`.
@@ -411,6 +421,12 @@ pub struct SourceArgs {
     pub path_remap: Option<Vec<PathRemapEntry>>,
     /// Optional directory override.
     pub dir: Option<String>,
+    /// Scoped-audit options for `audit_tiers`.
+    #[serde(flatten)]
+    pub tiers: SourceTierArgs,
+    /// Enrichment options for `overlay_enrich`.
+    #[serde(flatten)]
+    pub enrich: SourceEnrichArgs,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,
@@ -444,6 +460,9 @@ pub struct SourceNoDecompSchema {
     /// Compile-path remap rules.
     #[schemars(length(max = 256))]
     pub path_remap: Option<Vec<PathRemapEntry>>,
+    /// Scoped-audit options for `audit_tiers`.
+    #[serde(flatten)]
+    pub tiers: SourceTierArgs,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,

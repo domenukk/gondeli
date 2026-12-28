@@ -550,6 +550,10 @@ fn collect_sandbox_io(
                         | "--type-archive"
                         | "--apply"
                         | "--payload-file"
+                        | "--tier-a"
+                        | "--layouts"
+                        | "--jni"
+                        | "--compile-commands"
                 ) || (matches!(cmd, CliCommand::Spec(_))
                     && flag == "--base")
                     || (matches!(cmd, CliCommand::Rehost(_)) && flag == "--profile")
@@ -1085,7 +1089,8 @@ fn positional_input_count(cmd: &CliCommand) -> usize {
         CliCommand::Project(
             ProjectAction::CheckDocs { .. }
             | ProjectAction::SourceList { .. }
-            | ProjectAction::SourceUnmount { .. },
+            | ProjectAction::SourceUnmount { .. }
+            | ProjectAction::Workspace(_),
         )
         | CliCommand::Help(_)
         | CliCommand::Version
@@ -1140,6 +1145,8 @@ const VALUE_FLAG_GROUPS: &[&[&str]] = &[
     &["--smp", "--exec-mode", "--alloc-fn", "--scan-pattern"],
     &["--syntax", "--section", "-j", "--disassembler-options"],
     &["--target", "-b", "--architecture", "--adjust-vma"],
+    &["--tier-a", "--layouts", "--jni", "--compile-commands"],
+    &["--scope", "--align", "--label"],
 ];
 
 pub(crate) fn flag_takes_value(flag: &str) -> bool {

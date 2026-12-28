@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use gndli_agent::{FuzzRunRequest, ProjectSession, SandboxMode, parse_source_role};
+use gndli_agent::{FuzzRunRequest, ProjectSession, SandboxMode};
 #[cfg(feature = "lua")]
 use gndli_agent::{LoadedLuaScript, LuaRunReport};
 use gndli_loader::{LoadOptions, LoadReport};
@@ -15,11 +15,11 @@ use crate::commands::{cmd_collab, cmd_info, cmd_web, read_regular_file_bounded_c
 use crate::commands_agent::cmd_mcp;
 use crate::commands_ext::cmd_fuzz_libafl;
 use crate::commands_source::{
-    SourceMountCmdArgs, cmd_project_source_list, cmd_project_source_mount,
-    cmd_project_source_unmount, parse_cli_path_remaps,
+    SourceAuditCmdArgs, SourceMountCmdArgs, cmd_project_source_audit, cmd_project_source_list,
+    cmd_project_source_mount, cmd_project_source_unmount,
 };
 use crate::drcov::{DrCovModule, blocks_from_ranges, write_drcov_v2};
-use crate::dto::{CheckDocsOutput, SourceAuditOutput};
+use crate::dto::CheckDocsOutput;
 use crate::error::CliError;
 use crate::fs_safe::write_file_atomic_no_symlink;
 
@@ -263,62 +263,27 @@ pub(crate) fn cmd_project<W: Write>(action: &ProjectAction, out: &mut W) -> Resu
             supply_chain,
             sleigh_dir,
             cache,
+            tiers,
             json,
             sandbox,
-        } => {
-            enforce_regular_and_dir(*sandbox, binary, root)?;
-            let remaps = parse_cli_path_remaps(path_remap)?;
-            let session = ProjectSession::with_paths(
-                resolve_sleigh_dir_for(sleigh_dir.as_deref(), *sandbox),
-                cache.clone(),
-            );
-            session.set_sandbox_mode(*sandbox)?;
-            let (_rep, _, _) = session.load_binary_file(binary, &LoadOptions::default(), true)?;
-            let mut excl = Vec::with_capacity(exclude_roles.len());
-            for r in exclude_roles {
-                excl.push(parse_source_role(r)?);
-            }
-            let raw_res = session.audit_sources_with_remap(
+        } => cmd_project_source_audit(
+            &SourceAuditCmdArgs {
+                binary,
                 root,
-                parse_source_role("first_party")?,
-                func.as_deref(),
-                &excl,
-                remaps,
-            )?;
-            let mut res: SourceAuditOutput = serde_json::from_value(raw_res)?;
-            if r8_mapping.is_some() || supply_chain.is_some() {
-                let sc: Option<gndli_agent::SupplyChainInput> = match supply_chain {
-                    Some(p) => {
-                        let raw = read_regular_file_bounded_checked(p, 16 * 1024 * 1024, *sandbox)?;
-                        Some(serde_json::from_slice(&raw)?)
-                    }
-                    None => None,
-                };
-                let ext = session.audit_sources_ext_dto(
-                    r8_mapping.as_deref(),
-                    None,
-                    &[],
-                    sc.as_ref(),
-                    func.as_deref(),
-                    &excl,
-                )?;
-                res.ext = Some(ext);
-            }
-            if *json {
-                write_json(out, &res)
-            } else {
-                writeln!(
-                    out,
-                    "audited {} file(s), {} hint(s), {} function(s) -> {} finding(s)",
-                    res.files_scanned,
-                    res.hints_collected,
-                    res.functions_audited,
-                    res.finding_count
-                )?;
-                out.flush()?;
-                Ok(())
-            }
-        }
+                func: func.as_deref(),
+                path_remap,
+                exclude_roles,
+                r8_mapping: r8_mapping.as_deref(),
+                supply_chain: supply_chain.as_deref(),
+                sleigh_dir: sleigh_dir.as_deref(),
+                cache: cache.as_deref(),
+                tiers,
+                json: *json,
+                sandbox: *sandbox,
+            },
+            out,
+        ),
+        ProjectAction::Workspace(args) => crate::commands_ws::cmd_project_workspace(args, out),
     }
 }
 
@@ -355,22 +320,6 @@ fn reject_libafl_only_fuzz_flags(args: &FuzzArgs) -> Result<(), CliError> {
         return Err(CliError::usage(format!(
             "option(s) {} require `--engine libafl` and are not supported by `--engine builtin`",
             unsupported.join(", ")
-        )));
-    }
-    Ok(())
-}
-
-fn enforce_regular_and_dir(
-    sandbox: SandboxMode,
-    binary: &Path,
-    root: &Path,
-) -> Result<(), CliError> {
-    sandbox.check_regular_input(binary)?;
-    sandbox.check_regular_dir(root)?;
-    if !root.is_dir() {
-        return Err(CliError::runtime(format!(
-            "source root `{}` is not a directory",
-            root.display()
         )));
     }
     Ok(())

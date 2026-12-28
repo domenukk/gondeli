@@ -340,7 +340,7 @@ pub(crate) fn dispatch_named_tool_typed(
         }
         "source" => {
             let args: SourceArgs = parse_args(raw_json)?;
-            return enc(handle_source_tool(ws, &args), ctx);
+            return enc(handle_source_tool(ws, &args, ctx.sandbox), ctx);
         }
         "agents" => {
             let args: AgentsArgs = parse_args(raw_json)?;

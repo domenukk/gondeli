@@ -268,6 +268,20 @@ pub(super) fn dispatch_query_v2(
             ctx,
         ),
         QueryAction::ApiHash => enc(handle_query_extra(&args), ctx),
+        QueryAction::CpgSlice => {
+            let addr = args.addr.as_ref().ok_or_else(|| {
+                AgentError::InvalidArgument("query.cpg_slice requires `addr`".to_string())
+            })?;
+            let req = crate::session_cpg::CpgSliceRequest {
+                addr: addr.as_str().to_string(),
+                func: args.func.as_ref().map(|f| f.as_str().to_string()),
+                direction: args.direction.unwrap_or_default(),
+                max_hops: args.max_hops,
+                max_nodes: args.max_nodes,
+                max_edges: args.max_edges,
+            };
+            enc(sess.extract_cpg_slice(&req), ctx)
+        }
     }
 }
 
@@ -288,6 +302,10 @@ pub(super) fn dispatch_verify_v2(
                     cand_spans: args.cand_spans,
                     use_z3: args.use_z3,
                     z3: args.z3,
+                    f3_inputs: args.f3_inputs,
+                    max_insns: args.max_insns,
+                    f4_checkpoint_interval: args.f4_checkpoint_interval,
+                    f4_parity: args.f4_parity,
                     budget: args.budget,
                 },
             ),

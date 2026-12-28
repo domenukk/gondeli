@@ -333,8 +333,9 @@ fn check_path_pair(
     PairCheck::Equal
 }
 
-/// Single test vector fed to [`verify_f3`].
+/// Single test vector fed to [`verify_f3`] (missing fields default to empty).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiffInput {
     /// Named integer/register arguments (e.g. `"arg0" -> 42`).
     pub args: BTreeMap<String, u128>,

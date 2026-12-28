@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use gndli_query::{LiveSeedState, PinnedSpan, SymbolicMemRange};
+use gndli_query::{DiffInput, LiveSeedState, PinnedSpan, SymbolicMemRange};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,9 @@ use crate::mcp_types::{
     BinaryInputArgs, BudgetArgs, FuncSelector, HexAddr, InlineOpt, SchemaAny, SchemaArray,
     SchemaObject,
 };
+use crate::session_cpg::CpgSliceDir;
 use crate::session_emu_obs::TaintMemRange;
+use crate::session_verify_dyn::F4ParityPair;
 use crate::types_parse::{ParamSpec, TypeSpec};
 
 /// Strongly-typed parameter entry accepting either a C type string (`"int"`) or a [`ParamSpec`].
@@ -793,6 +795,8 @@ pub enum QueryAction {
     Fleet,
     /// Resolve a malware API hash against built-in symbol tables.
     ApiHash,
+    /// Extract a bounded backward/forward CPG program slice seeded at `addr`.
+    CpgSlice,
 }
 
 /// Strongly-typed parameters for the MCP v2 `query` composite tool.
@@ -868,6 +872,19 @@ pub struct QueryArgs {
     /// Artifact URI for SARIF export.
     #[serde(default)]
     pub binary_uri: Option<String>,
+    /// CPG slice direction for `cpg_slice` (`backward|forward|both`, default `backward`).
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub direction: Option<CpgSliceDir>,
+    /// Maximum CPG slice hop distance (`0..=64`, default 3).
+    #[serde(default)]
+    pub max_hops: Option<usize>,
+    /// Maximum CPG slice nodes (default 256).
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
+    /// Maximum CPG slice edges (default 1024).
+    #[serde(default)]
+    pub max_edges: Option<usize>,
     /// Maximum concolic paths (`1..=10000`).
     #[serde(default)]
     pub max_paths: Option<usize>,
@@ -951,6 +968,16 @@ pub struct VerifyArgs {
     pub use_z3: Option<bool>,
     /// Alias for `use_z3`.
     pub z3: Option<bool>,
+    /// `F3` differential input vectors (`{"args": {"arg0": 1}}`); defaults are used when empty.
+    #[schemars(with = "Option<SchemaArray>")]
+    pub f3_inputs: Option<Vec<DiffInput>>,
+    /// Per-run instruction budget for `F3`/`F4` (`1..=50000000`).
+    pub max_insns: Option<u64>,
+    /// `F4` TTD checkpoint interval (instructions).
+    pub f4_checkpoint_interval: Option<u64>,
+    /// Pre-recorded `F4` TTD parity runs (`{"orig": {...}, "cand": {...}}`).
+    #[schemars(with = "Option<SchemaObject>")]
+    pub f4_parity: Option<F4ParityPair>,
     /// Build profile for `recomp`.
     #[schemars(with = "Option<BuildProfileArg>")]
     pub profile: Option<String>,

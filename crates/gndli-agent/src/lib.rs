@@ -24,6 +24,7 @@ pub mod lua_bridge;
 mod lua_bridge_run;
 pub mod mcp;
 mod mcp_batch_decomp;
+mod mcp_diff;
 pub mod mcp_dispatch;
 mod mcp_dossier;
 pub mod mcp_mut;
@@ -49,6 +50,8 @@ pub mod repair;
 pub mod sandbox;
 pub mod sanitize;
 pub mod session;
+pub mod session_cpg;
+pub mod session_diff_fid;
 pub mod session_emu;
 mod session_emu_attack;
 mod session_emu_obs;
@@ -57,10 +60,14 @@ pub mod session_gate;
 pub mod session_ir;
 pub mod session_mut;
 pub mod session_ops;
+pub mod session_overlay_ext;
 pub mod session_reg;
+pub mod session_source_tiers;
 mod session_sys;
 mod session_sys_interactive;
 pub mod session_types;
+pub mod session_verify_dyn;
+pub mod session_workspace;
 pub mod session_world;
 mod session_ws;
 pub mod spec_synth;
@@ -116,9 +123,9 @@ pub use gndli_loader;
 #[cfg(feature = "lua")]
 pub use gndli_lua;
 pub use gndli_query::{
-    BuildProfile, Finding, LiveConcolicReport, LiveSeedState, LiveSymbexConfig, PromotionConfig,
-    PromotionResult, SarifLog, SourceMountEntry, SourceMountRegistry, SupplyChainInput,
-    SymbolicMemRange, TaintConcolicConfig,
+    BuildProfile, DiffInput, Finding, LiveConcolicReport, LiveSeedState, LiveSymbexConfig,
+    PromotionConfig, PromotionResult, QemuOracleCase, SarifLog, SourceMountEntry,
+    SourceMountRegistry, SupplyChainInput, SymbolicMemRange, TaintConcolicConfig, TtdParityRun,
 };
 /// Re-exported Layer 1 SLEIGH decoder/registry crate (for `gndli-ffi` / thin consumers).
 pub use gndli_sleigh;
@@ -167,8 +174,9 @@ pub use overlay::{DiffMarker, OverlayComment, OverlayLine, SourceOverlay, WatchB
 pub use payload_pipeline::LuaTransformConfig;
 pub use payload_pipeline::{
     AgentTransformStage, DEFAULT_EMULATE_UNPACK_STEPS, EmulateUnpackConfig,
-    MAX_EMULATE_UNPACK_STEPS, TransformChainReport, apply_agent_transform_chain,
-    parse_agent_transform,
+    MAX_EMULATE_UNPACK_STEPS, MAX_TRANSFORM_CHAIN_STAGES, TransformChainReport,
+    apply_agent_transform_chain, parse_agent_transform, parse_transform_chain,
+    parse_transform_spec,
 };
 pub use rehost::{
     MmioModel, PollingLoopDetector, REHOST_PROFILE_VERSION, RehostAgent, RehostBoardRequest,
@@ -196,6 +204,15 @@ pub use session::{
     OpSummary, ProjectSession, StringEntry, WorkspaceSession, default_xdg_specs_dir,
     discover_xdg_specs_dir,
 };
+pub use session_cpg::{
+    CpgSliceDir, CpgSliceDto, CpgSliceEdgeDto, CpgSliceNodeDto, CpgSliceRequest,
+};
+pub use session_diff_fid::{
+    DEFAULT_FID_MIN_CONFIDENCE_BPS, FidDemarcationDto, FidDiffSummaryDto, FidLoadSummaryDto,
+    LiftedMigrationOutcome, MigrationBlockMapDto, MigrationBlockMappings, bsim_options_with_fid,
+    diff_views_with_fid, fid_demarcate_view, fid_index_from_bytes, fid_seed_db,
+    load_fid_index_checked, migration_block_mappings,
+};
 pub use session_emu::{
     EmuRunRequest, EmuRunSummary, GpuFrame, SysBootRequest, SysBootSummary, SysGpuSpec,
 };
@@ -205,13 +222,29 @@ pub use session_fuzz::{FuzzCrashSample, FuzzRunRequest, FuzzRunSummary};
 pub use session_gate::inspect_polyglot_bytes;
 pub use session_gate::parse_build_profile;
 pub use session_ir::{FunctionIrOutput, IrOutputMode};
+pub use session_overlay_ext::{
+    EnrichedOverlayLineDto, OverlayEnrichDto, OverlayEnrichRequest, TtdRegSnapshotArg,
+    WatchBadgeArg,
+};
 pub use session_reg::{
     ActiveProgramGuard, InFlightCounter, SessionRegistry, SessionRegistryEntry, TARGET_PORT_END,
     TARGET_PORT_SPAN, TARGET_PORT_START, allocate_unique_port, deterministic_target_port,
 };
+pub use session_source_tiers::{
+    AlignmentReportDto, DexNativeArg, DwarfLineArg, GoPclnArg, JniLinkDto, JniLinkInput,
+    LayoutReportDto, RegisteredNativeArg, SourceAlignArg, SourceAuditScope, SourceStructLayout,
+    SourceTierAuditDto, SourceTierReportDto, SourceTierRequest, SourceTierStage, TierAInput,
+    TierAReportDto, TierBEntryDto, TierBReportDto, TierBRequest,
+};
 pub use session_sys::{
     SysInputBatch, SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent,
     SysPointerKind, SysSliceStatus, WorldNodeRequest,
+};
+pub use session_verify_dyn::{DynRungOptions, F4ParityPair, RecompOracleRequest};
+pub use session_workspace::{
+    GlobalAddrParts, SOC_WORKSPACE_UNSUPPORTED, SocAddTargetRequest, SocTargetSummaryDto,
+    SocWorkspaceAddTargetDto, SocWorkspaceInitDto, SocWorkspaceResolveDto, parse_soc_target_role,
+    soc_workspace_add_target, soc_workspace_init, soc_workspace_resolve, split_global_target_addr,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use session_world::write_world_file_atomic;

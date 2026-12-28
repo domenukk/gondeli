@@ -126,9 +126,13 @@ class Emulator:
         if _handle is not None:
             self._handle = _handle
             return
-        resolved = sleigh_dir or os.environ.get("GONDELI_SLEIGH_DIR") or os.environ.get("GONDELI_GHIDRA_SLA_DIR")
-        if not resolved:
-            raise ValueError("specify `sleigh_dir` or set GONDELI_SLEIGH_DIR / GONDELI_GHIDRA_SLA_DIR")
+        # Explicit `sleigh_dir` is forwarded verbatim (`""` = built-in Tier-1 bundle); otherwise
+        # GONDELI_SLEIGH_DIR / GONDELI_GHIDRA_SLA_DIR, falling back to the bundle.
+        resolved: str | os.PathLike[str] = (
+            sleigh_dir
+            if sleigh_dir is not None
+            else (os.environ.get("GONDELI_SLEIGH_DIR") or os.environ.get("GONDELI_GHIDRA_SLA_DIR") or "")
+        )
         out = c_u64(0)
         check(
             self._lib.gndli_emu_new(

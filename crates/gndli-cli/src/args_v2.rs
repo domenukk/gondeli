@@ -10,12 +10,14 @@ use crate::args::{
     CliCommand, CollabArgs, InfoArgs, McpArgs, SysBoard, WebArgs, parse_hex_u64, parse_u64,
     parse_usize, reject_extra, split_flag, take_positional, take_val,
 };
+use crate::args_source::SourceTierCliOpts;
 use crate::args_srv::{parse_collab, parse_mcp_with_default, parse_web};
 use crate::args_sub::{GlobalPolicy, parse_info};
 use crate::args_vcs::{
     ProjectCheckArgs, ProjectIndexArgs, ProjectVcsArgs, parse_project_check, parse_project_index,
     parse_project_vcs,
 };
+use crate::args_ws::{ProjectWorkspaceArgs, parse_project_workspace};
 use crate::commands_w2::{AnnotateArgs, DaemonArgs, parse_daemon};
 use crate::error::CliError;
 
@@ -288,6 +290,9 @@ pub enum ProjectAction {
         sleigh_dir: Option<PathBuf>,
         /// Optional `.gisa` cache directory.
         cache: Option<PathBuf>,
+        /// Scoped tier options (`--scope`, `--tier-a`, `--layouts`, `--jni`, `--align`,
+        /// `--allow-tier-b`, `--compile-commands`).
+        tiers: SourceTierCliOpts,
         /// Emit structured JSON output.
         json: bool,
         /// Active sandbox policy (`--secure`).
@@ -312,6 +317,8 @@ pub enum ProjectAction {
     Index(ProjectIndexArgs),
     /// Run integrity verification across a Gondeli project directory.
     Check(ProjectCheckArgs),
+    /// Multi-binary SoC workspace topology commands (`init`, `add-target`, `resolve`).
+    Workspace(ProjectWorkspaceArgs),
 }
 
 pub(crate) fn parse_fuzz(
@@ -619,7 +626,7 @@ pub(crate) fn parse_project(
 ) -> Result<CliCommand, CliError> {
     let Some((first, tail)) = rest.split_first() else {
         return Err(CliError::usage(
-            "project requires a subcommand: `info`, `source-mount`, or `source-audit`",
+            "project requires a subcommand: `info`, `source-mount`, `source-audit`, or `workspace`",
         ));
     };
     match first.as_str() {
@@ -636,8 +643,9 @@ pub(crate) fn parse_project(
         "vcs" => parse_project_vcs(tail, json, policy),
         "index" => parse_project_index(tail, json, policy),
         "check" => parse_project_check(tail, json, policy),
+        "workspace" => parse_project_workspace(tail, json, policy),
         other => Err(CliError::usage(format!(
-            "unknown project subcommand `{other}` (expected info, source-mount, source-list, source-unmount, source-audit, check-docs, annotate, vcs, index, or check)"
+            "unknown project subcommand `{other}` (expected info, source-mount, source-list, source-unmount, source-audit, check-docs, annotate, vcs, index, check, or workspace)"
         ))),
     }
 }
@@ -796,12 +804,14 @@ fn parse_project_source_audit(
     let mut supply_chain = None;
     let mut sleigh_dir = None;
     let mut cache = None;
+    let mut tiers = SourceTierCliOpts::default();
     let mut pos = Vec::new();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         if arg.starts_with('-') {
             let (flag, inline) = split_flag(arg);
             match flag {
+                _ if tiers.try_parse_flag(flag, inline, &mut iter)? => {}
                 "--root" => root = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
                 "--func" => func = Some(take_val(flag, inline, &mut iter)?),
                 "--path-remap" => {
@@ -842,6 +852,7 @@ fn parse_project_source_audit(
     let binary = PathBuf::from(take_positional(&mut it, "binary")?);
     reject_extra(&mut it)?;
     let root = root.ok_or_else(|| CliError::usage("project source-audit requires --root DIR"))?;
+    tiers.validate()?;
     Ok(CliCommand::Project(ProjectAction::SourceAudit {
         binary,
         root,
@@ -852,6 +863,7 @@ fn parse_project_source_audit(
         supply_chain,
         sleigh_dir,
         cache,
+        tiers,
         json,
         sandbox: policy.sandbox,
     }))

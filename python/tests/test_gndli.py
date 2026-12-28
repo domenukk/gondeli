@@ -42,12 +42,17 @@ from gndli import (  # noqa: E402
 from gndli import _ffi  # noqa: E402
 
 
-def _sleigh_dir() -> Path:
+def _sleigh_dir() -> Path | str:
+    """External SLEIGH dir from the environment, else `""` (built-in Tier-1 bundle).
+
+    Every ISA these tests use (x86-64, AArch64, ARM, and the bundled boards) is Tier-1, so they
+    run without any external Ghidra specs; only non-Tier-1 ISAs would need to skip.
+    """
     for key in ("GONDELI_SLEIGH_DIR", "GONDELI_GHIDRA_SLA_DIR"):
         raw = os.environ.get(key)
         if raw and Path(raw).is_dir():
             return Path(raw)
-    raise unittest.SkipTest("set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR")
+    return ""
 
 
 class TestGndliBindings(unittest.TestCase):

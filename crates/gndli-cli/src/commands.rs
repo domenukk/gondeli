@@ -11,31 +11,27 @@ use gndli_core::{ArchId, BytePattern, Endianness, FileWal, ProgramDb, ScanOption
 #[cfg(not(target_arch = "wasm32"))]
 use gndli_loader::polyglot::RuntimeInspection;
 use gndli_loader::{
-    BsimDiffOptions, DataModel, DiffMode, LoadOptions, LoadReport, MAX_ARCHIVE_FILE_BYTES,
-    TypeArchiveFormat, TypeArchiveOptions, compute_byte_signatures, detect_type_archive_format,
-    diff_programs, diff_programs_bsim, import_type_archive_bytes, load_bytes, load_into,
-    unpack_upx,
+    DataModel, LoadOptions, LoadReport, MAX_ARCHIVE_FILE_BYTES, TypeArchiveFormat,
+    TypeArchiveOptions, detect_type_archive_format, import_type_archive_bytes, load_bytes,
+    load_into,
 };
 use serde::Serialize;
 
-use crate::args::{
-    CliCommand, CollabArgs, DiffArgs, InfoArgs, LoadArgs, UnpackArgs, WebArgs, usage,
-};
+use crate::args::{CliCommand, CollabArgs, InfoArgs, LoadArgs, WebArgs, usage};
 use crate::cli_version;
 use crate::commands_agent::{
     cmd_decompile, cmd_disasm, cmd_emu, cmd_mcp, cmd_query, cmd_sys, cmd_verify,
 };
+use crate::commands_diff::{cmd_diff, cmd_unpack, seed_load_fid, write_fid_line};
 use crate::commands_ext::{cmd_ir, cmd_rehost};
 use crate::commands_objdump::cmd_objdump;
 use crate::commands_patch::{cmd_asm, cmd_patch};
 pub use crate::commands_sys::{cmd_sys_with_hub, cmd_sys_with_hub_and_stop};
 use crate::commands_v2::{cmd_fuzz, cmd_project, cmd_serve};
 use crate::commands_w2::{cmd_debug_rca, cmd_spec};
-use crate::dto::{BsimDiffMatchDto, BsimDiffOutput, PatternMatchDto};
+use crate::dto::PatternMatchDto;
 use crate::error::CliError;
-use crate::fs_safe::{
-    open_regular_nofollow, reject_symlink_if_exists, write_file_atomic_no_symlink,
-};
+use crate::fs_safe::{open_regular_nofollow, reject_symlink_if_exists};
 use crate::web_srv::{WebConfig, WebServer};
 use crate::workbench_ws::{MAX_WORKBENCH_FRAME_BYTES, WorkbenchHub};
 use crate::ws_relay::{CollabConfig, CollabRelay};
@@ -67,28 +63,8 @@ struct InfoOutput {
 struct LoadOutput {
     info: InfoOutput,
     wal: Option<String>,
-}
-
-#[derive(Serialize)]
-struct DiffMatchSummary {
-    addr_a: String,
-    name_a: String,
-    addr_b: String,
-    name_b: String,
-    kind: String,
-    confidence_bps: u16,
-}
-
-#[derive(Serialize)]
-struct DiffOutput {
-    mode: String,
-    bin_a: String,
-    bin_b: String,
-    similarity_bps: u16,
-    matched_count: usize,
-    unmatched_a_count: usize,
-    unmatched_b_count: usize,
-    matched: Vec<DiffMatchSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fid: Option<gndli_agent::FidLoadSummaryDto>,
 }
 
 #[derive(Serialize)]
@@ -456,6 +432,14 @@ fn cmd_load<W: Write>(args: &LoadArgs, out: &mut W) -> Result<(), CliError> {
             ));
         }
     }
+    let fid = match &args.fid_db {
+        Some(fid_path) => {
+            let summary = seed_load_fid(&mut db, fid_path, args.sandbox)?;
+            report.revision = db.view().revision();
+            Some(summary)
+        }
+        None => None,
+    };
     let mut info = report_to_info(&args.binary, &report);
     info.diagnostics.extend(ta_notes);
     #[cfg(not(target_arch = "wasm32"))]
@@ -468,198 +452,21 @@ fn cmd_load<W: Write>(args: &LoadArgs, out: &mut W) -> Result<(), CliError> {
         let payload = LoadOutput {
             info,
             wal: args.wal.as_ref().map(|p| p.display().to_string()),
+            fid,
         };
         serde_json::to_writer_pretty(&mut *out, &payload)?;
         writeln!(out)?;
         out.flush()?;
     } else {
         print_info_text(&info, out)?;
+        if let Some(summary) = &fid {
+            write_fid_line(out, "fid:      ", &summary.demarcation)?;
+        }
         if let Some(wal_path) = &args.wal {
             writeln!(out, "wal:       {}", wal_path.display())?;
             out.flush()?;
         }
     }
-    Ok(())
-}
-
-fn cmd_diff<W: Write>(args: &DiffArgs, out: &mut W) -> Result<(), CliError> {
-    let opts = LoadOptions::default();
-    let bytes_a = read_regular_file_bounded_checked(&args.bin_a, MAX_LOAD_BYTES, args.sandbox)?;
-    let bytes_b = read_regular_file_bounded_checked(&args.bin_b, MAX_LOAD_BYTES, args.sandbox)?;
-    let (db_a, _rep_a) = load_bytes(&bytes_a, &opts)?;
-    let (db_b, _rep_b) = load_bytes(&bytes_b, &opts)?;
-    let view_a = db_a.view();
-    let view_b = db_b.view();
-    if args.mode == DiffMode::Bsim {
-        let report = diff_programs_bsim(&view_a, &view_b, &BsimDiffOptions::default());
-        if args.json {
-            let matched: Vec<BsimDiffMatchDto> = report
-                .cascade
-                .matched
-                .iter()
-                .map(|m| BsimDiffMatchDto {
-                    addr_a: format!("{:#x}", m.addr_a.offset),
-                    name_a: m.name_a.clone(),
-                    addr_b: format!("{:#x}", m.addr_b.offset),
-                    name_b: m.name_b.clone(),
-                    stage: format!("{:?}", m.stage),
-                    confidence_bps: m.confidence.bps(),
-                })
-                .collect();
-            let payload = BsimDiffOutput {
-                mode: "bsim",
-                bin_a: args.bin_a.display().to_string(),
-                bin_b: args.bin_b.display().to_string(),
-                similarity_bps: report.cascade.similarity_bps,
-                matched_count: report.cascade.matched.len(),
-                unmatched_a_count: report.cascade.unmatched_a.len(),
-                unmatched_b_count: report.cascade.unmatched_b.len(),
-                invariant_struct_count: report.invariant_struct_count,
-                struct_drifts: &report.struct_drifts,
-                matched,
-            };
-            serde_json::to_writer_pretty(&mut *out, &payload)?;
-            writeln!(out)?;
-        } else {
-            let sim = report.cascade.similarity_bps;
-            writeln!(out, "mode:       bsim")?;
-            writeln!(
-                out,
-                "similarity: {}.{:02}% ({sim} bps)",
-                sim / 100,
-                sim % 100
-            )?;
-            writeln!(
-                out,
-                "matched: {}  unmatched_a: {}  unmatched_b: {}  struct_drifts: {} (invariant: {})",
-                report.cascade.matched.len(),
-                report.cascade.unmatched_a.len(),
-                report.cascade.unmatched_b.len(),
-                report.struct_drifts.len(),
-                report.invariant_struct_count
-            )?;
-            for m in &report.cascade.matched {
-                writeln!(
-                    out,
-                    "  {} ({:#x}) <-> {} ({:#x}) [{:?}, {} bps]",
-                    m.name_a,
-                    m.addr_a.offset,
-                    m.name_b,
-                    m.addr_b.offset,
-                    m.stage,
-                    m.confidence.bps()
-                )?;
-            }
-            for d in &report.struct_drifts {
-                writeln!(out, "  struct_drift: {} -> {:?}", d.name, d.drift)?;
-            }
-        }
-        out.flush()?;
-        return Ok(());
-    }
-    let sigs_a = compute_byte_signatures(&view_a);
-    let sigs_b = compute_byte_signatures(&view_b);
-    let diff = diff_programs(&view_a, &view_b, &sigs_a, &sigs_b);
-
-    let output = DiffOutput {
-        mode: "fast".to_string(),
-        bin_a: args.bin_a.display().to_string(),
-        bin_b: args.bin_b.display().to_string(),
-        similarity_bps: diff.similarity_bps,
-        matched_count: diff.matched.len(),
-        unmatched_a_count: diff.unmatched_a.len(),
-        unmatched_b_count: diff.unmatched_b.len(),
-        matched: diff
-            .matched
-            .iter()
-            .map(|m| DiffMatchSummary {
-                addr_a: format!("{:#x}", m.addr_a.offset),
-                name_a: m.name_a.clone(),
-                addr_b: format!("{:#x}", m.addr_b.offset),
-                name_b: m.name_b.clone(),
-                kind: format!("{:?}", m.kind),
-                confidence_bps: m.confidence.bps(),
-            })
-            .collect(),
-    };
-
-    if args.json {
-        serde_json::to_writer_pretty(&mut *out, &output)?;
-        writeln!(out)?;
-        out.flush()?;
-    } else {
-        let pct_whole = output.similarity_bps / 100;
-        let pct_frac = output.similarity_bps % 100;
-        writeln!(
-            out,
-            "similarity: {pct_whole}.{pct_frac:02}% ({} bps)",
-            output.similarity_bps
-        )?;
-        writeln!(
-            out,
-            "matched: {}  unmatched_a: {}  unmatched_b: {}",
-            output.matched_count, output.unmatched_a_count, output.unmatched_b_count
-        )?;
-        for m in &output.matched {
-            writeln!(
-                out,
-                "  {} ({}) <-> {} ({}) [{}, {} bps]",
-                m.name_a, m.addr_a, m.name_b, m.addr_b, m.kind, m.confidence_bps
-            )?;
-        }
-        out.flush()?;
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct UnpackOutput {
-    input: String,
-    output: String,
-    input_bytes: usize,
-    output_bytes: usize,
-    version: u8,
-    format: u8,
-    method: u8,
-    block_count: usize,
-    checksum_verified: bool,
-    blake3: String,
-}
-
-fn cmd_unpack<W: Write>(args: &UnpackArgs, out: &mut W) -> Result<(), CliError> {
-    let bytes = read_regular_file_bounded_checked(&args.input, MAX_LOAD_BYTES, args.sandbox)?;
-    let unpacked = unpack_upx(&bytes)?;
-    write_file_atomic_no_symlink(&args.out, &unpacked.bytes)?;
-    let digest = blake3::hash(&unpacked.bytes).to_hex().to_string();
-    let payload = UnpackOutput {
-        input: args.input.display().to_string(),
-        output: args.out.display().to_string(),
-        input_bytes: bytes.len(),
-        output_bytes: unpacked.bytes.len(),
-        version: unpacked.version,
-        format: unpacked.format,
-        method: unpacked.method,
-        block_count: unpacked.block_count,
-        checksum_verified: unpacked.checksum_verified,
-        blake3: digest,
-    };
-    if args.json {
-        serde_json::to_writer_pretty(&mut *out, &payload)?;
-        writeln!(out)?;
-    } else {
-        writeln!(
-            out,
-            "unpacked {} -> {} ({} -> {} bytes, method={}, blocks={}, checksum_ok={})",
-            payload.input,
-            payload.output,
-            payload.input_bytes,
-            payload.output_bytes,
-            payload.method,
-            payload.block_count,
-            payload.checksum_verified
-        )?;
-    }
-    out.flush()?;
     Ok(())
 }
 

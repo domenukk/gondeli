@@ -138,6 +138,9 @@ pub struct DaemonArgs {
     pub tap_socket: Option<PathBuf>,
     /// Print resolved config/registration metadata and exit immediately (`--dry-run` / `--once`).
     pub dry_run: bool,
+    /// Prune registry entries started more than this many seconds ago before registering
+    /// (bounds long-running registry growth from crashed daemons; requires `--registry`).
+    pub prune_older_than_secs: Option<u64>,
     /// Emit JSON output.
     pub json: bool,
     /// Active sandbox policy.
@@ -346,6 +349,7 @@ pub(crate) fn parse_daemon(
     let mut registry = None;
     let mut tap_socket = None;
     let mut dry_run = false;
+    let mut prune_older_than_secs = None;
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         if arg.starts_with('-') {
@@ -360,6 +364,10 @@ pub(crate) fn parse_daemon(
                 "--dry-run" | "--once" => {
                     dry_run = parse_strict_bool(flag, inline).map_err(CliError::usage)?;
                 }
+                "--prune-older-than" => {
+                    let raw = take_val(flag, inline, &mut iter)?;
+                    prune_older_than_secs = Some(crate::args::parse_u64(&raw, flag)?);
+                }
                 "--json" => json = true,
                 _ if policy.try_parse_flag(flag, inline)? => {}
                 _ => {
@@ -372,12 +380,16 @@ pub(crate) fn parse_daemon(
             return Err(CliError::usage(format!("unexpected argument `{arg}`")));
         }
     }
+    if prune_older_than_secs.is_some() && registry.is_none() {
+        return Err(CliError::usage("--prune-older-than requires --registry"));
+    }
     Ok(DaemonArgs {
         target,
         bind,
         registry,
         tap_socket,
         dry_run,
+        prune_older_than_secs,
         json,
         sandbox: policy.sandbox,
     })
@@ -776,6 +788,13 @@ pub(crate) fn cmd_serve_daemon<W: Write>(args: &DaemonArgs, out: &mut W) -> Resu
     if let Some(ref reg_path) = args.registry {
         args.sandbox.check_host_write("--registry")?;
         let reg = SessionRegistry::new(reg_path);
+        if let Some(max_age) = args.prune_older_than_secs {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let pruned = reg.prune_older_than(now.saturating_sub(max_age))?;
+            tracing::info!(pruned, max_age, "pruned stale session registry entries");
+        }
         let entry = if args.bind.is_none() {
             reg.register_auto_port(&args.target, std::process::id(), None, 0)?
         } else {

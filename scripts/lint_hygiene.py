@@ -18,7 +18,6 @@ if _SCRIPT_DIR not in sys.path:
 
 from lint_hygiene_checks import (
     HYGIENE_RE,
-    check_gate_p_plus,
     check_print_stderr,
     check_typed_json,
     check_web_assets as _check_web_assets_impl,
@@ -26,6 +25,7 @@ from lint_hygiene_checks import (
     strip_rust_code_no_cfg_test,
     strip_rust_line_with_raw,
 )
+from lint_hygiene_gate import check_gate_p_plus
 
 MAX_LINES = 1200
 
@@ -572,6 +572,7 @@ def run_checks(
     check_stderr: bool = False,
     check_web_ts: bool = False,
     typed_json: bool = False,
+    strict_gate_baseline: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     files = iter_repo_files(root)
@@ -620,7 +621,10 @@ def run_checks(
     if typed_json:
         check_typed_json(root, errors)
     if gate_p_plus:
-        check_gate_p_plus(root, errors)
+        notes: list[str] = []
+        check_gate_p_plus(root, errors, notes, strict_baseline=strict_gate_baseline)
+        for note in notes:
+            print(f"[lint_hygiene] note: {note}")
     check_third_party_licenses(root, errors)
     check_workspace_layers(root, errors)
     return errors
@@ -647,7 +651,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gate-p-plus",
         action="store_true",
-        help="Check for phantom modules and zero-caller unwired islands in crates/*/src/.",
+        help=(
+            "Check for phantom modules, zero-caller unwired islands, and unwired top-level `pub` "
+            "items in crates/*/src/ (honors `// PUBLIC-SDK: <reason>` and the shrink-only "
+            "baseline in scripts/lint_hygiene_gate_baseline.py)."
+        ),
+    )
+    parser.add_argument(
+        "--strict-gate-baseline",
+        action="store_true",
+        help="With --gate-p-plus, report stale Gate P+ baseline entries as violations, not notes.",
     )
     parser.add_argument(
         "--check-print-stderr",
@@ -678,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
         check_stderr=args.check_print_stderr,
         check_web_ts=args.check_web_ts,
         typed_json=args.check_typed_json,
+        strict_gate_baseline=args.strict_gate_baseline,
     )
     if errors:
         print(f"[lint_hygiene] FAILED with {len(errors)} violation(s):", file=sys.stderr)

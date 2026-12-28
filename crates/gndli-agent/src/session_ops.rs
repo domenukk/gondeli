@@ -41,6 +41,7 @@ use crate::session_sys::{
     SysInteractiveConfig, SysInteractiveHooks, run_sys_boot_interactive, run_world_machines_dto,
     serve_emu_gdb, serve_sys_gdb,
 };
+use crate::session_verify_dyn::{DynRungOptions, run_f3, run_f4};
 use crate::session_world::WorldRunDto;
 
 /// Extracted printable ASCII string entry.
@@ -422,7 +423,8 @@ impl ProjectSession {
         Ok(engine.explore_with_view(&mid, Some(&view), target, solver.as_ref())?)
     }
 
-    /// Run `F0` accounting and optional `F1`/`F2`/`F5` verification checks.
+    /// Run `F0` accounting and optional `F1`..`F5` verification checks with default dynamic
+    /// rung options (see [`Self::verify_rungs_with`]).
     pub fn verify_rungs(
         &self,
         rungs: &[String],
@@ -431,6 +433,31 @@ impl ProjectSession {
         cand_spans: Option<&[PinnedSpan]>,
         use_z3: bool,
     ) -> Result<VerifyReport, AgentError> {
+        self.verify_rungs_with(
+            rungs,
+            func_selector,
+            cand_selector,
+            cand_spans,
+            use_z3,
+            &DynRungOptions::default(),
+        )
+    }
+
+    /// Run `F0` accounting and optional `F1`/`F2`/`F3`/`F4`/`F5` verification checks.
+    ///
+    /// `F3` differentially executes `func` vs `cand_func` in an isolated emulator over
+    /// `dyn_opts.f3_inputs` (or deterministic defaults); `F4` compares pre-recorded TTD parity
+    /// runs or performs a live deterministic TTD replay of `func` (or the program entry).
+    pub fn verify_rungs_with(
+        &self,
+        rungs: &[String],
+        func_selector: Option<&str>,
+        cand_selector: Option<&str>,
+        cand_spans: Option<&[PinnedSpan]>,
+        use_z3: bool,
+        dyn_opts: &DynRungOptions,
+    ) -> Result<VerifyReport, AgentError> {
+        dyn_opts.validate()?;
         let mut inner = self.lock()?;
         if use_z3 {
             inner.sandbox_mode.check_z3()?;
@@ -529,6 +556,26 @@ impl ProjectSession {
                         score_bps: None,
                     }),
                 },
+                "f3" => match (func_selector, cand_selector) {
+                    (Some(orig_s), Some(cand_s)) => {
+                        let of = resolve_func_in_view(&view, orig_s, default_space)?;
+                        let cf = resolve_func_in_view(&view, cand_s, default_space)?;
+                        outcomes.push(run_f3(&mut inner, &of, &cf, dyn_opts));
+                    }
+                    _ => outcomes.push(RungOutcome {
+                        rung: Rung::F3,
+                        status: RungStatus::Inconclusive {
+                            reason: "F3 requires both `func` and `cand_func`".to_string(),
+                        },
+                        score_bps: None,
+                    }),
+                },
+                "f4" => {
+                    let f = func_selector
+                        .map(|s| resolve_func_in_view(&view, s, default_space))
+                        .transpose()?;
+                    outcomes.push(run_f4(&mut inner, f.as_ref(), dyn_opts));
+                }
                 "f5" => {
                     let Some(cands) = cand_spans else {
                         outcomes.push(RungOutcome {
@@ -555,7 +602,7 @@ impl ProjectSession {
                 }
                 other => {
                     return Err(AgentError::InvalidArgument(format!(
-                        "unsupported verification rung `{other}` (expected f0|f1|f2|f5)"
+                        "unsupported verification rung `{other}` (expected f0|f1|f2|f3|f4|f5)"
                     )));
                 }
             }

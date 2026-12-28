@@ -523,14 +523,11 @@ fn egraph_pass_deterministic_budget_and_mba_gate() {
     f.blocks.get_mut(&BlockId(0)).unwrap().term = Terminator::Return(vec![vme]);
     f.returns.push(vm);
 
-    let cfg = EgraphConfig {
-        time_limit_ms: 0, // ignored in favor of deterministic node/iter budgets
-        ..EgraphConfig::default()
-    };
+    let cfg = EgraphConfig::default();
     let hits = run_egraph_pass(&mut f, &cfg);
     assert!(
         hits >= 1,
-        "MBA (x | y) - (x & y) must simplify even when time_limit_ms == 0"
+        "MBA (x | y) - (x & y) must simplify under deterministic node/iter budgets"
     );
 }
 

@@ -38,12 +38,25 @@ from gndli import (  # noqa: E402
 from gndli import _ffi  # noqa: E402
 
 
-def _sleigh_dir() -> Path:
+def _sleigh_dir() -> Path | str:
+    """External SLEIGH dir from the environment, else `""` (built-in Tier-1 bundle).
+
+    Every ISA these tests use (x86-64, AArch64, ARM, and the bundled boards) is Tier-1, so they
+    run without any external Ghidra specs; only non-Tier-1 ISAs would need to skip.
+    """
     for key in ("GONDELI_SLEIGH_DIR", "GONDELI_GHIDRA_SLA_DIR"):
         raw = os.environ.get(key)
         if raw and Path(raw).is_dir():
             return Path(raw)
-    raise unittest.SkipTest("set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR")
+    return ""
+
+
+# `crates/gndli-ffi/src/world.rs` (`WorldIsaResolver::new`) drops an empty `sleigh_dir`, so World
+# specs that load ISAs still need an explicit external directory (no bundled-spec fallback yet).
+WORLD_NEEDS_EXTERNAL_SPECS = (
+    "World specs need an explicit external sleigh_dir (gndli-ffi world.rs WorldIsaResolver drops \"\"); "
+    "set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR"
+)
 
 
 class TestWave13Sdk(unittest.TestCase):
@@ -212,34 +225,37 @@ class TestWave13Sdk(unittest.TestCase):
                 self.assertEqual(krep["reachable_count"], 1)
                 self.assertEqual([x["addr"] for x in krep["leaks"]], [0x13000])
 
-            spec = {
-                "quantum_ps": 1000,
-                "machines": [
-                    {
-                        "name": "m0",
-                        "chips": [
-                            {
-                                "id": 0,
-                                "name": "c0",
-                                "isa": "x86:LE:64:default",
-                                "clock_hz": 1_000_000_000,
-                                "ram": [{"base": 0, "size": 16384}],
-                                "pc": 256,
-                            }
-                        ],
-                    }
-                ],
-            }
-            with World.from_spec(spec, sleigh_dir=sd, cache_dir=cd) as w:
-                q2 = w.run_quanta(2)
-                self.assertEqual(q2["quanta_executed"], 2)
-                q4 = w.run_quanta(2)
-                self.assertEqual(q4["quanta_executed"], 2)
-                self.assertNotEqual(q4["state_digest"], q2["state_digest"])
-                rev = w.reverse_quantum(2)
-                self.assertEqual(rev["current_quantum"], 2)
-                self.assertEqual(rev["max_quantum"], 4)
-                self.assertEqual(rev["state_digest"], q2["state_digest"])
+            with self.subTest("world_reverse_quantum"):
+                if not sd:
+                    self.skipTest(WORLD_NEEDS_EXTERNAL_SPECS)
+                spec = {
+                    "quantum_ps": 1000,
+                    "machines": [
+                        {
+                            "name": "m0",
+                            "chips": [
+                                {
+                                    "id": 0,
+                                    "name": "c0",
+                                    "isa": "x86:LE:64:default",
+                                    "clock_hz": 1_000_000_000,
+                                    "ram": [{"base": 0, "size": 16384}],
+                                    "pc": 256,
+                                }
+                            ],
+                        }
+                    ],
+                }
+                with World.from_spec(spec, sleigh_dir=sd, cache_dir=cd) as w:
+                    q2 = w.run_quanta(2)
+                    self.assertEqual(q2["quanta_executed"], 2)
+                    q4 = w.run_quanta(2)
+                    self.assertEqual(q4["quanta_executed"], 2)
+                    self.assertNotEqual(q4["state_digest"], q2["state_digest"])
+                    rev = w.reverse_quantum(2)
+                    self.assertEqual(rev["current_quantum"], 2)
+                    self.assertEqual(rev["max_quantum"], 4)
+                    self.assertEqual(rev["state_digest"], q2["state_digest"])
 
     def test_global_sandbox_latch_isolated_subprocess(self) -> None:
         # In-process non-latching checks.
@@ -298,7 +314,12 @@ class TestWave13Sdk(unittest.TestCase):
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "python")
-        env["GONDELI_SLEIGH_DIR"] = str(sd)
+        if sd:
+            env["GONDELI_SLEIGH_DIR"] = str(sd)
+        else:
+            # No external specs: the child falls back to the built-in Tier-1 bundle.
+            env.pop("GONDELI_SLEIGH_DIR", None)
+            env.pop("GONDELI_GHIDRA_SLA_DIR", None)
         proc = subprocess.run(
             [sys.executable, "-c", script],
             env=env,

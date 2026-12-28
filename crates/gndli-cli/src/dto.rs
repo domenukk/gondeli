@@ -50,6 +50,8 @@ pub struct BsimDiffOutput<'a> {
     pub invariant_struct_count: usize,
     pub struct_drifts: &'a [StructDriftEntry],
     pub matched: Vec<BsimDiffMatchDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fid: Option<gndli_agent::FidDiffSummaryDto>,
 }
 
 /// Typed JSON output for `gndli disasm` over a loaded binary.
