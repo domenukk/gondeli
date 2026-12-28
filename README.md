@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/logo.png" alt="Gondeli logo — a red Swiss gondola carrying a wooden sleigh" width="180">
+  <img src="docs/assets/logo.svg" alt="Gondeli mascot logo — a friendly red Swiss gondola carrying a wooden sleigh" width="190">
 </p>
 
 # Gondeli
@@ -100,7 +100,7 @@ The root workspace is split into 17 crates across 6 acyclic layers (static `L0 -
 | 5 | `gndli-cli` | `gndli` CLI, multi-call applets, WebSocket collab relay, and local web server |
 | 5 | `gndli-web` | Zero-import WebAssembly bridge and TypeScript browser workbench |
 | 5 | `gndli-ffi` | C11 shared/static library (`gondeli.h`) backing the Python SDK |
-| 5 | `gndli-sandbox-launch` | Linux Landlock and `seccomp-BPF` sandbox launcher |
+| 5 | `gndli-sandbox-launch` | OS sandbox launcher (Linux Landlock/`seccomp-BPF`, macOS Seatbelt, Windows AppContainer, BSD) |
 
 Two optional sub-workspaces live outside the root Cargo manifest so default builds stay lean: `fuzz/` (`LibAFL` harnesses) and [platforms/](platforms/README.md) (`#![no_std]` retro console and handheld emulators). Mechanized proofs of core policy, bit-vector, shadow-memory, alignment, and type-store invariants live in [formal/lean4/](formal/lean4/README.md).
 
