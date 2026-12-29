@@ -29,6 +29,7 @@ use crate::dto::{
 };
 use crate::error::CliError;
 use crate::fs_safe::write_file_atomic_no_symlink;
+use crate::obs::ObsSupport;
 
 fn write_json<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> Result<(), CliError> {
     serde_json::to_writer_pretty(&mut *out, value)?;
@@ -331,6 +332,13 @@ pub(crate) fn cmd_rehost<W: Write>(args: &RehostArgs, out: &mut W) -> Result<(),
     if args.fuzz_config_out.is_some() {
         args.sandbox.check_host_write("--fuzz-config-out")?;
     }
+    args.obs.check_sandbox(args.sandbox)?;
+    ObsSupport::REHOST.validate(
+        &args.obs,
+        "gndli rehost",
+        false,
+        "use `gndli emu` or `gndli sys` for observability and Lua scripting",
+    )?;
     let image = read_regular_file_bounded_checked(&args.binary, MAX_LOAD_BYTES, args.sandbox)?;
     if let Some(ref profile_path) = args.profile {
         return cmd_rehost_replay_profile(args, profile_path, &image, out);

@@ -8,15 +8,19 @@ use gndli_core::{
     FixupId, FixupResolution, FuncId, LoaderFixupKind, LoaderFixupRequest, ProgramDb, ProgramView,
     Provenance, ProvenanceKind, RevisionId, Segment, SpecFixupKind, SpecFixupRequest, SymbolKind,
 };
-use gndli_lift::LruLiftCache;
 use gndli_loader::{FileBytesAnchor, LoadRegion, MAX_TRANSFORM_BYTES, load_bytes, rebase_anchor};
 use gndli_sleigh::{CompileConfig, CompiledIsa, SpecModel};
 
 use super::FixupItem;
-use crate::agents::{LoaderAgent, SpecSynthAgent, SpecSynthProbe};
+use super::patch::{
+    InvalidationOutcome, PatchConstructorArgs, add_instruction_to_model,
+    apply_validated_isa_and_invalidate, patch_constructor_in_model, patch_sleigh_overlay_in_model,
+    strip_leading_sleigh_comments, validate_and_compile_model,
+};
+use crate::agents::{LoaderAgent, SpecSynthProbe};
 use crate::codec::decode_hex;
 use crate::error::AgentError;
-use crate::session::{DEFAULT_LIFT_CACHE_CAP, SessionInner};
+use crate::session::SessionInner;
 use crate::spec_synth::contains_sleigh_include;
 
 /// Maximum byte window hashed into a [`FileBytesAnchor`] during `LoaderFixupKind::Rebase`.
@@ -606,28 +610,12 @@ fn apply_loader_fixup(
     }
 }
 
-/// Strip leading blank lines and `#` SLEIGH comment lines before inspecting a `.slaspec` header.
-fn strip_leading_sleigh_comments(src: &str) -> &str {
-    let mut rest = src;
-    loop {
-        let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-        if trimmed.starts_with('#') {
-            match trimmed.find('\n') {
-                Some(nl) => rest = &trimmed[nl + 1..],
-                None => return "",
-            }
-        } else {
-            return trimmed;
-        }
-    }
-}
-
 /// Build a [`CompileConfig`] preserving `language_id`, `arch`, `overlay`, `processor_spec`,
 /// `compiler_spec`, and `enable_hot_isa` from the active session ISA.
 ///
 /// Pass `preserve_existing_endian = false` when compiling a standalone `.slaspec` snippet whose
 /// own `define endian=...` header must take precedence over the prior ISA's byte order.
-fn preserved_compile_config(
+pub(crate) fn preserved_compile_config(
     inner: &SessionInner,
     lang_override: Option<&str>,
     model_endian: Option<gndli_core::Endianness>,
@@ -671,6 +659,22 @@ fn preserved_compile_config(
     cfg
 }
 
+fn unblock_outcome(inner: &mut SessionInner, outcome: &InvalidationOutcome) -> Vec<FuncId> {
+    if outcome.full_invalidation {
+        return unblock_all(inner);
+    }
+    let mut out: BTreeSet<FuncId> = unblock_addrs(inner, &outcome.affected_addrs, None)
+        .into_iter()
+        .collect();
+    if !outcome.affected_addrs.is_empty()
+        && let Some((_, ref sched)) = inner.wavefront
+        && let Ok(reopened) = sched.reopen_addrs(&outcome.affected_addrs)
+    {
+        out.extend(reopened);
+    }
+    out.into_iter().collect()
+}
+
 fn apply_spec_fixup(
     inner: &mut SessionInner,
     id: FixupId,
@@ -681,20 +685,19 @@ fn apply_spec_fixup(
 ) -> Result<FixupResolution, AgentError> {
     req.validate()?;
     let mut validated_isa: Option<Arc<CompiledIsa>> = None;
+    let mut resulting_model: Option<SpecModel> = None;
+    let mut clear_active_model = false;
     if let Some(model) = spec_model {
-        let default_probe = SpecSynthProbe::default();
-        let report = SpecSynthAgent::validate_spec_model(model, probe.unwrap_or(&default_probe));
-        if !report.passed {
-            return Err(AgentError::InvalidArgument(format!(
-                "SpecSynthAgent rejected model at rung {:?}",
-                report.failed_rung
-            )));
-        }
-        let slaspec = model.render();
         let lang_hint = req.language_id.as_deref().or(Some(model.name.as_str()));
-        let cfg = preserved_compile_config(inner, lang_hint, Some(model.endian), true);
-        let isa = Arc::new(CompiledIsa::from_slaspec_str(&model.name, &slaspec, cfg)?);
-        validated_isa = Some(isa);
+        validated_isa = Some(validate_and_compile_model(
+            inner,
+            model,
+            lang_hint,
+            probe,
+            req.sample_addr,
+            &req.sample_bytes,
+        )?);
+        resulting_model = Some(model.clone());
     }
 
     let prov = agent_prov(base_rev, req.confidence, &format!("fixup:{id}:spec"))?;
@@ -768,9 +771,12 @@ fn apply_spec_fixup(
             };
             let mut invalidated = callers;
             if validated_isa.is_some() {
-                let affected =
+                let outcome =
                     apply_validated_isa_and_invalidate(inner, validated_isa, base_rev, new_rev)?;
-                invalidated.extend(affected);
+                if let Some(m) = resulting_model {
+                    inner.active_spec_model = Some(m);
+                }
+                invalidated.extend(outcome.invalidated);
             } else {
                 inner.rekey_caches_except(base_rev, new_rev, &invalidated);
             }
@@ -807,6 +813,22 @@ fn apply_spec_fixup(
                     cfg,
                 )?);
                 validated_isa = Some(isa);
+                clear_active_model = true;
+            }
+            if validated_isa.is_none()
+                && let Some(ref active) = inner.active_spec_model
+            {
+                let candidate = patch_sleigh_overlay_in_model(active, slaspec_snippet)?;
+                let lang_hint = Some(language_id.as_str()).filter(|s| !s.trim().is_empty());
+                validated_isa = Some(validate_and_compile_model(
+                    inner,
+                    &candidate,
+                    lang_hint.or(Some(candidate.name.as_str())),
+                    probe,
+                    req.sample_addr,
+                    &req.sample_bytes,
+                )?);
+                resulting_model = Some(candidate);
             }
             if validated_isa.is_none() {
                 return Ok(FixupResolution::pending(
@@ -830,9 +852,14 @@ fn apply_spec_fixup(
                 })?;
                 tx.commit()?
             };
-            let affected =
+            let outcome =
                 apply_validated_isa_and_invalidate(inner, validated_isa, base_rev, new_rev)?;
-            let unblocked = unblock_all(inner);
+            if let Some(m) = resulting_model {
+                inner.active_spec_model = Some(m);
+            } else if clear_active_model {
+                inner.active_spec_model = None;
+            }
+            let unblocked = unblock_outcome(inner, &outcome);
             let mut res = FixupResolution::applied(
                 id,
                 format!("compiled and applied SLEIGH overlay for `{language_id}`"),
@@ -840,7 +867,7 @@ fn apply_spec_fixup(
                 new_rev,
                 "steward_barrier",
             );
-            res.invalidated_funcs = affected;
+            res.invalidated_funcs = outcome.invalidated;
             res.unblocked_funcs = unblocked;
             Ok(res)
         }
@@ -854,6 +881,27 @@ fn apply_spec_fixup(
                 return Err(AgentError::InvalidArgument(
                     "AddInstruction encoding_hex decoded to 0 bytes".to_string(),
                 ));
+            }
+            if validated_isa.is_none()
+                && let Some(ref active) = inner.active_spec_model
+            {
+                let candidate =
+                    add_instruction_to_model(active, mnemonic, encoding_hex, semantics)?;
+                let lang_hint = req.language_id.as_deref().or(Some(candidate.name.as_str()));
+                let sample = if req.sample_bytes.is_empty() {
+                    decoded.as_slice()
+                } else {
+                    req.sample_bytes.as_slice()
+                };
+                validated_isa = Some(validate_and_compile_model(
+                    inner,
+                    &candidate,
+                    lang_hint,
+                    probe,
+                    req.sample_addr,
+                    sample,
+                )?);
+                resulting_model = Some(candidate);
             }
             if validated_isa.is_none() {
                 return Ok(FixupResolution::pending(
@@ -877,9 +925,12 @@ fn apply_spec_fixup(
                 })?;
                 tx.commit()?
             };
-            let affected =
+            let outcome =
                 apply_validated_isa_and_invalidate(inner, validated_isa, base_rev, new_rev)?;
-            let unblocked = unblock_all(inner);
+            if let Some(m) = resulting_model {
+                inner.active_spec_model = Some(m);
+            }
+            let unblocked = unblock_outcome(inner, &outcome);
             let mut res = FixupResolution::applied(
                 id,
                 format!(
@@ -890,7 +941,77 @@ fn apply_spec_fixup(
                 new_rev,
                 "steward_barrier",
             );
-            res.invalidated_funcs = affected;
+            res.invalidated_funcs = outcome.invalidated;
+            res.unblocked_funcs = unblocked;
+            Ok(res)
+        }
+        SpecFixupKind::PatchConstructor {
+            table,
+            match_pattern,
+            display,
+            action,
+            mnemonic,
+        } => {
+            if validated_isa.is_none()
+                && let Some(ref active) = inner.active_spec_model
+            {
+                let candidate = patch_constructor_in_model(
+                    active,
+                    &PatchConstructorArgs {
+                        table: table.as_deref(),
+                        match_pattern,
+                        display: display.as_deref(),
+                        action,
+                        mnemonic: mnemonic.as_deref(),
+                    },
+                )?;
+                let lang_hint = req.language_id.as_deref().or(Some(candidate.name.as_str()));
+                validated_isa = Some(validate_and_compile_model(
+                    inner,
+                    &candidate,
+                    lang_hint,
+                    probe,
+                    req.sample_addr,
+                    &req.sample_bytes,
+                )?);
+                resulting_model = Some(candidate);
+            }
+            if validated_isa.is_none() {
+                return Ok(FixupResolution::pending(
+                    id,
+                    format!(
+                        "unsupported: PatchConstructor `{match_pattern}` requires an active or supplied SpecModel"
+                    ),
+                ));
+            }
+            let anchor = req
+                .sample_addr
+                .unwrap_or_else(|| Address::new(inner.default_space(), 0));
+            let new_rev = {
+                let db = inner.db.as_mut().ok_or(AgentError::NoProjectLoaded)?;
+                let mut tx = db.begin();
+                tx.put_annotation(Annotation {
+                    addr: anchor,
+                    key: format!("spec.patch_ctor.{}", id.raw()),
+                    text: format!("{match_pattern} => {action}"),
+                    provenance: prov,
+                })?;
+                tx.commit()?
+            };
+            let outcome =
+                apply_validated_isa_and_invalidate(inner, validated_isa, base_rev, new_rev)?;
+            if let Some(m) = resulting_model {
+                inner.active_spec_model = Some(m);
+            }
+            let unblocked = unblock_outcome(inner, &outcome);
+            let mut res = FixupResolution::applied(
+                id,
+                format!("patched constructor `{match_pattern}`"),
+                base_rev,
+                new_rev,
+                "steward_barrier",
+            );
+            res.invalidated_funcs = outcome.invalidated;
             res.unblocked_funcs = unblocked;
             Ok(res)
         }
@@ -921,9 +1042,12 @@ fn apply_spec_fixup(
                 })?;
                 tx.commit()?
             };
-            let affected =
+            let outcome =
                 apply_validated_isa_and_invalidate(inner, validated_isa, base_rev, new_rev)?;
-            let unblocked = unblock_all(inner);
+            if let Some(m) = resulting_model {
+                inner.active_spec_model = Some(m);
+            }
+            let unblocked = unblock_outcome(inner, &outcome);
             let mut res = FixupResolution::applied(
                 id,
                 format!("registered alias `{alias}` -> `{canonical}` ({size_bytes}B)"),
@@ -931,45 +1055,10 @@ fn apply_spec_fixup(
                 new_rev,
                 "steward_barrier",
             );
-            res.invalidated_funcs = affected;
+            res.invalidated_funcs = outcome.invalidated;
             res.unblocked_funcs = unblocked;
             Ok(res)
         }
-    }
-}
-
-fn apply_validated_isa_and_invalidate(
-    inner: &mut SessionInner,
-    validated_isa: Option<Arc<CompiledIsa>>,
-    base_rev: RevisionId,
-    new_rev: RevisionId,
-) -> Result<Vec<FuncId>, AgentError> {
-    if let Some(isa) = validated_isa {
-        let lid = isa.info().language_id.clone();
-        let _prev1 = inner.isa_cache.insert(lid.clone(), Arc::clone(&isa));
-        let _prev2 = inner
-            .isa_cache
-            .insert(format!("{lid}::default"), Arc::clone(&isa));
-        inner.isa = Some(isa);
-        let all: Vec<FuncId> = inner.view()?.functions().map(|f| f.id).collect();
-        inner.decomp_cache.clear();
-        inner.decomp_cache_has_rust.clear();
-        inner.mid_cache.clear();
-        inner.lifted_cache.clear();
-        inner.lift_cache = Arc::new(LruLiftCache::new(DEFAULT_LIFT_CACHE_CAP));
-        inner.facts_cache = None;
-        inner.findings_cache = None;
-        inner.emu = None;
-        inner.jit = None;
-        inner.machine = None;
-        inner.machine_board = None;
-        inner.ttd = None;
-        inner.ttd_hits.clear();
-        inner.snapshots.clear();
-        Ok(all)
-    } else {
-        inner.rekey_decomp_caches(base_rev, new_rev);
-        Ok(Vec::new())
     }
 }
 

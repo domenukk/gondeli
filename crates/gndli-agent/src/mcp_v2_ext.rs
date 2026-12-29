@@ -12,12 +12,14 @@ use gndli_query::{
 };
 use serde::Serialize;
 
+use crate::codec::{encode_hex, format_hex_addr, parse_arch};
 use crate::error::AgentError;
 pub(crate) use crate::mcp_diff::handle_diff_tool;
 use crate::mcp_tools::{SourceOverlayToolResponse, resolve_smt_backend, tool_source_overlay};
 use crate::mcp_tools_args::SourceOverlayArgs;
 use crate::mcp_tools_dto::{
-    ApiHashResponse, SourceAuditDto, SourceMountDto, SourceMountListDto, SourceUnmountDto,
+    ApiHashResponse, CryptoHitItemDto, CryptoScanResponse, RopGadgetItemDto, RopScanResponse,
+    SourceAuditDto, SourceMountDto, SourceMountListDto, SourceUnmountDto,
 };
 use crate::mcp_types::PathRemapEntry;
 use crate::mcp_v2_args::{FuzzArgs, QueryArgs, SourceAction, SourceArgs};
@@ -519,6 +521,15 @@ pub(crate) fn handle_query_symbex_snapshot(
     )
 }
 
+/// Maximum `--max-prefix` byte window accepted by `query.rop`.
+const MAX_ROP_PREFIX_BYTES: usize = 64;
+
+/// Maximum `--max-gadgets` result cap accepted by `query.rop`.
+const MAX_ROP_GADGETS: usize = 100_000;
+
+/// Maximum hits returned by `query.crypto_scan`.
+const MAX_CRYPTO_HITS: usize = 100_000;
+
 /// Handle extra `query` actions (`api_hash`).
 pub(crate) fn handle_query_extra(args: &QueryArgs) -> Result<ApiHashResponse, AgentError> {
     let algo_raw = args.algo.as_deref().unwrap_or("ror13");
@@ -543,5 +554,100 @@ pub(crate) fn handle_query_extra(args: &QueryArgs) -> Result<ApiHashResponse, Ag
         algo: algo_raw.to_string(),
         hash: format!("0x{hash:08x}"),
         matches,
+    })
+}
+
+/// Handle `query(action="rop")` wrapping [`gndli_loader::scan_gadgets_view`] on the active `ProgramView`.
+pub(crate) fn handle_query_rop(
+    session: &ProjectSession,
+    args: &QueryArgs,
+) -> Result<RopScanResponse, AgentError> {
+    let view = session.view()?;
+    let arch_id = match args.query.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(override_arch) => parse_arch(override_arch)?,
+        None => view.arch(),
+    };
+    let gadget_arch = gndli_loader::GadgetArch::from_arch_id(arch_id).ok_or_else(|| {
+        AgentError::Unsupported(format!(
+            "query.rop is unsupported for architecture `{arch_id}` (expected x86_64, aarch64, riscv32, or riscv64)"
+        ))
+    })?;
+    let mut cfg = gndli_loader::GadgetScanConfig::for_arch(gadget_arch);
+    if let Some(prefix) = args.max_prefix_bytes {
+        if !(1..=MAX_ROP_PREFIX_BYTES).contains(&prefix) {
+            return Err(AgentError::InvalidArgument(format!(
+                "`max_prefix_bytes` must be in 1..={MAX_ROP_PREFIX_BYTES}"
+            )));
+        }
+        cfg.max_prefix_bytes = prefix;
+    }
+    if let Some(cap) = args.max_gadgets.or(args.limit) {
+        if !(1..=MAX_ROP_GADGETS).contains(&cap) {
+            return Err(AgentError::InvalidArgument(format!(
+                "`max_gadgets` must be in 1..={MAX_ROP_GADGETS}"
+            )));
+        }
+        cfg.max_gadgets = cap;
+    }
+    if let Some(exec_only) = args.executable_only {
+        cfg.executable_only = exec_only;
+    }
+    if let Some(dedup) = args.dedup {
+        cfg.deduplicate_bytes = dedup;
+    }
+    let raw = gndli_loader::scan_gadgets_view(&view, &cfg);
+    let gadgets: Vec<RopGadgetItemDto> = raw
+        .into_iter()
+        .map(|g| RopGadgetItemDto {
+            addr: format_hex_addr(g.addr.offset),
+            kind: g.kind,
+            tail_mnemonic: g.tail_mnemonic,
+            bytes_hex: encode_hex(&g.bytes),
+            tail_offset: g.tail_offset,
+            disassembly_hint: g.disassembly_hint,
+        })
+        .collect();
+    Ok(RopScanResponse {
+        arch: gadget_arch.as_str(),
+        executable_only: cfg.executable_only,
+        max_prefix_bytes: cfg.max_prefix_bytes,
+        count: gadgets.len(),
+        gadgets,
+    })
+}
+
+/// Handle `query(action="crypto_scan")` wrapping [`gndli_loader::scan_crypto_view`] on the active `ProgramView`.
+pub(crate) fn handle_query_crypto_scan(
+    session: &ProjectSession,
+    args: &QueryArgs,
+) -> Result<CryptoScanResponse, AgentError> {
+    let view = session.view()?;
+    let mut cfg = gndli_loader::CryptoScanConfig::default();
+    if let Some(exec_only) = args.executable_only {
+        cfg.executable_only = exec_only;
+    }
+    if let Some(limit) = args.limit {
+        if !(1..=MAX_CRYPTO_HITS).contains(&limit) {
+            return Err(AgentError::InvalidArgument(format!(
+                "`limit` must be in 1..={MAX_CRYPTO_HITS}"
+            )));
+        }
+        cfg.max_hits = limit;
+    }
+    let raw = gndli_loader::scan_crypto_view(&view, &cfg);
+    let hits: Vec<CryptoHitItemDto> = raw
+        .into_iter()
+        .map(|h| CryptoHitItemDto {
+            addr: format_hex_addr(h.addr.offset),
+            algo: h.algo,
+            name: h.name,
+            endian: h.endian.to_string(),
+            len: h.len,
+        })
+        .collect();
+    Ok(CryptoScanResponse {
+        executable_only: cfg.executable_only,
+        count: hits.len(),
+        hits,
     })
 }

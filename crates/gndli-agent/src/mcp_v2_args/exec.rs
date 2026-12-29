@@ -101,7 +101,7 @@ pub struct EmuArgs {
     pub taint_sink_mem: Option<Vec<TaintMemRangeInput>>,
     /// Syscall trace mode (`raw|decode|summary`).
     pub strace: Option<String>,
-    /// `G19` attack simulation mode.
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     pub attack: Option<String>,
     /// Include JIT counters in response.
     pub jit_stats: Option<bool>,
@@ -140,7 +140,7 @@ pub struct EmuArgs {
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 pub enum SysAction {
-    /// Boot a single clean-room board preset.
+    /// Boot a single full-system board preset.
     #[default]
     Boot,
     /// Boot and orchestrate multiple board nodes in `WorldRuntime`.
@@ -173,7 +173,8 @@ pub enum SysBoardPreset {
 pub struct WorldRunNodeArg {
     /// Node name.
     pub name: String,
-    /// Board preset name.
+    /// Board preset name (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
+    #[schemars(with = "SysBoardPreset")]
     pub board: String,
     /// Primary chip raw hex image.
     #[serde(default)]
@@ -223,7 +224,7 @@ pub struct SysArgs {
     /// List of dynamic plugin paths (forbidden under `--secure`).
     #[schemars(length(max = 16))]
     pub plugins: Option<Vec<String>>,
-    /// `G19` attack simulation mode.
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     pub attack: Option<String>,
     /// SLEIGH processors directory (rejected under `--secure`).
     pub sleigh_dir: Option<String>,
@@ -248,10 +249,18 @@ pub struct SysArgs {
     pub dtb_hex: Option<String>,
     /// Optional SMP vCPU count (`1..=64`).
     pub num_cpus: Option<u32>,
-    /// Optional execution mode (`"el1"`, `"el2"`).
+    /// Optional execution mode (`"el1"`, `"el2"`, `"mttcg"`).
     pub exec_mode: Option<String>,
     /// Optional target chip ID for Lua/peripheral attachment.
     pub chip_id: Option<u16>,
+    /// Enable Kernel Address Sanitizer (KASAN) shadow-memory checks.
+    pub kasan: Option<bool>,
+    /// Enable Kernel Memory Sanitizer (KMSAN) uninitialized-read checks.
+    pub kmsan: Option<bool>,
+    /// Enable Kernel Thread Sanitizer (KTSAN) data-race checks.
+    pub ktsan: Option<bool>,
+    /// Enable kernel memory-leak scanner (kmemleak) sweep at exit.
+    pub kmemleak: Option<bool>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,
@@ -264,6 +273,7 @@ pub struct SysArgs {
 pub enum DiffAction {
     /// Diff two targets.
     #[default]
+    #[serde(alias = "programs", alias = "diff_programs")]
     Diff,
     /// Migrate annotations, names, types, and signatures from `target_a` to `target_b`.
     Migrate,
@@ -540,8 +550,9 @@ pub struct AgentsArgs {
     #[serde(default)]
     #[schemars(with = "Option<SchemaObject>")]
     pub report: Option<DecodeProblemReport>,
-    /// Board preset name for `rehost`.
+    /// Board preset name for `rehost` (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
     #[serde(default)]
+    #[schemars(with = "Option<SysBoardPreset>")]
     pub board: Option<String>,
     /// Rehost configuration overrides.
     #[serde(default)]
@@ -617,6 +628,12 @@ pub struct AgentsArgs {
     #[serde(default)]
     #[schemars(with = "Option<SchemaObject>")]
     pub probe: Option<SpecSynthProbe>,
+    /// When `true` on `spec_synth`, install and persist the validated `SpecModel` as the active ISA.
+    #[serde(default)]
+    pub apply: Option<bool>,
+    /// When `true` on `rehost`, emit a deterministic `cit-lua` + `.slaspec` bring-up skeleton.
+    #[serde(default)]
+    pub export_skeleton: Option<bool>,
     /// Execute `.init_array` overlay in `deobf_dyn`.
     #[serde(default)]
     pub run_init_array: Option<bool>,

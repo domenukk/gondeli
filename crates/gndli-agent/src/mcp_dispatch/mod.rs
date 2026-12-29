@@ -22,7 +22,7 @@ use crate::mcp_mut::{
     handle_batch_mutate, handle_mutate_v2, handle_set_comment, handle_set_prototype,
     handle_set_symbol, handle_set_type,
 };
-use crate::mcp_patch::{PatchToolArgs, format_patch_deser_error, handle_patch_tool};
+use crate::mcp_patch::{PatchToolArgs, handle_patch_tool};
 use crate::mcp_tools::{
     tool_cwe_scan, tool_decompile, tool_list_functions, tool_list_segments, tool_list_strings,
     tool_list_symbols, tool_load_binary, tool_read_bytes, tool_run_gndql, tool_source_overlay,
@@ -330,8 +330,7 @@ pub(crate) fn dispatch_named_tool_typed(
             return enc(handle_world_tool(ws, &args, ctx.sandbox), ctx);
         }
         "patch" => {
-            let args: PatchToolArgs =
-                serde_json::from_str(raw_json).map_err(|err| format_patch_deser_error(&err))?;
+            let args: PatchToolArgs = parse_args(raw_json)?;
             return enc(handle_patch_tool(ws, &args, ctx.sandbox), ctx);
         }
         "diff" => {

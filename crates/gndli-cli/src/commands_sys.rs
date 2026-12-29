@@ -33,7 +33,7 @@ use crate::fs_safe::create_dir_private;
 use crate::gdb_source::{
     build_gdb_monitor_handler, emit_gdb_source_sidecars, sys_board_default_load,
 };
-use crate::obs::{EmuObservabilityFlags, emit_gdb_bound};
+use crate::obs::{EmuObservabilityFlags, ObsSupport, emit_gdb_bound};
 use crate::web_srv::{DEFAULT_STATIC_DIR, WebConfig, WebHandle, WebServer};
 use crate::workbench_ws::{
     MAX_SERIAL_FRAME_BYTES, MAX_WORKBENCH_FRAME_BYTES, WorkbenchHub, WorkbenchPointerKind,
@@ -43,66 +43,12 @@ static SYS_WS_SEQ: AtomicU64 = AtomicU64::new(0);
 const IDLE_WFI_SLEEP: Duration = Duration::from_millis(2);
 
 fn reject_unsupported_sys_obs(obs: &EmuObservabilityFlags, has_gdb: bool) -> Result<(), CliError> {
-    let mut bad: Vec<&'static str> = Vec::new();
-    if obs.strace.is_some() {
-        bad.push("--strace");
-    }
-    if obs.trace_blocks {
-        bad.push("--trace-blocks");
-    }
-    if obs.dump_blocks {
-        bad.push("--dump-blocks");
-    }
-    if obs.ltrace {
-        bad.push("--ltrace");
-    }
-    if obs.frontiers {
-        bad.push("--frontiers");
-    }
-    if obs.jit_debug {
-        bad.push("--jit-debug");
-    } else if obs.jit_stats {
-        bad.push("--jit-stats");
-    }
-    if obs.record_ttd || (has_gdb && obs.record_ttd_explicit_false) {
-        bad.push("--record-ttd");
-    }
-    if obs.taint {
-        bad.push("--taint");
-    }
-    if !obs.taint_regs.is_empty() {
-        bad.push("--taint-reg");
-    }
-    if !obs.taint_sink_regs.is_empty() {
-        bad.push("--taint-sink-reg");
-    }
-    if obs.sanitize.is_some() {
-        bad.push("--sanitize");
-    }
-    if obs.alloc_mode.is_some() {
-        bad.push("--alloc-mode");
-    }
-    if obs.deep_alloc_detect {
-        bad.push("--deep-alloc-detect");
-    }
-    if !obs.alloc_fns.is_empty() {
-        bad.push("--alloc-fn");
-    }
-    if obs.ubsan_align {
-        bad.push("--ubsan-align");
-    }
-    if obs.ubsan_trap {
-        bad.push("--ubsan-trap");
-    }
-    if obs.drcov.is_some() {
-        bad.push("--drcov");
-    }
-    if !bad.is_empty() {
-        return Err(CliError::usage(format!(
-            "option(s) {} are not supported by `gndli sys` (refusing to ignore or emit a 0-BB trace; use `gndli emu` for user-mode observability)",
-            bad.join(", ")
-        )));
-    }
+    ObsSupport::SYS.validate(
+        obs,
+        "gndli sys",
+        has_gdb,
+        "refusing to ignore or emit a 0-BB trace; use `gndli emu` for user-mode observability",
+    )?;
     if let Some(ref atk) = obs.attack
         && !matches!(
             atk.as_str(),
@@ -376,9 +322,7 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
             "sandbox violation: --workbench-ws is forbidden in --secure mode",
         ));
     }
-    if args.obs.drcov.is_some() {
-        args.sandbox.check_host_write("--drcov")?;
-    }
+    args.obs.check_sandbox(args.sandbox)?;
     if args.gdb_source.is_some() {
         args.decompile_policy.check("gdb-source")?;
         args.sandbox.check_host_write("--gdb-source")?;

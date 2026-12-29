@@ -20,6 +20,7 @@ use crate::args::{
 use crate::commands::read_regular_file_bounded_checked;
 use crate::error::CliError;
 use crate::fs_safe::write_file_atomic_no_symlink;
+use crate::obs::ObsSupport;
 use crate::web_srv::DEFAULT_STATIC_DIR;
 use crate::world_srv::{WORLD_TOKEN_ENV, WorldServer, WorldServerConfig};
 
@@ -88,6 +89,13 @@ fn cmd_world_run<W: Write>(args: &WorldRunArgs, out: &mut W) -> Result<(), CliEr
     if args.save_snapshot.is_some() {
         args.sandbox.check_host_write("--save-snapshot")?;
     }
+    args.obs.check_sandbox(args.sandbox)?;
+    ObsSupport::WORLD_RUN.validate(
+        &args.obs,
+        "gndli world run",
+        false,
+        "use `gndli emu` or `gndli sys` for observability and Lua scripting",
+    )?;
     let spec_text = read_spec_text(&args.spec, args.sandbox)?;
     let sleigh_dir = resolve_sleigh_dir_for(args.sleigh_dir.as_deref(), args.sandbox);
     let mut cache = WorldIsaCache::with_sandbox(sleigh_dir, args.cache_dir.clone(), args.sandbox);
@@ -276,7 +284,10 @@ fn resolve_world_token(cli_token: Option<&str>) -> Result<Option<String>, CliErr
     }
 }
 
-fn cmd_world_serve<W: Write>(args: &WorldServeArgs, out: &mut W) -> Result<(), CliError> {
+pub(crate) fn cmd_world_serve<W: Write>(
+    args: &WorldServeArgs,
+    out: &mut W,
+) -> Result<(), CliError> {
     if args.sandbox.is_secure() {
         return Err(CliError::runtime(
             "sandbox violation: gndli world serve is forbidden in --secure mode",

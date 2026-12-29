@@ -1,4 +1,4 @@
-//! Handlers for Gondeli v2-Apex `G22` CLI subcommands (`patch`, `asm`, `fuzz`, `serve`, `project`).
+//! Handlers for `fuzz`, `serve`, `project`, DrCov export, and CLI Lua gating.
 
 use std::fs;
 use std::io::Write;
@@ -22,12 +22,61 @@ use crate::drcov::{DrCovModule, blocks_from_ranges, write_drcov_v2};
 use crate::dto::CheckDocsOutput;
 use crate::error::CliError;
 use crate::fs_safe::write_file_atomic_no_symlink;
+use crate::obs::check_lua_sandbox_policy;
 
 fn write_json<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> Result<(), CliError> {
     serde_json::to_writer_pretty(&mut *out, value)?;
     writeln!(out)?;
     out.flush()?;
     Ok(())
+}
+
+/// Target metadata for writing a DrCov v2 coverage file.
+pub(crate) struct DrcovWriteSpec<'a> {
+    pub(crate) session: &'a ProjectSession,
+    pub(crate) binary: &'a Path,
+    pub(crate) report: &'a LoadReport,
+    pub(crate) load_bias: u64,
+    pub(crate) entry_override: Option<u64>,
+}
+
+/// Write a standard DrCov v2 coverage file from explicit executed address ranges.
+pub(crate) fn write_session_drcov_ranges(
+    spec: &DrcovWriteSpec<'_>,
+    ranges: &[(u64, u64)],
+    dest: &Path,
+) -> Result<usize, CliError> {
+    let view = spec.session.view()?;
+    let mut min_base = u64::MAX;
+    let mut max_end = 0u64;
+    for seg in view.segments() {
+        min_base = min_base.min(seg.range.start);
+        max_end = max_end.max(seg.range.end);
+    }
+    if min_base == u64::MAX {
+        min_base = spec.report.base_addr;
+        max_end = spec.report.base_addr.saturating_add(1);
+    }
+    let base = min_base.saturating_add(spec.load_bias);
+    let end = max_end.saturating_add(spec.load_bias);
+    let entry = spec.entry_override.unwrap_or_else(|| {
+        spec.report
+            .entry_points
+            .first()
+            .map_or(base, |a| a.offset.saturating_add(spec.load_bias))
+    });
+    let modules = vec![DrCovModule {
+        id: 0,
+        base,
+        end,
+        entry,
+        path: spec.binary.display().to_string(),
+    }];
+    let blocks = blocks_from_ranges(ranges, &modules);
+    let mut buf = Vec::new();
+    write_drcov_v2(&modules, &blocks, &mut buf)?;
+    write_file_atomic_no_symlink(dest, &buf)?;
+    Ok(blocks.len())
 }
 
 /// Write a standard DrCov v2 coverage file from `session`'s recorded trace ranges.
@@ -37,31 +86,18 @@ pub(crate) fn write_session_drcov(
     report: &LoadReport,
     dest: &Path,
 ) -> Result<usize, CliError> {
-    let view = session.view()?;
-    let mut min_base = u64::MAX;
-    let mut max_end = 0u64;
-    for seg in view.segments() {
-        min_base = min_base.min(seg.range.start);
-        max_end = max_end.max(seg.range.end);
-    }
-    if min_base == u64::MAX {
-        min_base = report.base_addr;
-        max_end = report.base_addr.saturating_add(1);
-    }
-    let entry = report.entry_points.first().map_or(min_base, |a| a.offset);
-    let modules = vec![DrCovModule {
-        id: 0,
-        base: min_base,
-        end: max_end,
-        entry,
-        path: binary.display().to_string(),
-    }];
     let ranges = session.executed_block_ranges()?;
-    let blocks = blocks_from_ranges(&ranges, &modules);
-    let mut buf = Vec::new();
-    write_drcov_v2(&modules, &blocks, &mut buf)?;
-    write_file_atomic_no_symlink(dest, &buf)?;
-    Ok(blocks.len())
+    write_session_drcov_ranges(
+        &DrcovWriteSpec {
+            session,
+            binary,
+            report,
+            load_bias: 0,
+            entry_override: None,
+        },
+        &ranges,
+        dest,
+    )
 }
 
 pub(crate) fn cmd_fuzz<W: Write, E: Write>(
@@ -132,6 +168,7 @@ pub(crate) fn cmd_serve<W: Write>(target: &ServeTarget, out: &mut W) -> Result<(
         ServeTarget::Mcp(args) => cmd_mcp(args, out),
         ServeTarget::Collab(args) => cmd_collab(args, out),
         ServeTarget::Web(args) => cmd_web(args, out),
+        ServeTarget::World(args) => crate::commands_world::cmd_world_serve(args, out),
         ServeTarget::Daemon(args) => crate::commands_w2::cmd_serve_daemon(args, out),
     }
 }
@@ -330,18 +367,7 @@ pub(crate) fn check_lua_cli_allowed(
     has_lua_dir: bool,
     sandbox: SandboxMode,
 ) -> Result<(), CliError> {
-    if sandbox.is_secure() && has_lua_dir {
-        return Err(CliError::runtime(
-            "sandbox violation: host filesystem access for Lua (--lua-dir) is forbidden in --secure mode; use --lua-memfs for an isolated in-memory filesystem",
-        ));
-    }
-    #[cfg(feature = "lua-jit")]
-    if sandbox.is_secure() {
-        let _checked = script;
-        return Err(CliError::runtime(
-            "sandbox violation: Lua JIT (--features lua-jit) is forbidden in --secure mode; rebuild with non-JIT `--features lua` to run sandboxed Lua in interpreter mode",
-        ));
-    }
+    check_lua_sandbox_policy(has_lua_dir, sandbox)?;
     #[cfg(not(feature = "lua"))]
     {
         Err(CliError::runtime(format!(
@@ -349,12 +375,7 @@ pub(crate) fn check_lua_cli_allowed(
             script.display()
         )))
     }
-    #[cfg(all(feature = "lua", not(feature = "lua-jit")))]
-    {
-        let _checked = script;
-        Ok(())
-    }
-    #[cfg(feature = "lua-jit")]
+    #[cfg(feature = "lua")]
     {
         let _checked = script;
         Ok(())

@@ -1,4 +1,4 @@
-//! Live `CodeInjector` probes backing `G19` attack modes (`RowhammerModel`, `WeakMemEngine`,
+//! Live `CodeInjector` probes backing hardware fault-tolerance and timing/speculation modes (`RowhammerModel`, `WeakMemEngine`,
 //! `DmaToctouDetector`, `StaleIotlbProbe`, `SpeculationSim`, and `CtTrace`).
 
 use std::collections::BTreeSet;
@@ -302,7 +302,7 @@ impl SpeculationState {
     }
 }
 
-/// Shared [`CodeInjector`] collecting live `G19` execution observations during `emu_run` or `sys_boot`.
+/// Shared [`CodeInjector`] collecting live hardware fault and timing observations during `emu_run` or `sys_boot`.
 pub(crate) enum EmuAttackProbe {
     Rowhammer(Arc<Mutex<RowhammerState>>),
     WeakMem(Arc<Mutex<WeakMemState>>),

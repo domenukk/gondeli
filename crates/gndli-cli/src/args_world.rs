@@ -8,9 +8,13 @@ use std::path::PathBuf;
 use gndli_agent::sandbox::parse_strict_bool;
 use gndli_agent::{DecompilePolicy, SandboxMode};
 
-use crate::args::{CliCommand, parse_u64, reject_extra, split_flag, take_positional, take_val};
+use crate::args::{
+    CliCommand, EmuObservabilityFlags, parse_u64, reject_extra, split_flag, take_positional,
+    take_val,
+};
 use crate::args_sub::GlobalPolicy;
 use crate::error::CliError;
+use crate::obs::try_parse_obs_flag;
 
 /// Default execution quantum count for `gndli world run`.
 pub const DEFAULT_WORLD_QUANTA: u64 = 10;
@@ -22,7 +26,9 @@ pub const DEFAULT_WORLD_BIND: &str = "127.0.0.1:8090";
 pub const WORLD_USAGE: &str = concat!(
     "Usage: gndli world <run|status|inspect-snapshot|serve> [ARGS...]\n",
     "  run <spec.toml|json> [--quanta N] [--save-snapshot PATH] [--load-snapshot PATH]\n",
-    "      [--sleigh-dir DIR | --isa-dir DIR] [--cache-dir DIR | --cache DIR] [--secure] [--json]\n",
+    "      [--sleigh-dir DIR | --isa-dir DIR] [--cache-dir DIR | --cache DIR]\n",
+    "      [OBSERVABILITY/LUA FLAGS] [--secure] [--json]\n",
+    "      (shared observability/Lua flags parse uniformly; unsupported flags fail closed with exit 2)\n",
     "  status <spec.toml|json> [--sleigh-dir DIR | --isa-dir DIR] [--cache-dir DIR | --cache DIR] [--secure] [--json]\n",
     "  inspect-snapshot <path> [--secure] [--json]\n",
     "  serve <spec.toml|json> [--bind 127.0.0.1:8090] [--allow-non-loopback]\n",
@@ -35,7 +41,7 @@ pub const WORLD_USAGE: &str = concat!(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldCommand {
     /// Load a world specification, optionally restore/save a snapshot, and execute quanta.
-    Run(WorldRunArgs),
+    Run(Box<WorldRunArgs>),
     /// Load a world specification and emit its initial [`gndli_agent::gndli_system::WorldStatus`].
     Status(WorldStatusArgs),
     /// Validate a serialized `WorldSnapshot` file and print summary metadata.
@@ -59,6 +65,8 @@ pub struct WorldRunArgs {
     pub sleigh_dir: Option<PathBuf>,
     /// Optional `.gisa` cache directory (`--cache-dir` or `--cache`).
     pub cache_dir: Option<PathBuf>,
+    /// Shared observability and Lua scripting flags (unsupported combinations fail closed).
+    pub obs: EmuObservabilityFlags,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
@@ -131,7 +139,7 @@ pub(crate) fn parse_world(
         ));
     };
     let sub = match first.as_str() {
-        "run" => WorldCommand::Run(parse_world_run(tail, json, policy)?),
+        "run" => WorldCommand::Run(Box::new(parse_world_run(tail, json, policy)?)),
         "status" => WorldCommand::Status(parse_world_status(tail, json, policy)?),
         "inspect-snapshot" => {
             WorldCommand::InspectSnapshot(parse_world_inspect_snapshot(tail, json, policy)?)
@@ -156,6 +164,7 @@ fn parse_world_run(
     let mut load_snapshot = None;
     let mut sleigh_dir = None;
     let mut cache_dir = None;
+    let mut obs = EmuObservabilityFlags::default();
     let mut pos = Vec::new();
     let mut literal = false;
     let mut iter = rest.iter();
@@ -183,15 +192,18 @@ fn parse_world_run(
                 "--json" => json = true,
                 _ if policy.try_parse_flag(flag, inline)? => {}
                 _ => {
-                    return Err(CliError::usage(format!(
-                        "unknown option `{flag}` for world run"
-                    )));
+                    if !try_parse_obs_flag(&mut obs, flag, inline, &mut iter)? {
+                        return Err(CliError::usage(format!(
+                            "unknown option `{flag}` for world run"
+                        )));
+                    }
                 }
             }
         } else {
             pos.push(arg.clone());
         }
     }
+    obs.validate_lua_flags()?;
     let mut it = pos.into_iter();
     let spec = PathBuf::from(take_positional(&mut it, "spec")?);
     reject_extra(&mut it)?;
@@ -202,6 +214,7 @@ fn parse_world_run(
         load_snapshot,
         sleigh_dir,
         cache_dir,
+        obs,
         json,
         sandbox: policy.sandbox,
     })
@@ -292,7 +305,7 @@ fn parse_world_inspect_snapshot(
     })
 }
 
-fn parse_world_serve(
+pub(crate) fn parse_world_serve(
     rest: &[String],
     mut json: bool,
     mut policy: GlobalPolicy,

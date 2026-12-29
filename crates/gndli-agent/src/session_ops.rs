@@ -819,7 +819,7 @@ impl ProjectSession {
         Ok(serde_json::to_value(self.world_run_dto(nodes, quanta)?)?)
     }
 
-    /// Boot one of the clean-room full-system board presets.
+    /// Boot one of the full-system board presets.
     pub fn sys_boot(&self, req: SysBootRequest) -> Result<SysBootSummary, AgentError> {
         let mut inner = self.lock()?;
         run_sys_boot(&mut inner, req)

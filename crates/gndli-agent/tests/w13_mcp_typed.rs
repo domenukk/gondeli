@@ -234,7 +234,7 @@ fn mcp_prompts_resources_effects_and_async_stdio() {
     assert_eq!(reg.len(), 16);
     assert_eq!(
         build_prompt_registry(OutputSanitization::SanitizeTokens).len(),
-        2
+        4
     );
     assert_eq!(
         build_resource_registry(OutputSanitization::SanitizeTokens).len(),
@@ -243,7 +243,7 @@ fn mcp_prompts_resources_effects_and_async_stdio() {
 
     let mut srv = McpServer::with_session(Arc::clone(&sess)).with_profile(McpProfile::V2Compact);
 
-    // `prompts/list` & `prompts/get` (`binary_triage`, `vuln_audit`).
+    // `prompts/list` & `prompts/get` (`binary_triage`, `vuln_audit`, `firmware_bringup`, `dynamic_bug_hunt`).
     let plist = call_rpc(&mut srv, 1, "prompts/list", json!({}));
     let pnames: BTreeSet<&str> = plist["result"]["prompts"]
         .as_array()
@@ -251,7 +251,15 @@ fn mcp_prompts_resources_effects_and_async_stdio() {
         .iter()
         .filter_map(|p| p["name"].as_str())
         .collect();
-    assert_eq!(pnames, BTreeSet::from(["binary_triage", "vuln_audit"]));
+    assert_eq!(
+        pnames,
+        BTreeSet::from([
+            "binary_triage",
+            "dynamic_bug_hunt",
+            "firmware_bringup",
+            "vuln_audit",
+        ])
+    );
 
     let triage = call_rpc(
         &mut srv,
@@ -466,9 +474,10 @@ fn live_session_policy_and_sandbox_meet_and_secure_overrides_and_lua_fuel() {
         json!({"action": "caves", "path": "/tmp/nope"}),
     );
     assert!(
-        err && patch_bad["error"]
-            .as_str()
-            .is_some_and(|m| m.contains("read-only")),
+        err && patch_bad["code"] == "invalid_argument"
+            && patch_bad["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown field `path`")),
         "{patch_bad}"
     );
 }

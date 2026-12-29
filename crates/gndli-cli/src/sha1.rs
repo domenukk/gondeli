@@ -1,4 +1,4 @@
-//! Clean-room RFC 3174 SHA-1 and RFC 4648 Base64 helpers.
+//! Pure-Rust RFC 3174 SHA-1 and RFC 4648 Base64 helpers.
 //!
 //! Strictly scoped to computing the RFC 6455 `Sec-WebSocket-Accept` handshake
 //! response header without adding an external dependency. Do not use SHA-1 for

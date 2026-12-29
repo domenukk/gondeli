@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Clean-room `G19` attack-mode wiring backed strictly by `gndli-system` deterministic engines
+//! Hardware fault-tolerance and timing/speculation verification wiring backed strictly by `gndli-system` deterministic engines
 //! (`RowhammerModel`, `WeakMemEngine`, `CtVerify`, `SnapshotGlitchSweep`, `DmaToctouDetector`,
 //! `StaleIotlbProbe`, `SpeculationSim`, and `RevizorMrt`).
 
@@ -45,7 +45,7 @@ const DEFAULT_GLITCH_TAIL_INSNS: u64 = 64;
 /// Maximum formatted Rowhammer flip or hit records returned in `AttackReportDto`.
 pub(super) const MAX_REPORTED_FLIPS: usize = 64;
 
-/// Supported `G19` attack modes backed by real execution engines in `emu_run`.
+/// Supported hardware fault-tolerance and timing/speculation modes backed by execution engines in `emu_run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmuAttackMode {
     Rowhammer,
@@ -115,7 +115,7 @@ impl EmuAttackMode {
     }
 }
 
-/// Supported `G19` attack modes backed by real execution engines in `sys_boot`.
+/// Supported hardware fault-tolerance and timing/speculation modes backed by execution engines in `sys_boot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SysAttackMode {
     Glitch,
@@ -430,7 +430,7 @@ pub(crate) fn run_emu_glitch_sweep(
     }
 }
 
-/// Execute the post-run `G19` attack phase for `emu_run`.
+/// Execute the post-run hardware fault-tolerance and timing/speculation phase for `emu_run`.
 pub(crate) fn finish_emu_attack(
     inner: &mut crate::session::SessionInner,
     prepared: &crate::session_emu::PreparedEmuRun,
@@ -528,7 +528,7 @@ pub(crate) fn finish_emu_attack(
     Ok(Some(report?))
 }
 
-/// Attach a `G19` [`gndli_emu::CodeInjector`] probe onto `ChipId(0)` (and peer DMA writer probes
+/// Attach a hardware fault/timing [`gndli_emu::CodeInjector`] probe onto `ChipId(0)` (and peer DMA writer probes
 /// on secondary chips when applicable) prior to `machine.run_quanta`.
 pub(crate) fn install_sys_attack_probe(
     attack_mode: Option<SysAttackMode>,
@@ -601,7 +601,7 @@ fn primary_secret_reg_for_board(board: &str) -> &'static str {
     }
 }
 
-/// Complete the `G19` attack phase for `sys_boot` (detaching any `ChipId(0)` probe cleanly).
+/// Complete the hardware fault-tolerance and timing/speculation phase for `sys_boot` (detaching any `ChipId(0)` probe cleanly).
 pub(crate) fn run_sys_attack_if_enabled(
     attack_mode: Option<SysAttackMode>,
     probe: Option<&EmuAttackProbe>,

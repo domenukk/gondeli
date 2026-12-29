@@ -474,7 +474,7 @@ pub enum SourceResolveDto {
 }
 
 impl ProjectSession {
-    /// Resolve a `G30` source selector (`@file:line` or `@Struct.field`) against the active
+    /// Resolve a source selector (`@file:line` or `@Struct.field`) against the active
     /// `ProgramDb`, returning a strongly-typed [`SourceResolveDto`].
     pub fn resolve_source_selector_dto(
         &self,
@@ -593,7 +593,7 @@ impl ProjectSession {
         )))
     }
 
-    /// Resolve a `G30` source selector (`@file:line` or `@Struct.field`) against the active
+    /// Resolve a source selector (`@file:line` or `@Struct.field`) against the active
     /// `ProgramDb` (`dwarf.line` annotations + `TypeStore`), respecting `exclude_roles`.
     // HYGIENE: compat wrapper removed in w13-mcp-typed
     pub fn resolve_source_selector(

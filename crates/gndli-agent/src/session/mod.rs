@@ -27,7 +27,7 @@ use gndli_lift::PackedShardCache;
 use gndli_lift::{CfgEdgeKind, LiftCache, LiftedFunction, Lifter, LruLiftCache, lift_function};
 use gndli_loader::{LoadOptions, LoadReport, load_bytes};
 use gndli_query::{FactStore, Finding, SourceMountRegistry, extract_facts_with_isa};
-use gndli_sleigh::{CompileConfig, CompiledIsa};
+use gndli_sleigh::{CompileConfig, CompiledIsa, SpecModel};
 use gndli_system::Machine;
 // HYGIENE: compat wrapper removed in w13-mcp-typed
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub(crate) use loader::{
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use loader::{resolve_or_autofetch_xdg_specs_for_lang, try_load_language_from_dir};
 
-use crate::agents::{ClaimGuard, WavefrontScheduler};
+use crate::agents::{ClaimGuard, SpecSynthAgent, SpecSynthProbe, WavefrontScheduler};
 use crate::codec::format_hex_addr;
 use crate::error::AgentError;
 use crate::sandbox::SandboxMode;
@@ -86,6 +86,7 @@ pub(crate) struct SessionInner {
     pub(crate) db: Option<ProgramDb>,
     pub(crate) load_report: Option<LoadReport>,
     pub(crate) isa: Option<Arc<CompiledIsa>>,
+    pub(crate) active_spec_model: Option<SpecModel>,
     pub(crate) isa_cache: gndli_core::FastMap<String, Arc<CompiledIsa>>,
     pub(crate) sleigh_dir: Option<PathBuf>,
     pub(crate) cache_dir: Option<PathBuf>,
@@ -130,6 +131,7 @@ impl SessionInner {
             db: None,
             load_report: None,
             isa: None,
+            active_spec_model: None,
             isa_cache: gndli_core::new_fast_map(),
             sleigh_dir,
             cache_dir,
@@ -555,7 +557,7 @@ impl SessionInner {
     }
 }
 
-/// Thread-safe, transactional reverse-engineering session wrapping `ProgramDb`, caches,
+/// Thread-safe, transactional binary analysis session wrapping `ProgramDb`, caches,
 /// decompiler, emulator/TTD, system machine, and wavefront claims.
 pub struct ProjectSession {
     inner: Mutex<SessionInner>,
@@ -665,6 +667,7 @@ impl ProjectSession {
         inner.raw_image_bytes = None;
         inner.load_options = None;
         inner.isa = None;
+        inner.active_spec_model = None;
         Ok(rev)
     }
 
@@ -729,6 +732,7 @@ impl ProjectSession {
         inner.raw_image_bytes = Some(bytes.to_vec());
         inner.load_options = Some(options.clone());
         inner.isa = None;
+        inner.active_spec_model = None;
 
         let mut isa_loaded = false;
         let mut isa_note = None;
@@ -790,6 +794,7 @@ impl ProjectSession {
             .isa_cache
             .insert(format!("{lid}::default"), Arc::clone(&isa));
         inner.isa = Some(Arc::clone(&isa));
+        inner.active_spec_model = None;
         inner.clear_project_caches();
         Ok(isa)
     }
@@ -821,8 +826,71 @@ impl ProjectSession {
             .isa_cache
             .insert(format!("{lid}::default"), Arc::clone(&isa));
         inner.isa = Some(Arc::clone(&isa));
+        inner.active_spec_model = None;
         inner.clear_project_caches();
         Ok(isa)
+    }
+
+    /// Compile an already-validated [`SpecModel`], install it as the active ISA, and persist it
+    /// for incremental [`gndli_core::SpecFixupKind::PatchConstructor`] fixups.
+    pub(crate) fn install_validated_spec_model(
+        &self,
+        model: SpecModel,
+    ) -> Result<Arc<CompiledIsa>, AgentError> {
+        let slaspec = model.render();
+        if crate::spec_synth::contains_sleigh_include(&slaspec) {
+            return Err(AgentError::InvalidArgument(
+                "SpecModel may not contain `@include` directives".to_string(),
+            ));
+        }
+        let mut inner = self.lock()?;
+        let cfg = crate::fixup::preserved_compile_config(
+            &inner,
+            Some(model.name.as_str()),
+            Some(model.endian),
+            true,
+        );
+        let isa = Arc::new(CompiledIsa::from_slaspec_str(&model.name, &slaspec, cfg)?);
+        let lid = isa.info().language_id.clone();
+        let _prev1 = inner.isa_cache.insert(lid.clone(), Arc::clone(&isa));
+        let _prev2 = inner
+            .isa_cache
+            .insert(format!("{lid}::default"), Arc::clone(&isa));
+        inner.isa = Some(Arc::clone(&isa));
+        inner.active_spec_model = Some(model);
+        inner.clear_project_caches();
+        Ok(isa)
+    }
+
+    // PUBLIC-SDK: validate, compile, and persist a declarative SpecModel as the active session ISA.
+    /// Validate `model` through [`SpecSynthAgent::validate_spec_model`], compile and attach it as
+    /// the active session ISA, and persist it for incremental single-constructor fixups.
+    pub fn load_with_spec_model(
+        &self,
+        model: SpecModel,
+        probe: Option<&SpecSynthProbe>,
+    ) -> Result<Arc<CompiledIsa>, AgentError> {
+        if let Some(p) = probe {
+            let report = SpecSynthAgent::validate_spec_model(&model, p);
+            if !report.passed {
+                let detail = report
+                    .rungs
+                    .iter()
+                    .find(|r| !r.passed)
+                    .map_or_else(|| "validation failed".to_string(), |r| r.detail.clone());
+                return Err(AgentError::InvalidArgument(format!(
+                    "SpecSynthAgent rejected model at rung {:?}: {detail}",
+                    report.failed_rung
+                )));
+            }
+        }
+        self.install_validated_spec_model(model)
+    }
+
+    // PUBLIC-SDK: inspect the persisted synthesized SpecModel backing incremental fixups.
+    /// Return a clone of the active persisted [`SpecModel`], if any.
+    pub fn active_spec_model(&self) -> Result<Option<SpecModel>, AgentError> {
+        Ok(self.lock()?.active_spec_model.clone())
     }
 
     /// Return a cheap immutable [`ProgramView`] pinned to the current committed revision.

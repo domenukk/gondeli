@@ -62,8 +62,8 @@ pub use disasm::{
 };
 pub use error::SleighError;
 pub use hash::{
-    CtorSemanticDiff, CtorSemanticHash, combine_ctor_semantic_hashes, diff_ctor_semantic_hashes,
-    hash_spec_model_constructors,
+    CtorKey, CtorSemanticDiff, CtorSemanticHash, combine_ctor_semantic_hashes,
+    diff_ctor_semantic_hashes, hash_spec_model_constructors,
 };
 pub use isa::{CompileConfig, CompiledIsa, IsaInfo};
 pub use meta_xml::{parse_cspec, parse_ldefs, parse_pspec};

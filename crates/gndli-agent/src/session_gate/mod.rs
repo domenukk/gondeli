@@ -341,7 +341,7 @@ impl ProjectSession {
         )?)
     }
 
-    /// Extended `G30` `SourceMount` audit returning a strongly-typed [`AuditSourcesExtDto`].
+    /// Extended `SourceMount` audit returning a strongly-typed [`AuditSourcesExtDto`].
     pub fn audit_sources_ext_dto(
         &self,
         r8_mapping_path: Option<&Path>,
@@ -414,7 +414,7 @@ impl ProjectSession {
         })
     }
 
-    /// Extended `G30` `SourceMount` audit supporting R8/ProGuard mappings, `ConfigFlagInferrer`,
+    /// Extended `SourceMount` audit supporting R8/ProGuard mappings, `ConfigFlagInferrer`,
     /// `audit_miscompile`, and `audit_supply_chain`.
     // HYGIENE: compat wrapper removed in w13-mcp-typed
     pub fn audit_sources_ext(

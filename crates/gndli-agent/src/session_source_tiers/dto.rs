@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Typed request/response DTOs for scoped `G30` source audits (`--scope binary|source|both`)
+//! Typed request/response DTOs for scoped source audits (`--scope binary|source|both`)
 //! with Tier-A debug-info ingestion, opt-in Tier-B hermetic builds, source-to-binary alignment,
 //! struct layout drift checks, and JNI native linking.
 

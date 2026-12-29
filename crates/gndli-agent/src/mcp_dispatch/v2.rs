@@ -36,7 +36,10 @@ use crate::mcp_v2_args::{
     ExportAction, ExportArgs, InspectAction, InspectArgs, QueryAction, QueryArgs, SysAction,
     SysArgs, VerifyAction, VerifyArgs,
 };
-use crate::mcp_v2_ext::{handle_query_extra, handle_query_symbex_snapshot, handle_sarif_export};
+use crate::mcp_v2_ext::{
+    handle_query_crypto_scan, handle_query_extra, handle_query_rop, handle_query_symbex_snapshot,
+    handle_sarif_export,
+};
 use crate::rehost::{RehostBoardRequest, RehostConfig};
 use crate::session::AgentWorkspace;
 use crate::session_ir::IrOutputMode;
@@ -282,6 +285,8 @@ pub(super) fn dispatch_query_v2(
             };
             enc(sess.extract_cpg_slice(&req), ctx)
         }
+        QueryAction::Rop => enc(handle_query_rop(&sess, &args), ctx),
+        QueryAction::CryptoScan => enc(handle_query_crypto_scan(&sess, &args), ctx),
     }
 }
 
@@ -481,6 +486,10 @@ pub(super) fn dispatch_sys_v2(
                         num_cpus: args.num_cpus,
                         exec_mode: args.exec_mode,
                         chip_id: args.chip_id,
+                        kasan: args.kasan,
+                        kmsan: args.kmsan,
+                        ktsan: args.ktsan,
+                        kmemleak: args.kmemleak,
                         budget: args.budget,
                     },
                     ctx.sandbox,
@@ -579,14 +588,15 @@ pub(super) fn dispatch_agents_v2(
             let model = args.model.ok_or_else(|| {
                 AgentError::InvalidArgument("missing required `model`".to_string())
             })?;
-            enc(
-                tool_spec_synth(&SpecSynthValidateArgs {
-                    model,
-                    probe: args.probe,
-                    budget: args.budget,
-                }),
-                ctx,
-            )
+            let report = tool_spec_synth(&SpecSynthValidateArgs {
+                model: model.clone(),
+                probe: args.probe,
+                budget: args.budget,
+            })?;
+            if args.apply.unwrap_or(false) && report.passed {
+                let _isa = sess.install_validated_spec_model(model)?;
+            }
+            enc(Ok(report), ctx)
         }
         AgentsAction::DeobfProbe => {
             let func = args.func.ok_or_else(|| {
@@ -706,6 +716,9 @@ pub(super) fn dispatch_agents_v2(
             }
             if let Some(ub) = args.uart_base {
                 config.uart_base = Some(ub.parse_u64()?);
+            }
+            if let Some(es) = args.export_skeleton {
+                config.export_skeleton = es;
             }
             let req = RehostBoardRequest {
                 board,

@@ -1,4 +1,4 @@
-//! Clean-room 6-rung validation ladder for declarative [`SpecModel`] ISA specifications.
+//! Deterministic 6-rung validation ladder for declarative [`SpecModel`] ISA specifications.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -323,7 +323,7 @@ pub struct SpecRungResult {
     pub oracle_status: Option<SpecOracleStatus>,
 }
 
-/// Aggregate result of the clean-room 6-rung [`SpecModel`] validation ladder.
+/// Aggregate result of the 6-rung [`SpecModel`] validation ladder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecValidationReport {
     /// `true` iff all 6 rungs passed without errors.
@@ -352,7 +352,7 @@ pub struct SpecValidationReport {
     pub oracle_tiers: OracleTierReport,
 }
 
-/// Clean-room 6-rung validator for declarative [`SpecModel`] specifications.
+/// Deterministic 6-rung validator for declarative [`SpecModel`] specifications.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpecSynthAgent;
 

@@ -16,7 +16,7 @@ use crate::cache::{
 };
 use crate::context::{ContextFieldDef, ContextState, default_context_from_fields, noflow_mask};
 use crate::error::SleighError;
-use crate::hash::{CtorSemanticHash, combine_ctor_semantic_hashes};
+use crate::hash::{CtorKey, CtorSemanticHash, combine_ctor_semantic_hashes};
 use crate::hot_isa::HotIsaDecoder;
 use crate::model::{
     CallingConvSpec, CompilerSpec, DecodedInst, PcodeOp, ProcessorSpec, RegisterMap, SpaceDef,
@@ -793,6 +793,25 @@ impl CompiledIsa {
     #[must_use]
     pub fn ctor_semantic_hashes(&self) -> BTreeMap<(u32, u32), CtorSemanticHash> {
         self.backend.ctor_semantic_hashes()
+    }
+
+    /// Returns the ordered [`CtorKey`]s matched while decoding one instruction (bypassing `hot_isa`),
+    /// or `None` when the backend does not expose constructor keys or decoding fails.
+    #[must_use]
+    pub fn matched_constructors(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Option<Vec<CtorKey>> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let slice = match self.meta.info.arch {
+            ArchId::X86 | ArchId::X86_64 if bytes.len() > 15 => &bytes[..15],
+            _ => bytes,
+        };
+        self.backend.matched_constructors(addr, slice, ctx)
     }
 
     /// Computes a single 256-bit semantic digest across all constructors (ignoring display pieces).

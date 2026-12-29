@@ -154,6 +154,7 @@ pub(crate) fn run_emu_with_lua_inner(
 
     let mut stopped_by_hook = None;
     let mut sanitizer_trap: Option<String> = None;
+    let mut decode_problem_id: Option<u64> = None;
     let exit_label = if let Some(ref mut registry) = hooks {
         let emu = guard.inner.emu.as_mut().ok_or(AgentError::NoEmulator)?;
         let hook_outcome = if route_jit {
@@ -173,6 +174,8 @@ pub(crate) fn run_emu_with_lua_inner(
                 if matches!(&exit, gndli_emu::EmuExit::SanitizerTrap { .. }) {
                     sanitizer_trap = Some(exit.to_string());
                 }
+                decode_problem_id =
+                    crate::fixup::record_emu_exit_problem(guard.inner, &exit, "emu");
                 exit.to_string()
             }
             HookRunOutcome::StoppedByHook { hook, addr } => {
@@ -193,12 +196,14 @@ pub(crate) fn run_emu_with_lua_inner(
         if matches!(&exit, gndli_emu::EmuExit::SanitizerTrap { .. }) {
             sanitizer_trap = Some(exit.to_string());
         }
+        decode_problem_id = crate::fixup::record_emu_exit_problem(guard.inner, &exit, "emu");
         exit.to_string()
     } else if req.record_ttd {
         let exit = run_emu_ttd(guard.inner, prepared.max_insns)?;
         if matches!(&exit, gndli_emu::EmuExit::SanitizerTrap { .. }) {
             sanitizer_trap = Some(exit.to_string());
         }
+        decode_problem_id = crate::fixup::record_emu_exit_problem(guard.inner, &exit, "emu");
         exit.to_string()
     } else {
         let emu = guard.inner.emu.as_mut().ok_or(AgentError::NoEmulator)?;
@@ -206,6 +211,7 @@ pub(crate) fn run_emu_with_lua_inner(
         if matches!(&exit, gndli_emu::EmuExit::SanitizerTrap { .. }) {
             sanitizer_trap = Some(exit.to_string());
         }
+        decode_problem_id = crate::fixup::record_emu_exit_problem(guard.inner, &exit, "emu");
         exit.to_string()
     };
 
@@ -222,6 +228,7 @@ pub(crate) fn run_emu_with_lua_inner(
             alloc_hooks_installed: prepared.alloc_hooks_installed,
             user_sanitizer: prepared.user_sanitizer.as_ref(),
             attack_report: None,
+            decode_problem_id,
         },
     )?;
     summary.attack_report = match finish_emu_attack(guard.inner, &prepared, &req, &exit_label)? {

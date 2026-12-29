@@ -914,3 +914,61 @@ pub struct ApiHashResponse {
     /// Resolved API symbol matches.
     pub matches: Vec<&'static str>,
 }
+
+/// Single control-flow tail sequence item inside [`RopScanResponse`].
+#[derive(Clone, Debug, Serialize)]
+pub struct RopGadgetItemDto {
+    /// Hex virtual address of the gadget start.
+    pub addr: String,
+    /// Terminator classification (`rop`, `jop`, or `syscall`).
+    pub kind: gndli_loader::GadgetKind,
+    /// Short mnemonic for the terminating tail instruction.
+    pub tail_mnemonic: String,
+    /// Lowercase hex encoding of the gadget bytes.
+    pub bytes_hex: String,
+    /// Byte offset inside the gadget where the terminating tail begins.
+    pub tail_offset: usize,
+    /// Lightweight human-readable summary of prefix + tail bytes.
+    pub disassembly_hint: String,
+}
+
+/// Response for `query(action="rop")`.
+#[derive(Clone, Debug, Serialize)]
+pub struct RopScanResponse {
+    /// Canonical scanned architecture name (`x86_64`, `aarch64`, `riscv32`, or `riscv64`).
+    pub arch: &'static str,
+    /// Whether scanning was restricted to `EXECUTE` segments.
+    pub executable_only: bool,
+    /// Prefix byte window scanned ahead of each tail instruction.
+    pub max_prefix_bytes: usize,
+    /// Number of gadgets returned.
+    pub count: usize,
+    /// Discovered gadgets in deterministic order.
+    pub gadgets: Vec<RopGadgetItemDto>,
+}
+
+/// Single cryptographic constant signature match inside [`CryptoScanResponse`].
+#[derive(Clone, Debug, Serialize)]
+pub struct CryptoHitItemDto {
+    /// Hex virtual address of the matched constant.
+    pub addr: String,
+    /// Matched cryptographic primitive.
+    pub algo: gndli_loader::CryptoAlgo,
+    /// Human-readable constant label.
+    pub name: String,
+    /// Matched byte order (`little` or `big`).
+    pub endian: String,
+    /// Matched signature byte length.
+    pub len: usize,
+}
+
+/// Response for `query(action="crypto_scan")`.
+#[derive(Clone, Debug, Serialize)]
+pub struct CryptoScanResponse {
+    /// Whether scanning was restricted to `EXECUTE` segments.
+    pub executable_only: bool,
+    /// Number of constant signatures matched.
+    pub count: usize,
+    /// Matched cryptographic constants in deterministic order.
+    pub hits: Vec<CryptoHitItemDto>,
+}

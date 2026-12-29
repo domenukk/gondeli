@@ -7,7 +7,7 @@ use gndli_core::{Address, AddressSpaceId};
 
 use crate::context::{ContextFieldDef, ContextState};
 use crate::error::SleighError;
-use crate::hash::CtorSemanticHash;
+use crate::hash::{CtorKey, CtorSemanticHash};
 use crate::isa::IsaInfo;
 use crate::model::{DecodedInst, PcodeInst, RegisterDef, SpaceDef};
 use crate::sla_v4::CompiledSleighTables;
@@ -97,6 +97,18 @@ pub(crate) trait SleighBackend: Send + Sync {
     /// Per-constructor semantic BLAKE3 hashes keyed by `(table_id, ctor_idx)`.
     fn ctor_semantic_hashes(&self) -> BTreeMap<(u32, u32), CtorSemanticHash> {
         BTreeMap::new()
+    }
+
+    /// Returns the ordered list of constructors matched while decoding one instruction at `addr`
+    /// (root first, then operand subtables and any delay slots), or `None` if unsupported or
+    /// decoding fails.
+    fn matched_constructors(
+        &self,
+        _addr: Address,
+        _bytes: &[u8],
+        _ctx: ContextState,
+    ) -> Option<Vec<CtorKey>> {
+        None
     }
 
     /// Decodes a single instruction purely without mutating backend state.

@@ -1,5 +1,4 @@
-//! Argument types and parsers for Gondeli v2-Apex `G22` CLI subcommands
-//! (`patch`, `asm`, `fuzz`, `serve`, `project`) and `QueryFormat`.
+//! Argument types and parsers for `fuzz`, `rehost`, `serve`, `project`, and `QueryFormat`.
 
 use std::path::PathBuf;
 
@@ -7,8 +6,9 @@ use gndli_agent::sandbox::parse_strict_bool;
 use gndli_agent::{McpProfile, SandboxMode};
 
 use crate::args::{
-    CliCommand, CollabArgs, InfoArgs, McpArgs, SysBoard, WebArgs, parse_hex_u64, parse_u64,
-    parse_usize, reject_extra, split_flag, take_positional, take_val,
+    CliCommand, CollabArgs, EmuObservabilityFlags, InfoArgs, McpArgs, SysBoard, WebArgs,
+    WorldServeArgs, parse_hex_u64, parse_u64, parse_usize, reject_extra, split_flag,
+    take_positional, take_val,
 };
 use crate::args_source::SourceTierCliOpts;
 use crate::args_srv::{parse_collab, parse_mcp_with_default, parse_web};
@@ -17,9 +17,11 @@ use crate::args_vcs::{
     ProjectCheckArgs, ProjectIndexArgs, ProjectVcsArgs, parse_project_check, parse_project_index,
     parse_project_vcs,
 };
+use crate::args_world::parse_world_serve;
 use crate::args_ws::{ProjectWorkspaceArgs, parse_project_workspace};
 use crate::commands_w2::{AnnotateArgs, DaemonArgs, parse_daemon};
 use crate::error::CliError;
+use crate::obs::try_parse_obs_flag;
 
 /// Output format selector for `gndli query`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,6 +136,8 @@ pub struct RehostArgs {
     pub sleigh_dir: Option<PathBuf>,
     /// Optional `.gisa` cache directory.
     pub cache: Option<PathBuf>,
+    /// Shared observability and Lua scripting flags (unsupported combinations fail closed).
+    pub obs: EmuObservabilityFlags,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
@@ -218,6 +222,8 @@ pub enum ServeTarget {
     Collab(CollabArgs),
     /// Serve the loopback static web workbench HTTP server.
     Web(WebArgs),
+    /// Serve the live multi-machine world REST API (alias for `gndli world serve`).
+    World(WorldServeArgs),
     /// Run a per-target daemon (`18100..=18899`) with optional atomic session registry and tap socket.
     Daemon(DaemonArgs),
 }
@@ -504,6 +510,7 @@ pub(crate) fn parse_rehost(
     let mut fuzz_config_out = None;
     let mut sleigh_dir = None;
     let mut cache = None;
+    let mut obs = EmuObservabilityFlags::default();
     let mut pos = Vec::new();
     let mut literal = false;
     let mut iter = rest.iter();
@@ -550,15 +557,18 @@ pub(crate) fn parse_rehost(
                 "--json" => json = true,
                 _ if policy.try_parse_flag(flag, inline)? => {}
                 _ => {
-                    return Err(CliError::usage(format!(
-                        "unknown option `{flag}` for rehost"
-                    )));
+                    if !try_parse_obs_flag(&mut obs, flag, inline, &mut iter)? {
+                        return Err(CliError::usage(format!(
+                            "unknown option `{flag}` for rehost"
+                        )));
+                    }
                 }
             }
         } else {
             pos.push(arg.clone());
         }
     }
+    obs.validate_lua_flags()?;
     let mut it = pos.into_iter();
     let binary = PathBuf::from(take_positional(&mut it, "binary")?);
     reject_extra(&mut it)?;
@@ -582,6 +592,7 @@ pub(crate) fn parse_rehost(
         fuzz_config_out,
         sleigh_dir,
         cache,
+        obs,
         json,
         sandbox: policy.sandbox,
     }))
@@ -594,7 +605,7 @@ pub(crate) fn parse_serve(
 ) -> Result<CliCommand, CliError> {
     let Some((first, tail)) = rest.split_first() else {
         return Err(CliError::usage(
-            "serve requires a target: `mcp`, `collab`, or `web`",
+            "serve requires a target: `mcp`, `web`, `collab`, `world`, or `daemon`",
         ));
     };
     match first.as_str() {
@@ -610,11 +621,14 @@ pub(crate) fn parse_serve(
             CliCommand::Web(w) => Ok(CliCommand::Serve(ServeTarget::Web(w))),
             other => Ok(other),
         },
+        "world" => Ok(CliCommand::Serve(ServeTarget::World(parse_world_serve(
+            tail, json, policy,
+        )?))),
         "daemon" => Ok(CliCommand::Serve(ServeTarget::Daemon(parse_daemon(
             tail, json, policy,
         )?))),
         other => Err(CliError::usage(format!(
-            "unknown serve target `{other}` (expected mcp, collab, web, or daemon)"
+            "unknown serve target `{other}` (expected mcp, web, collab, world, or daemon)"
         ))),
     }
 }

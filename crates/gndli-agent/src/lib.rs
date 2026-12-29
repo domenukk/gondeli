@@ -1,5 +1,5 @@
 //! Layer 5 compact MCP v2 server, transactional session manager, source overlay, and
-//! clean-room autonomous analysis agents.
+//! deterministic autonomous analysis agents.
 //!
 //! `gndli-agent` forbids `unsafe` code, uses strictly deterministic collections
 //! (`FastMap`/`FastSet` for internal caches and `BTreeMap`/`BTreeSet` at ordered/serialized
@@ -45,6 +45,7 @@ pub mod payload_pipeline;
 pub mod rehost;
 mod rehost_codec;
 mod rehost_run;
+mod rehost_skeleton;
 pub mod reix;
 pub mod repair;
 pub mod sandbox;
@@ -65,6 +66,8 @@ pub mod session_reg;
 pub mod session_source_tiers;
 mod session_sys;
 mod session_sys_interactive;
+#[cfg(not(target_arch = "wasm32"))]
+mod session_sys_mttcg;
 pub mod session_types;
 pub mod session_verify_dyn;
 pub mod session_workspace;
@@ -150,10 +153,11 @@ pub use mcp::{MAX_LINE_BYTES, MCP_PROTOCOL_VERSION};
 pub use mcp_batch_decomp::MAX_BATCH_DECOMPILE;
 pub use mcp_dispatch::{McpRuntimeState, build_tool_registry};
 pub use mcp_patch::{
-    AssembledInsn, BLAKE3_DIGEST_BYTES, DeltaApplyOutcome, MCP_MAX_PATCH_BYTES, PatchAction,
-    PatchToolArgs, apply_delta_patch, apply_patch_bytes_in_slice, assemble_insn,
-    assemble_insn_verified, emit_detour_bytes, emit_nop_sled_bytes, parse_blake3_hex,
-    parse_section_perms, resolve_patch_offset_strict, verify_expected_blake3,
+    AssembledInsn, BLAKE3_DIGEST_BYTES, DeltaApplyOutcome, MCP_MAX_PATCH_BYTES, PageAlignArg,
+    PatchAction, PatchRewriteHookArg, PatchRewriteStubArg, PatchRewriteStubKind, PatchToolArgs,
+    apply_delta_patch, apply_patch_bytes_in_slice, assemble_insn, assemble_insn_verified,
+    emit_detour_bytes, emit_nop_sled_bytes, parse_blake3_hex, parse_section_perms,
+    resolve_patch_offset_strict, verify_expected_blake3,
 };
 pub use mcp_prompts::{build_prompt_registry, build_resource_registry};
 pub use mcp_types::{
@@ -181,9 +185,10 @@ pub use payload_pipeline::{
     parse_transform_spec,
 };
 pub use rehost::{
-    MmioModel, PollingLoopDetector, REHOST_PROFILE_VERSION, RehostAgent, RehostBoardRequest,
-    RehostConfig, RehostFidelityReport, RehostFuzzSeedConfig, RehostOutcome, RehostProfile,
-    RehostRegisterModel, RehostReport, RehostRoundLog, StubbedRegisterSummary,
+    BringupSkeletonDto, MmioModel, PollingLoopDetector, REHOST_PROFILE_VERSION, RehostAgent,
+    RehostBoardRequest, RehostConfig, RehostFidelityReport, RehostFuzzSeedConfig, RehostOutcome,
+    RehostProfile, RehostRegisterModel, RehostReport, RehostRoundLog, SkeletonMmioRegion,
+    StubbedRegisterSummary,
 };
 pub use reix::{
     IndexedSymbol, REIX_LEGACY_MAGIC, REIX_LEGACY_VERSION, REIX_MAGIC, REIX_VERSION, ReixFuncInput,

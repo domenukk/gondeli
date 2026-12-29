@@ -290,6 +290,7 @@ pub(crate) struct FinalizeEmuInput<'a> {
     pub(crate) alloc_hooks_installed: Option<usize>,
     pub(crate) user_sanitizer: Option<&'a Arc<Mutex<UserSanitizerSuite>>>,
     pub(crate) attack_report: Option<AttackReportDto>,
+    pub(crate) decode_problem_id: Option<u64>,
 }
 
 /// Prepare `inner.emu` (and optional sanitizer/allocator/taint state) for `req`.
@@ -626,6 +627,7 @@ pub(crate) fn finalize_emu_run(
             Some(rep) => Some(serde_json::to_value(rep)?),
             None => None,
         },
+        decode_problem_id: input.decode_problem_id,
     })
 }
 
@@ -655,6 +657,7 @@ pub(crate) fn run_emu(
         emu.run_with_trace(prepared.max_insns, &mut inner.trace)
     };
     let sanitizer_trap = matches!(&exit, EmuExit::SanitizerTrap { .. }).then(|| exit.to_string());
+    let decode_problem_id = crate::fixup::record_emu_exit_problem(inner, &exit, "emu");
     let exit_label = exit.to_string();
     let mut summary = finalize_emu_run(
         inner,
@@ -669,6 +672,7 @@ pub(crate) fn run_emu(
             alloc_hooks_installed: prepared.alloc_hooks_installed,
             user_sanitizer: prepared.user_sanitizer.as_ref(),
             attack_report: None,
+            decode_problem_id,
         },
     )?;
     summary.attack_report = match finish_emu_attack(inner, &prepared, &req, &exit_label)? {
@@ -881,32 +885,71 @@ pub(crate) fn read_machine_virtio_gpu_flush_count(machine: &gndli_system::Machin
     None
 }
 
+/// Structured inputs for constructing a [`SysBootSummary`] across `Machine` and `ParallelMttcg`.
+pub(crate) struct SysSummaryParts<'a> {
+    pub(crate) board: String,
+    pub(crate) exit: String,
+    pub(crate) quanta_executed: u64,
+    pub(crate) sim_time_ps: u128,
+    pub(crate) chip_insns: BTreeMap<u16, u64>,
+    pub(crate) uart: String,
+    pub(crate) coproc_uart: Option<String>,
+    pub(crate) fidelity: &'a gndli_system::FidelityReport,
+    pub(crate) ttd_supported: bool,
+    pub(crate) jit_used: bool,
+    pub(crate) state_digest: String,
+    pub(crate) plugins_loaded: Vec<String>,
+    pub(crate) decode_problem_id: Option<u64>,
+}
+
+/// Serialize fidelity fields and assemble a [`SysBootSummary`].
+pub(crate) fn build_sys_boot_summary(parts: SysSummaryParts<'_>) -> SysBootSummary {
+    let valid_poc = parts.fidelity.valid_for_memory_corruption_poc();
+    let fidelity_dto = SysFidelityDto {
+        hits: parts.fidelity.hits(),
+        total_hits: parts.fidelity.total_hits(),
+        worst_fidelity: parts.fidelity.worst_fidelity().map(|f| f.to_string()),
+        stub_overrides: parts.fidelity.stub_overrides.clone(),
+    };
+    // HYGIENE: compat wrapper removed in w13-mcp-typed
+    let fidelity_val = serde_json::to_value(fidelity_dto).unwrap_or(Value::Null);
+    SysBootSummary {
+        board: parts.board,
+        exit: parts.exit,
+        quanta_executed: parts.quanta_executed,
+        sim_time_ps: parts.sim_time_ps,
+        chip_insns: parts.chip_insns,
+        uart: parts.uart,
+        coproc_uart: parts.coproc_uart,
+        fidelity: fidelity_val,
+        valid_for_memory_corruption_poc: valid_poc,
+        ttd_supported: parts.ttd_supported,
+        jit_used: parts.jit_used,
+        state_digest: parts.state_digest,
+        plugins_loaded: parts.plugins_loaded,
+        attack_report: None,
+        decode_problem_id: parts.decode_problem_id,
+    }
+}
+
 /// Collect UART/fidelity output, persist `machine` onto `inner`, and build [`SysBootSummary`].
 pub(crate) fn finalize_sys_boot(
     inner: &mut SessionInner,
     board: String,
     use_jit: bool,
-    machine: gndli_system::Machine,
+    mut machine: gndli_system::Machine,
     plugins_loaded: Vec<String>,
     report: &gndli_system::RunReport,
 ) -> SysBootSummary {
+    let decode_problem_id =
+        crate::fixup::record_sys_exit_problem(inner, &mut machine, &report.exit);
     let (uart, coproc_uart) = collect_board_uart(&machine, &board);
-
-    let valid_poc = report.fidelity.valid_for_memory_corruption_poc();
-    let fidelity_dto = SysFidelityDto {
-        hits: report.fidelity.hits(),
-        total_hits: report.fidelity.total_hits(),
-        worst_fidelity: report.fidelity.worst_fidelity().map(|f| f.to_string()),
-        stub_overrides: report.fidelity.stub_overrides.clone(),
-    };
-    // HYGIENE: compat wrapper removed in w13-mcp-typed
-    let fidelity_val = serde_json::to_value(fidelity_dto).unwrap_or(Value::Null);
     let chip_insns: BTreeMap<u16, u64> = report
         .chip_insns
         .iter()
         .map(|(cid, &n)| (cid.0, n))
         .collect();
-    let summary = SysBootSummary {
+    let summary = build_sys_boot_summary(SysSummaryParts {
         board: board.clone(),
         exit: format!("{:?}", report.exit),
         quanta_executed: report.quanta_executed,
@@ -914,20 +957,19 @@ pub(crate) fn finalize_sys_boot(
         chip_insns,
         uart,
         coproc_uart,
-        fidelity: fidelity_val,
-        valid_for_memory_corruption_poc: valid_poc,
+        fidelity: &report.fidelity,
         ttd_supported: report.ttd_supported,
         jit_used: use_jit,
         state_digest: encode_hex(&report.state_digest),
         plugins_loaded,
-        attack_report: None,
-    };
+        decode_problem_id,
+    });
     inner.machine = Some(machine);
     inner.machine_board = Some(board);
     summary
 }
 
-/// Boot one of the clean-room full-system board presets and execute `req.quanta` quanta.
+/// Boot one of the full-system board presets and execute `req.quanta` quanta.
 pub(crate) fn run_sys_boot(
     inner: &mut SessionInner,
     req: SysBootRequest,
@@ -953,7 +995,30 @@ where
         inner.sandbox_mode.check_dynamic_plugins()?;
     }
     let attack_mode = SysAttackMode::parse_optional(req.attack.as_deref())?;
-    let _boot_el2 = crate::session_sys::validate_sys_boot_request(&req)?;
+    let parsed_mode = crate::session_sys::validate_sys_boot_request(&req)?;
+    if parsed_mode.use_mttcg {
+        if gpu.is_some() || attack_mode.is_some() {
+            return Err(AgentError::InvalidArgument(
+                "exec_mode `mttcg` cannot be combined with `gpu` or `attack` modes".to_string(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return Ok(crate::session_sys_mttcg::run_sys_boot_mttcg(
+                inner,
+                req,
+                parsed_mode.boot_el2,
+                None,
+            )?
+            .summary);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(AgentError::Unsupported(
+                "exec_mode `mttcg` requires a native host build with OS threads".to_string(),
+            ));
+        }
+    }
     let quanta = req.quanta.clamp(1, 10_000);
     let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
     let plugins_loaded =

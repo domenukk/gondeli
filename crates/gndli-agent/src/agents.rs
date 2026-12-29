@@ -1,6 +1,6 @@
-//! Four deterministic, clean-room autonomous agent helpers:
+//! Four deterministic autonomous analysis helpers:
 //! - [`LoaderAgent`]: format/packer/entropy analysis and ranked [`LoadRecipe`] synthesis.
-//! - [`SpecSynthAgent`]: 6-rung clean-room `SpecModel` validation ladder.
+//! - [`SpecSynthAgent`]: 6-rung `SpecModel` ISA validation ladder.
 //! - [`DeobfAgent`]: fast telemetry gate + ISA-neutral CFF unflattening.
 //! - [`WavefrontScheduler`]: bottom-up Tarjan SCC call-graph scheduler with affinity batching,
 //!   trivial fast-path classification, and RAII [`ClaimGuard`] leases.

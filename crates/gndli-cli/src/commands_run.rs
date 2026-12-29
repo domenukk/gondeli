@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use gndli_agent::gndli_emu::{
     CodeInjector, CpuState, ElfExecRequest, EmuExit, Emulator, EmulatorConfig, HostFsMode,
     HostFsPolicy, LinuxUserConfig, LinuxUserConfigError, LinuxUserEnv, NondetSource, ReaderSource,
-    SanitizerConfig, SoftMmu, SyscallHandler, SyscallKind, Tsan4B, UbsanChecker,
+    SanitizerConfig, SoftMmu, SyscallHandler, SyscallKind, TraceCollector, Tsan4B, UbsanChecker,
     UserSanitizerSuite, ViolationRing, WriterSink,
 };
-use gndli_agent::gndli_jit::{JitConfig, JitEngine};
+use gndli_agent::gndli_jit::{JitConfig, JitEngine, JitStats};
 use gndli_agent::gndli_sleigh::{DecodedInst, IsaInfo, PcodeInst, PcodeOp};
 use gndli_agent::sandbox::parse_strict_bool;
-use gndli_agent::{MAX_LOAD_BYTES, ProjectSession, SandboxMode};
+use gndli_agent::{MAX_LOAD_BYTES, ProjectSession, SandboxMode, format_hex_addr};
 use gndli_core::Address;
 use gndli_loader::LoadOptions;
 use serde::Serialize;
@@ -28,8 +28,10 @@ use crate::args::{
 };
 use crate::args_sub::GlobalPolicy;
 use crate::commands::read_regular_file_bounded_checked;
+use crate::commands_v2::{DrcovWriteSpec, write_session_drcov_ranges};
+use crate::dto::HexRangePairDto;
 use crate::error::CliError;
-use crate::obs::SanitizeMode;
+use crate::obs::{EmuObservabilityFlags, ObsSupport, SanitizeMode, try_parse_obs_flag};
 
 /// Default instruction budget for `gndli run` (large enough for dynamic glibc `ld.so` startup).
 pub const DEFAULT_RUN_MAX_INSNS: u64 = 100_000_000;
@@ -40,10 +42,15 @@ const DEFAULT_RUN_TID: u32 = 1;
 /// Maximum sanitizer finding lines retained and emitted per `gndli run` invocation.
 const MAX_RUN_SANITIZER_REPORTS: usize = 1_024;
 
+/// Maximum recorded syscall trace entries per `gndli run --strace` invocation.
+const MAX_RUN_STRACE_ENTRIES: usize = 10_000;
+
 /// Usage string for `gndli run` / `gndli-run`.
 pub(crate) const RUN_USAGE: &str = concat!(
     "Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]\n",
     "         [--env KEY=VAL]... [--jit[=BOOL]] [--sanitize MODE[,MODE...]] [--max-insns N]\n",
+    "         [--strace[=raw|decode|summary]] [--trace-blocks] [--dump-blocks] [--drcov PATH]\n",
+    "         [--jit-stats] [--jit-debug] [--ubsan-align] [--ubsan-trap]\n",
     "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json] [-- <guest-args>...]\n",
     "  --sysroot DIR     Confined read-only host sysroot (requires --host-fs; denied under --secure)\n",
     "  --rw-sysroot DIR  Confined read-write host sysroot (requires --host-fs; denied under --secure)\n",
@@ -51,7 +58,11 @@ pub(crate) const RUN_USAGE: &str = concat!(
     "  --env KEY=VAL     Pass a guest environment variable (repeatable)\n",
     "  --jit             Execute via W^X Tier-1/2 JIT (denied under --secure)\n",
     "  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan\n",
+    "  --strace[=MODE]   Record Linux syscall trace entries to stderr/JSON (raw|decode|summary)\n",
+    "  --trace-blocks    Record executed basic-block ranges (also --dump-blocks, --drcov PATH)\n",
+    "  --jit-stats       Emit cumulative JIT/Tier-0 execution counters (also --jit-debug)\n",
     "  --max-insns N     Maximum guest instructions (default 100000000)\n",
+    "  Note: other shared observability/Lua flags parse uniformly and fail closed with exit 2.\n",
 );
 
 /// Parsed options for `gndli run`.
@@ -71,8 +82,10 @@ pub struct RunArgs {
     pub host_fs: bool,
     /// Execute via Tier-1/2 JIT (`JitEngine`) when no code-injector sanitizer is active.
     pub jit: bool,
-    /// Ordered unique list of dynamic sanitizers (`--sanitize`).
+    /// Ordered unique list of dynamic sanitizers (`--sanitize`; mirrored from `obs.sanitize_modes`).
     pub sanitize_modes: Vec<SanitizeMode>,
+    /// Shared observability and Lua scripting flags (unsupported combinations fail closed).
+    pub obs: EmuObservabilityFlags,
     /// Maximum guest instruction budget.
     pub max_insns: u64,
     /// Optional SLEIGH processor directory override.
@@ -83,6 +96,58 @@ pub struct RunArgs {
     pub json: bool,
     /// Active sandbox policy (`--secure`).
     pub sandbox: SandboxMode,
+}
+
+#[derive(Default, Serialize)]
+struct RunJitStatsDto {
+    tier0_insns: u64,
+    tier1_entries: u64,
+    tier1_insns: u64,
+    tier2_entries: u64,
+    tier2_insns: u64,
+    tier1_compiles: u64,
+    tier2_compiles: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    chain_links: u64,
+    smc_invalidations: u64,
+    flushes: u64,
+    active_slots: usize,
+    promotions: u64,
+    bailouts: u64,
+    l1_hits: u64,
+    l1_misses: u64,
+}
+
+impl RunJitStatsDto {
+    const fn from_jit_stats(st: &JitStats) -> Self {
+        Self {
+            tier0_insns: st.tier0_insns,
+            tier1_entries: st.tier1_entries,
+            tier1_insns: st.tier1_insns,
+            tier2_entries: st.tier2_entries,
+            tier2_insns: st.tier2_insns,
+            tier1_compiles: st.tier1_compiles,
+            tier2_compiles: st.tier2_compiles,
+            cache_hits: st.cache_hits,
+            cache_misses: st.cache_misses,
+            chain_links: st.chain_links,
+            smc_invalidations: st.smc_invalidations,
+            flushes: st.flushes,
+            active_slots: st.active_slots,
+            promotions: st.promotions,
+            bailouts: st.bailouts,
+            l1_hits: st.l1_hits,
+            l1_misses: st.l1_misses,
+        }
+    }
+
+    fn tier0_only(tier0_insns: u64) -> Self {
+        Self {
+            tier0_insns,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -96,9 +161,22 @@ struct RunJsonOutput<'a> {
     stderr: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sanitizer_findings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    strace: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drcov_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drcov_blocks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    executed_blocks: Option<Vec<HexRangePairDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jit_stats: Option<RunJitStatsDto>,
 }
 
-struct SharedRunEnv(Arc<Mutex<LinuxUserEnv>>);
+struct SharedRunEnv {
+    env: Arc<Mutex<LinuxUserEnv>>,
+    strace: Option<Arc<Mutex<Vec<String>>>>,
+}
 
 impl SyscallHandler for SharedRunEnv {
     fn handle_syscall(
@@ -111,10 +189,22 @@ impl SyscallHandler for SharedRunEnv {
         nondet: Option<&mut dyn NondetSource>,
     ) -> Result<Option<i32>, EmuExit> {
         let mut guard = self
-            .0
+            .env
             .lock()
             .map_err(|err| EmuExit::HostTrap(format!("linux env lock poisoned: {err}")))?;
-        guard.handle_syscall(cpu, mmu, isa, addr, kind, nondet)
+        let res = guard.handle_syscall(cpu, mmu, isa, addr, kind, nondet);
+        if let Some(ref log) = self.strace
+            && let Ok(mut entries) = log.lock()
+            && entries.len() < MAX_RUN_STRACE_ENTRIES
+        {
+            let outcome = match &res {
+                Ok(Some(code)) => format!("exit({code})"),
+                Ok(None) => "ok".to_string(),
+                Err(exit) => format!("stop({exit})"),
+            };
+            entries.push(format!("{:#x} {kind:?} -> {outcome}", addr.offset));
+        }
+        res
     }
 }
 
@@ -176,7 +266,7 @@ pub(crate) fn parse_run(
     let mut host_fs = false;
     let mut env = Vec::new();
     let mut jit = false;
-    let mut sanitize_modes = Vec::new();
+    let mut obs = EmuObservabilityFlags::default();
     let mut max_insns = DEFAULT_RUN_MAX_INSNS;
     let mut sleigh_dir = None;
     let mut cache = None;
@@ -228,19 +318,6 @@ pub(crate) fn parse_run(
                     env.push(raw);
                 }
                 "--jit" => jit = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
-                "--sanitize" => {
-                    let modes = SanitizeMode::parse_list(&take_val(flag, inline, &mut iter)?)?;
-                    for m in modes {
-                        if m == SanitizeMode::Lsan {
-                            return Err(CliError::usage(
-                                "--sanitize lsan is not supported by `gndli run` (requires allocator hook routing; use `gndli emu --sanitize lsan`)",
-                            ));
-                        }
-                        if !sanitize_modes.contains(&m) {
-                            sanitize_modes.push(m);
-                        }
-                    }
-                }
                 "--max-insns" => max_insns = parse_u64(&take_val(flag, inline, &mut iter)?, flag)?,
                 "--sleigh-dir" => {
                     sleigh_dir = Some(PathBuf::from(take_val(flag, inline, &mut iter)?));
@@ -248,12 +325,17 @@ pub(crate) fn parse_run(
                 "--cache" => cache = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
                 "--json" => json = true,
                 _ if policy.try_parse_flag(flag, inline)? => {}
-                _ => return Err(CliError::usage(format!("unknown option `{flag}` for run"))),
+                _ => {
+                    if !try_parse_obs_flag(&mut obs, flag, inline, &mut iter)? {
+                        return Err(CliError::usage(format!("unknown option `{flag}` for run")));
+                    }
+                }
             }
         } else {
             pos.push(arg.clone());
         }
     }
+    obs.validate_lua_flags()?;
     if sysroot.is_some() && rw_sysroot.is_some() {
         return Err(CliError::usage(
             "--sysroot and --rw-sysroot are mutually exclusive",
@@ -269,6 +351,7 @@ pub(crate) fn parse_run(
         reject_extra(&mut it)?;
         (bin, after_dash)
     };
+    let sanitize_modes = obs.sanitize_modes.clone();
     Ok(CliCommand::Run(RunArgs {
         binary,
         argv,
@@ -278,6 +361,7 @@ pub(crate) fn parse_run(
         host_fs,
         jit,
         sanitize_modes,
+        obs,
         max_insns,
         sleigh_dir,
         cache,
@@ -312,7 +396,7 @@ struct ParsedRunSanitizers {
     suite: Option<UserSanitizerSuite>,
 }
 
-fn build_sanitizers(modes: &[SanitizeMode]) -> ParsedRunSanitizers {
+fn build_sanitizers(modes: &[SanitizeMode], obs: &EmuObservabilityFlags) -> ParsedRunSanitizers {
     let mut cfg = SanitizerConfig::default();
     let mut enable_mte = false;
     let mut enable_tsan = false;
@@ -330,7 +414,12 @@ fn build_sanitizers(modes: &[SanitizeMode]) -> ParsedRunSanitizers {
     }
     let suite = (enable_tsan || enable_ubsan).then(|| UserSanitizerSuite {
         tsan: enable_tsan.then(Tsan4B::new),
-        ubsan: enable_ubsan.then(UbsanChecker::new),
+        ubsan: enable_ubsan.then(|| {
+            let mut checker = UbsanChecker::new();
+            checker.set_check_alignment(obs.ubsan_align);
+            checker.set_trap_on_error(obs.ubsan_trap);
+            checker
+        }),
         cxx_eh: None,
         active_tid: DEFAULT_RUN_TID,
     });
@@ -351,6 +440,18 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
     if args.jit {
         args.sandbox.check_jit()?;
     }
+    args.obs.check_sandbox(args.sandbox)?;
+    ObsSupport::RUN.validate(
+        &args.obs,
+        "gndli run",
+        false,
+        "use `gndli emu` for full user-mode observability, allocator hooks, and Lua scripting",
+    )?;
+    if args.sanitize_modes.contains(&SanitizeMode::Lsan) {
+        return Err(CliError::usage(
+            "--sanitize lsan is not supported by `gndli run` (requires allocator hook routing; use `gndli emu --sanitize lsan`)",
+        ));
+    }
     let cfg = build_linux_config(args);
     let mut env = LinuxUserEnv::with_config(&cfg).map_err(|e| match e {
         LinuxUserConfigError::DeniedBySandbox => {
@@ -364,7 +465,7 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
         args.cache.clone(),
     );
     session.set_sandbox_mode(args.sandbox)?;
-    let (_report, _loaded, _note) =
+    let (load_meta, _loaded, _note) =
         session.load_binary_bytes(&image, &LoadOptions::default(), true)?;
     let isa = session.ensure_isa()?;
 
@@ -375,9 +476,14 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
         env.set_stdin_source(Some(Arc::new(Mutex::new(ReaderSource::new(io::stdin())))));
     }
 
-    let parsed_san = build_sanitizers(&args.sanitize_modes);
+    let sanitize_modes = if args.obs.sanitize_modes.is_empty() {
+        &args.sanitize_modes
+    } else {
+        &args.obs.sanitize_modes
+    };
+    let parsed_san = build_sanitizers(sanitize_modes, &args.obs);
     let mut emu = Emulator::from_compiled_isa(isa);
-    if !args.sanitize_modes.is_empty() {
+    if !sanitize_modes.is_empty() {
         emu.set_config(EmulatorConfig {
             sanitizers: parsed_san.config,
             ..EmulatorConfig::default()
@@ -428,18 +534,70 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
     *emu.cpu_mut() = cpu;
     emu.set_pc(entry_pc);
 
+    let wants_trace = args.obs.trace_blocks || args.obs.dump_blocks || args.obs.drcov.is_some();
+    let strace_log = args
+        .obs
+        .strace
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(Vec::new())));
     let shared = Arc::new(Mutex::new(env));
-    emu.set_syscall_handler(Some(Box::new(SharedRunEnv(Arc::clone(&shared)))));
+    emu.set_syscall_handler(Some(Box::new(SharedRunEnv {
+        env: Arc::clone(&shared),
+        strace: strace_log.as_ref().map(Arc::clone),
+    })));
 
-    let exit = if args.jit && !has_injector {
+    let mut collector = wants_trace.then(TraceCollector::new);
+    let mut jit_stats = None;
+    let exit = if let Some(ref mut trace) = collector {
+        emu.run_with_trace(args.max_insns, trace)
+    } else if args.jit && !has_injector && strace_log.is_none() {
         let mut jit = JitEngine::new(JitConfig::default())
             .map_err(|e| CliError::runtime(format!("JIT init failed: {e}")))?;
-        jit.run(&mut emu, args.max_insns)
-            .map_err(|e| CliError::runtime(format!("JIT run failed: {e}")))?
+        let res = jit
+            .run(&mut emu, args.max_insns)
+            .map_err(|e| CliError::runtime(format!("JIT run failed: {e}")))?;
+        if args.obs.jit_stats {
+            jit_stats = Some(RunJitStatsDto::from_jit_stats(jit.stats()));
+        }
+        res
     } else {
         emu.run(args.max_insns)
     };
     let instructions = emu.icount();
+    if args.obs.jit_stats && jit_stats.is_none() {
+        jit_stats = Some(RunJitStatsDto::tier0_only(instructions));
+    }
+    let executed_ranges: Vec<(u64, u64)> = collector
+        .as_ref()
+        .map(|c| {
+            c.executed_block_ranges()
+                .into_iter()
+                .map(|r| (r.start, r.end))
+                .collect()
+        })
+        .unwrap_or_default();
+    let drcov_blocks = if let Some(ref dest) = args.obs.drcov {
+        Some(write_session_drcov_ranges(
+            &DrcovWriteSpec {
+                session: &session,
+                binary: &args.binary,
+                report: &load_meta,
+                load_bias: load_report.load_bias,
+                entry_override: Some(load_report.main_entry),
+            },
+            &executed_ranges,
+            dest,
+        )?)
+    } else {
+        None
+    };
+    let strace = match strace_log {
+        Some(ref log) => log
+            .lock()
+            .map_err(|e| CliError::runtime(format!("strace lock poisoned: {e}")))?
+            .clone(),
+        None => Vec::new(),
+    };
     let sanitizer_findings = collect_run_sanitizer_findings(&emu, suite_shared.as_ref());
     let env_guard = shared
         .lock()
@@ -448,6 +606,7 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
         EmuExit::SyscallExit(code) => Some(code),
         _ => None,
     };
+    let report_blocks = args.obs.trace_blocks || args.obs.dump_blocks;
     if args.json {
         let payload = RunJsonOutput {
             exit: exit.to_string(),
@@ -457,6 +616,16 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
             stdout: String::from_utf8_lossy(env_guard.stdout()).into_owned(),
             stderr: String::from_utf8_lossy(env_guard.stderr()).into_owned(),
             sanitizer_findings,
+            strace,
+            drcov_path: args.obs.drcov.as_ref().map(|p| p.display().to_string()),
+            drcov_blocks,
+            executed_blocks: report_blocks.then(|| {
+                executed_ranges
+                    .iter()
+                    .map(|&(s, e)| HexRangePairDto(format_hex_addr(s), format_hex_addr(e)))
+                    .collect()
+            }),
+            jit_stats,
         };
         serde_json::to_writer_pretty(&mut *out, &payload)?;
         writeln!(out)?;
@@ -472,10 +641,31 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
                 err.flush()?;
             }
         }
-        if !sanitizer_findings.is_empty() {
-            for finding in &sanitizer_findings {
-                writeln!(err, "sanitizer: {finding}")?;
+        let mut wrote_diag = false;
+        if let (Some(dest), Some(n)) = (&args.obs.drcov, drcov_blocks) {
+            writeln!(err, "drcov:   {} ({n} bbs)", dest.display())?;
+            wrote_diag = true;
+        }
+        if report_blocks {
+            for &(s, e) in &executed_ranges {
+                writeln!(err, "bb: [{}, {})", format_hex_addr(s), format_hex_addr(e))?;
+                wrote_diag = true;
             }
+        }
+        for line in &strace {
+            writeln!(err, "strace: {line}")?;
+            wrote_diag = true;
+        }
+        if let Some(ref stats) = jit_stats {
+            let rendered = serde_json::to_string(stats)?;
+            writeln!(err, "jit_stats: {rendered}")?;
+            wrote_diag = true;
+        }
+        for finding in &sanitizer_findings {
+            writeln!(err, "sanitizer: {finding}")?;
+            wrote_diag = true;
+        }
+        if wrote_diag {
             err.flush()?;
         }
     }

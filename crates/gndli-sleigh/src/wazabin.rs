@@ -19,7 +19,7 @@ use sleigh::{
 use crate::backend::{RawContextEffect, RawDecoded, SleighBackend};
 use crate::context::{ContextFieldDef, ContextState, MAX_CONTEXT_BYTES};
 use crate::error::SleighError;
-use crate::hash::{CtorSemanticHash, hash_len_str};
+use crate::hash::{CtorKey, CtorSemanticHash, hash_len_str};
 use crate::model::{PcodeInst, PcodeOp, RegisterDef, SpaceDef, UserOpId};
 
 /// Wire-format tag for serialized `WazabinBackend` blobs (bumped when patched).
@@ -480,6 +480,29 @@ impl SleighBackend for WazabinBackend {
             ops,
             context_effects,
         })
+    }
+
+    fn matched_constructors(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Option<Vec<CtorKey>> {
+        let full = ctx.to_bytes();
+        let ctx_bytes = ContextBytes::from_raw(full[..self.context_len].to_vec());
+        let decoder = Decoder::new(&self.spec);
+        let insn = match decoder.decode_one(addr.offset, bytes, &ctx_bytes) {
+            Ok(inst) => inst,
+            Err(_err) => return None,
+        };
+        let mut out = Vec::new();
+        for m in insn.constructor_matches() {
+            out.push(CtorKey {
+                table_id: usize::from(m.table().id) as u32,
+                ctor_idx: m.index() as u32,
+            });
+        }
+        Some(out)
     }
 
     fn serialize_backend(&self) -> Result<Vec<u8>, SleighError> {

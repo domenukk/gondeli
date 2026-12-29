@@ -20,7 +20,7 @@ use crate::session::{AgentWorkspace, ProjectSession};
 use crate::vcs::{JjProjectRepo, VcsIdentity};
 
 /// Multi-binary SoC workspace managing [`TargetId`]-keyed [`ProjectSession`]s alongside a
-/// validated [`SocTopology`] and an optional non-colocated [`JjProjectRepo`] (with `vcs-jj`).
+/// validated [`SocTopology`] and an optional non-colocated `JjProjectRepo` (with `vcs-jj`).
 pub struct SocWorkspace {
     topology: SocTopology,
     sessions: BTreeMap<TargetId, Arc<ProjectSession>>,

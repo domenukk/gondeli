@@ -695,13 +695,13 @@ pub enum CliCommand {
     Patch(PatchArgs),
     /// Rewrite an ELF64 (`x86_64`/`AArch64`) binary with `PT_LOAD` trampoline hooks.
     Rewrite(RewriteArgs),
-    /// Assemble a single instruction using the deterministic clean-room `MiniAssembler`.
+    /// Assemble a single instruction using the deterministic pure-Rust `MiniAssembler`.
     Asm(AsmArgs),
     /// Run deterministic coverage-guided fuzzing over a binary.
     Fuzz(FuzzArgs),
     /// Run autonomous iterative firmware rehosting on a board preset.
     Rehost(RehostArgs),
-    /// Launch a server (`mcp`, `collab`, or `web`).
+    /// Launch a server (`mcp`, `web`, `collab`, `world`, or `daemon`).
     Serve(ServeTarget),
     /// Inspect project metadata or run reversible external `SourceMount` commands.
     Project(ProjectAction),

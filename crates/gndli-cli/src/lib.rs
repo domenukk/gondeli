@@ -268,20 +268,36 @@ fn run_inner<W: Write, E: Write>(
         return cli_err.exit_code();
     }
     let secure_lua_obs = match &parsed {
-        CliCommand::Emu(e) if e.sandbox.is_secure() => Some(&e.obs),
-        CliCommand::Sys(s) if s.sandbox.is_secure() => Some(&s.obs),
+        CliCommand::Emu(e) if e.sandbox.is_secure() => Some((&e.obs, true)),
+        CliCommand::Sys(s) if s.sandbox.is_secure() => Some((&s.obs, true)),
+        CliCommand::Run(r) if r.sandbox.is_secure() => Some((&r.obs, false)),
+        CliCommand::World(crate::args_world::WorldCommand::Run(w)) if w.sandbox.is_secure() => {
+            Some((&w.obs, false))
+        }
+        CliCommand::Rehost(r) if r.sandbox.is_secure() => Some((&r.obs, false)),
         _ => None,
     };
-    if let Some(obs) = secure_lua_obs
-        && let Some(ref script) = obs.lua_script
-        && let Err(cli_err) = commands_v2::check_lua_cli_allowed(
-            script,
-            obs.lua_dir.is_some(),
-            gndli_agent::SandboxMode::Secure,
-        )
-    {
-        report_error(&cli_err, json_errors, err);
-        return cli_err.exit_code();
+    if let Some((obs, supports_lua)) = secure_lua_obs {
+        if (obs.lua_script.is_some() || obs.lua_dir.is_some())
+            && let Err(cli_err) = obs::check_lua_sandbox_policy(
+                obs.lua_dir.is_some(),
+                gndli_agent::SandboxMode::Secure,
+            )
+        {
+            report_error(&cli_err, json_errors, err);
+            return cli_err.exit_code();
+        }
+        if supports_lua
+            && let Some(ref script) = obs.lua_script
+            && let Err(cli_err) = commands_v2::check_lua_cli_allowed(
+                script,
+                obs.lua_dir.is_some(),
+                gndli_agent::SandboxMode::Secure,
+            )
+        {
+            report_error(&cli_err, json_errors, err);
+            return cli_err.exit_code();
+        }
     }
     if let CliCommand::Spec(ref s) = parsed
         && s.sandbox.is_secure()

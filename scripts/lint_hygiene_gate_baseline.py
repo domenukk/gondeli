@@ -152,7 +152,7 @@ GATE_P_PLUS_BASELINE_BY_FILE: tuple[tuple[str, str], ...] = (
     ("crates/gndli-sandbox-launch/src/windows_policy.rs", "FILE_EXECUTE_RIGHT"),
     (
         "crates/gndli-sleigh/src/hash.rs",
-        "CtorSemanticDiff diff_ctor_semantic_hashes hash_spec_model_constructors",
+        "hash_spec_model_constructors",
     ),
     (
         "crates/gndli-specs/src/lib.rs",

@@ -417,37 +417,89 @@ pub(crate) fn attach_board_plugins(
     }
 }
 
-fn parse_boot_el2_mode(board: &str, exec_mode: Option<&str>) -> Result<bool, AgentError> {
+/// Parsed execution mode options for a [`SysBootRequest`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedExecMode {
+    /// Whether an AArch64 board should boot at EL2 instead of EL1.
+    pub(crate) boot_el2: bool,
+    /// Whether to run multiple vCPUs across OS threads via `ParallelMttcg`.
+    pub(crate) use_mttcg: bool,
+}
+
+fn parse_exec_mode(board: &str, exec_mode: Option<&str>) -> Result<ParsedExecMode, AgentError> {
     let is_a64_board = matches!(board, "aarch64_virt" | "aarch64_virt_el2" | "dual_chip_soc");
     let default_el2 = board == "aarch64_virt_el2";
     let Some(raw) = exec_mode else {
-        return Ok(default_el2);
+        return Ok(ParsedExecMode {
+            boot_el2: default_el2,
+            use_mttcg: false,
+        });
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(default_el2);
+        return Ok(ParsedExecMode {
+            boot_el2: default_el2,
+            use_mttcg: false,
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "mttcg" {
+        return Ok(ParsedExecMode {
+            boot_el2: default_el2,
+            use_mttcg: true,
+        });
     }
     if !is_a64_board {
         return Err(AgentError::InvalidArgument(format!(
             "exec_mode `{trimmed}` is only supported on AArch64 boards (got `{board}`)"
         )));
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "el2" | "hyp" | "pkvm" => Ok(true),
-        "el1" | "supervisor" | "s" => Ok(false),
+    match lower.as_str() {
+        "el2" | "hyp" | "pkvm" => Ok(ParsedExecMode {
+            boot_el2: true,
+            use_mttcg: false,
+        }),
+        "el1" | "supervisor" | "s" => Ok(ParsedExecMode {
+            boot_el2: false,
+            use_mttcg: false,
+        }),
         other => Err(AgentError::InvalidArgument(format!(
-            "unsupported AArch64 exec_mode `{other}` (expected el1|el2|hyp|pkvm)"
+            "unsupported exec_mode `{other}` (expected el1|el2|hyp|pkvm|mttcg)"
         ))),
     }
 }
 
 /// Validate board/kernel/SMP/DTB/exec_mode options on a [`SysBootRequest`] before loading ISAs.
-///
-/// Returns `Ok(boot_el2)` indicating whether an AArch64 board should start at EL2.
-pub(crate) fn validate_sys_boot_request(req: &SysBootRequest) -> Result<bool, AgentError> {
-    let boot_el2 = parse_boot_el2_mode(&req.board, req.exec_mode.as_deref())?;
+pub(crate) fn validate_sys_boot_request(
+    req: &SysBootRequest,
+) -> Result<ParsedExecMode, AgentError> {
+    let parsed = parse_exec_mode(&req.board, req.exec_mode.as_deref())?;
     let has_kernel = req.kernel.as_deref().is_some_and(|b| !b.is_empty());
     let has_dtb = req.dtb.as_deref().is_some_and(|b| !b.is_empty());
+    if parsed.use_mttcg {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(AgentError::Unsupported(
+                "exec_mode `mttcg` requires a native host build with OS threads".to_string(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(
+            req.board.as_str(),
+            "aarch64_virt" | "aarch64_virt_el2" | "arm_virt" | "riscv64_virt" | "x86_64_pc"
+        ) {
+            return Err(AgentError::InvalidArgument(format!(
+                "exec_mode `mttcg` is unsupported on board `{}`",
+                req.board
+            )));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if req.num_cpus.unwrap_or(1) <= 1 {
+            return Err(AgentError::InvalidArgument(
+                "exec_mode `mttcg` requires `num_cpus > 1`".to_string(),
+            ));
+        }
+    }
     if let Some(n) = req.num_cpus {
         if n == 0 || n > gndli_system::boot::MAX_AARCH64_SMP_CPUS {
             return Err(AgentError::InvalidArgument(format!(
@@ -459,9 +511,9 @@ pub(crate) fn validate_sys_boot_request(req: &SysBootRequest) -> Result<bool, Ag
             req.board.as_str(),
             "aarch64_virt" | "aarch64_virt_el2" | "dual_chip_soc"
         );
-        if n > 1 && (!is_a64 || !has_kernel) {
+        if n > 1 && !parsed.use_mttcg && (!is_a64 || !has_kernel) {
             return Err(AgentError::InvalidArgument(format!(
-                "num_cpus={n} (> 1) is only supported for AArch64 Linux kernel boot (got board `{}`)",
+                "num_cpus={n} (> 1) requires `exec_mode=\"mttcg\"` or an AArch64 Linux kernel boot (got board `{}`)",
                 req.board
             )));
         }
@@ -478,7 +530,7 @@ pub(crate) fn validate_sys_boot_request(req: &SysBootRequest) -> Result<bool, Ag
             ));
         }
     }
-    Ok(boot_el2)
+    Ok(parsed)
 }
 
 /// Load primary/coprocessor images (or Linux kernel/initrd/cmdline/dtb/SMP setup) and entry point
@@ -489,7 +541,7 @@ pub(crate) fn load_board_images(
     default_load: u64,
     is_dual: bool,
 ) -> Result<(), AgentError> {
-    let boot_el2 = validate_sys_boot_request(req)?;
+    let boot_el2 = validate_sys_boot_request(req)?.boot_el2;
     let has_dtb = req.dtb.as_deref().is_some_and(|b| !b.is_empty());
     if let Some(ref kernel_bytes) = req.kernel
         && !kernel_bytes.is_empty()
@@ -799,7 +851,24 @@ pub(crate) fn run_sys_boot_with_sanitizers(
     if !req.plugins.is_empty() {
         inner.sandbox_mode.check_dynamic_plugins()?;
     }
-    let _boot_el2 = validate_sys_boot_request(&req)?;
+    let parsed_mode = validate_sys_boot_request(&req)?;
+    if parsed_mode.use_mttcg {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return crate::session_sys_mttcg::run_sys_boot_mttcg(
+                inner,
+                req,
+                parsed_mode.boot_el2,
+                Some(san_cfg),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(AgentError::Unsupported(
+                "exec_mode `mttcg` requires a native host build with OS threads".to_string(),
+            ));
+        }
+    }
     let quanta = req.quanta.clamp(1, 10_000);
     let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
     let plugins_loaded = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
@@ -870,7 +939,7 @@ pub(crate) fn prepare_sys_gdb(
 pub struct WorldNodeRequest {
     /// Unique machine node label inside [`WorldRuntime`].
     pub name: String,
-    /// Board preset name (`aarch64_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
+    /// Board preset name (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
     pub board: String,
     /// Optional primary image bytes.
     pub image: Vec<u8>,

@@ -18,11 +18,13 @@ use std::sync::Arc;
 use crate::backend::{RawDecoded, SleighBackend};
 use crate::context::{ContextFieldDef, ContextState};
 use crate::error::SleighError;
-use crate::hash::{CtorSemanticHash, hash_sla_spec_constructors};
+use crate::hash::{CtorKey, CtorSemanticHash, hash_sla_spec_constructors};
 use crate::model::{RegisterDef, SpaceDef};
 use crate::sla_v4::arena::NONE_U32;
 use crate::sla_v4::decode::inflate_sla_v4;
-use crate::sla_v4::exec::{decode_instruction_with_lut, match_decision_node};
+use crate::sla_v4::exec::{
+    decode_instruction_with_lut, match_decision_node, matched_constructors_with_lut,
+};
 use crate::sla_v4::lut::RootLut16Table;
 use crate::sla_v4::model::{SlaSpec, SymbolKind};
 
@@ -233,6 +235,21 @@ impl SleighBackend for SlaV4Backend {
 
     fn ctor_semantic_hashes(&self) -> BTreeMap<(u32, u32), CtorSemanticHash> {
         hash_sla_spec_constructors(&self.tables.spec)
+    }
+
+    fn matched_constructors(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Option<Vec<CtorKey>> {
+        matched_constructors_with_lut(
+            &self.tables.spec,
+            self.tables.root_lut.as_ref(),
+            addr,
+            bytes,
+            ctx,
+        )
     }
 
     fn decode_raw(

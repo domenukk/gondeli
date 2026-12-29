@@ -46,7 +46,9 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 use gndli_agent::SandboxMode;
 use gndli_agent::sandbox::parse_strict_bool;
 
-use crate::args::{CliCommand, DecompileFormat, ProjectAction, WorldCommand, split_flag};
+use crate::args::{
+    CliCommand, DecompileFormat, ProjectAction, ServeTarget, WorldCommand, split_flag,
+};
 use crate::error::CliError;
 use crate::fs_safe::{
     copy_regular_atomic_no_symlink, create_dir_private, ensure_dir_no_symlink,
@@ -452,7 +454,10 @@ fn collect_sandbox_io(
     cmd: &CliCommand,
     remap_to_guest: bool,
 ) -> Result<CollectedIo, CliError> {
-    if matches!(cmd, CliCommand::World(WorldCommand::Serve(_))) {
+    if matches!(
+        cmd,
+        CliCommand::World(WorldCommand::Serve(_)) | CliCommand::Serve(ServeTarget::World(_))
+    ) {
         return Err(CliError::runtime(
             "sandbox violation: gndli world serve is forbidden in --secure mode",
         ));

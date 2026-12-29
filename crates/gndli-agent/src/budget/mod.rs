@@ -196,6 +196,7 @@ const SHRINK_STRING_KEYS: &[&str] = &[
     "linker_script",
     "ascii",
     "hex",
+    "rewritten_hex",
     "bps_hex",
     "ips_hex",
 ];

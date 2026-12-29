@@ -50,7 +50,7 @@ pub struct EmuRunRequest {
     /// `"tsan"`, `"ubsan"`, `"lsan"`, e.g. `"asan,lsan"` or `"asan,ubsan"`).
     #[serde(default)]
     pub sanitize: Option<String>,
-    /// Optional `G29` drop-in allocator mode (`"native"`, `"redzone"`, `"guard"`, `"guard-underflow"`).
+    /// Optional drop-in allocator mode (`"native"`, `"redzone"`, `"guard"`, `"guard-underflow"`).
     #[serde(default)]
     pub alloc_mode: Option<String>,
     /// Enable Tier-2 stripped-binary allocator heuristic discovery (`--deep-alloc-detect`).
@@ -84,8 +84,7 @@ pub struct EmuRunRequest {
     /// Optional syscall trace mode (`"raw"`, `"decode"`, or `"summary"`).
     #[serde(default)]
     pub strace: Option<String>,
-    /// Optional `G19` attack mode (`"none"`, `"rowhammer"`, `"weakmem"`, `"glitch"`, `"ct"`,
-    /// `"dma_toctou"`, `"stale_iotlb"`, `"speculation"`, or `"revizor"`).
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     #[serde(default)]
     pub attack: Option<String>,
     /// When `true`, include cumulative [`gndli_jit::JitStats`] in [`EmuRunSummary`].
@@ -301,10 +300,13 @@ pub struct EmuRunSummary {
     /// Number of `ViolationRing` records dropped due to ring overflow during this run.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub violation_ring_dropped: u64,
-    /// Structured `G19` attack-mode report when a supported `--attack` engine was executed.
+    /// Structured hardware fault-tolerance and timing/speculation verification report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // HYGIENE: compat wrapper removed in w13-mcp-typed
     pub attack_report: Option<Value>,
+    /// Auto-recorded [`gndli_core::DecodeProblemReport`] ID when exiting on decode/userop error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_problem_id: Option<u64>,
 }
 
 const fn is_zero_u64(v: &u64) -> bool {
@@ -359,8 +361,7 @@ pub struct SysBootRequest {
     /// Strictly forbidden under `--secure` and requires the `dynamic-plugins` feature on native targets.
     #[serde(default)]
     pub plugins: Vec<String>,
-    /// Optional `G19` attack mode for `sys_boot` (`"none"`, `"glitch"`, `"rowhammer"`,
-    /// `"weakmem"`, `"dma_toctou"`, `"stale_iotlb"`, `"speculation"`, `"revizor"`).
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     #[serde(default)]
     pub attack: Option<String>,
     /// Optional Linux kernel image bytes (`Image`, `bzImage`, `zImage`, or ELF64 `vmlinux`).
@@ -378,7 +379,7 @@ pub struct SysBootRequest {
     /// Optional SMP vCPU count advertised in the generated DTB (`1..=64`, defaults to `1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_cpus: Option<u32>,
-    /// Optional guest execution mode override (e.g. `"el1"`, `"el2"`).
+    /// Optional guest execution mode override (e.g. `"el1"`, `"el2"`, `"mttcg"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_mode: Option<String>,
     /// Optional target chip ID for Lua/peripheral attachment (defaults to `0`).
@@ -418,8 +419,11 @@ pub struct SysBootSummary {
     /// Dynamic `GndliPluginV1` peripherals loaded onto `ChipId(0)` (`name@0xADDR`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins_loaded: Vec<String>,
-    /// Structured `G19` attack-mode report when a supported `--attack` engine was executed.
+    /// Structured hardware fault-tolerance and timing/speculation verification report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // HYGIENE: compat wrapper removed in w13-mcp-typed
     pub attack_report: Option<Value>,
+    /// Auto-recorded [`gndli_core::DecodeProblemReport`] ID when exiting on decode/userop error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_problem_id: Option<u64>,
 }

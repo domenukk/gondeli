@@ -1,4 +1,4 @@
-//! Clean-room loopback HTTP/1.1 static file server for the `gndli-web` workbench.
+//! Pure-Rust loopback HTTP/1.1 static file server for the `gndli-web` workbench.
 
 #![forbid(unsafe_code)]
 
@@ -187,7 +187,7 @@ impl Drop for WsSlot {
     }
 }
 
-/// Minimal clean-room HTTP/1.1 static file server.
+/// Minimal pure-Rust HTTP/1.1 static file server.
 pub struct WebServer;
 
 impl WebServer {

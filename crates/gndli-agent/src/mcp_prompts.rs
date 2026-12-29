@@ -22,6 +22,8 @@ use crate::session::ProjectInfoDto;
 
 include_template!("templates/prompts/binary_triage.tmpl.md");
 include_template!("templates/prompts/vuln_audit.tmpl.md");
+include_template!("templates/prompts/firmware_bringup.tmpl.md");
+include_template!("templates/prompts/dynamic_bug_hunt.tmpl.md");
 
 const DEFAULT_TRIAGE_TOP_FUNCS: usize = 10;
 const DEFAULT_TRIAGE_IMPORTS: usize = 20;
@@ -215,10 +217,10 @@ fn finish_prompt(state: &McpRuntimeState, rendered: &str) -> String {
     }
 }
 
-/// First-turn binary reverse-engineering triage workflow prompt rendered via `md-tmpl`.
+/// Triage loaded binary dossier, priority functions, imports, and strings via `md-tmpl`.
 #[llm_prompt(provenance = "workspace_local")]
 pub(crate) fn binary_triage(
-    /// Optional focus area (e.g. "crypto", "network parsers", "privilege escalation").
+    /// Optional focus area (e.g. "firmware bring-up", "input parsers", "memory safety").
     focus: Option<String>,
     #[llm_tool(ext)] state: Arc<McpRuntimeState>,
 ) -> Result<String, ToolError> {
@@ -227,10 +229,11 @@ pub(crate) fn binary_triage(
         .workspace
         .lock()
         .map_err(|_| ToolError::new("workspace lock poisoned"))?;
-    let (eff_sandbox, _policy) = state
+    let (eff_sandbox, policy) = state
         .live_sandbox_and_policy(&ws)
         .map_err(|err| ToolError::new(err.to_string()))?;
-    let focus_str = focus.unwrap_or_else(|| "general security triage".to_string());
+    let allow_decomp = policy.allow_decompile();
+    let focus_str = focus.unwrap_or_else(|| "firmware bring-up and memory safety".to_string());
     let target_id = ws.active_id().to_string();
     let dossier_args = ProjectArgs {
         top_n: Some(DEFAULT_TRIAGE_TOP_FUNCS),
@@ -292,6 +295,7 @@ pub(crate) fn binary_triage(
                 .imports(imports)
                 .suspicious_strings(suspicious_strings)
                 .focus(focus_str)
+                .allow_decomp(allow_decomp)
                 .build();
             params
                 .render()
@@ -308,6 +312,7 @@ pub(crate) fn binary_triage(
                 .functions_count(0)
                 .symbols_count(0)
                 .focus(focus_str)
+                .allow_decomp(allow_decomp)
                 .build();
             params
                 .render()
@@ -317,7 +322,7 @@ pub(crate) fn binary_triage(
     }
 }
 
-/// Guided vulnerability audit and F1-to-F3 promotion prompt rendered via `md-tmpl`.
+/// Audit CWE defects and promote F1 candidates to concrete F3 findings via `md-tmpl`.
 #[llm_prompt(provenance = "workspace_local")]
 pub(crate) fn vuln_audit(
     /// Optional CWE filter (e.g. "CWE-119", "CWE-787").
@@ -329,6 +334,10 @@ pub(crate) fn vuln_audit(
         .workspace
         .lock()
         .map_err(|_| ToolError::new("workspace lock poisoned"))?;
+    let (_eff_sandbox, policy) = state
+        .live_sandbox_and_policy(&ws)
+        .map_err(|err| ToolError::new(err.to_string()))?;
+    let allow_decomp = policy.allow_decompile();
     let target_id = ws.active_id().to_string();
     let sess = ws.active_session();
     let cwe_filter = focus_cwe
@@ -379,6 +388,7 @@ pub(crate) fn vuln_audit(
         .total_findings(total_findings)
         .focus_cwe(focus_cwe.unwrap_or_else(|| "all".to_string()))
         .findings(items)
+        .allow_decomp(allow_decomp)
         .build();
     params
         .render()
@@ -386,13 +396,97 @@ pub(crate) fn vuln_audit(
         .map_err(|err| ToolError::new(format!("vuln_audit template error: {err}")))
 }
 
-/// Build the Gondeli [`PromptRegistry`] (`binary_triage` and `vuln_audit`).
+/// Non-decompiling workflow to load, extend ISA/MMIO specs, and boot unknown firmware images.
+#[llm_prompt(provenance = "workspace_local")]
+pub(crate) fn firmware_bringup(
+    /// Optional architecture or board hint (e.g. "aarch64", "cortex-m33", "riscv64").
+    arch_hint: Option<String>,
+    #[llm_tool(ext)] state: Arc<McpRuntimeState>,
+) -> Result<String, ToolError> {
+    require_prompt_group(&state, ToolGroup::Core, "firmware_bringup")?;
+    let ws = state
+        .workspace
+        .lock()
+        .map_err(|_| ToolError::new("workspace lock poisoned"))?;
+    let target_id = ws.active_id().to_string();
+    let header = match ws.active_session().project_info_dto() {
+        Ok(info) => TriageHeader::from_info(&info),
+        Err(_err) => TriageHeader {
+            format: "unloaded".to_string(),
+            arch: "unknown".to_string(),
+            endian: "unknown".to_string(),
+            revision: 0,
+            functions_count: 0,
+            symbols_count: 0,
+        },
+    };
+    let hint = arch_hint
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "auto-detect".to_string());
+    let params = firmware_bringup::Params::builder()
+        .target_id(target_id)
+        .format(header.format)
+        .arch(header.arch)
+        .endian(header.endian)
+        .revision(header.revision)
+        .arch_hint(hint)
+        .build();
+    params
+        .render()
+        .map(|text| finish_prompt(&state, &text))
+        .map_err(|err| ToolError::new(format!("firmware_bringup template error: {err}")))
+}
+
+/// Non-decompiling dynamic defect-discovery workflow combining sanitizers, guard rewriting, fuzzing, and diffing.
+#[llm_prompt(provenance = "workspace_local")]
+pub(crate) fn dynamic_bug_hunt(
+    /// Optional defect focus area (e.g. "memory safety", "input parsers", "concurrency").
+    focus: Option<String>,
+    #[llm_tool(ext)] state: Arc<McpRuntimeState>,
+) -> Result<String, ToolError> {
+    require_prompt_group(&state, ToolGroup::Dynamic, "dynamic_bug_hunt")?;
+    let ws = state
+        .workspace
+        .lock()
+        .map_err(|_| ToolError::new("workspace lock poisoned"))?;
+    let target_id = ws.active_id().to_string();
+    let header = match ws.active_session().project_info_dto() {
+        Ok(info) => TriageHeader::from_info(&info),
+        Err(_err) => TriageHeader {
+            format: "unloaded".to_string(),
+            arch: "unknown".to_string(),
+            endian: "unknown".to_string(),
+            revision: 0,
+            functions_count: 0,
+            symbols_count: 0,
+        },
+    };
+    let focus_str = focus
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "memory safety and input parsers".to_string());
+    let params = dynamic_bug_hunt::Params::builder()
+        .target_id(target_id)
+        .format(header.format)
+        .arch(header.arch)
+        .revision(header.revision)
+        .functions_count(header.functions_count)
+        .focus(focus_str)
+        .build();
+    params
+        .render()
+        .map(|text| finish_prompt(&state, &text))
+        .map_err(|err| ToolError::new(format!("dynamic_bug_hunt template error: {err}")))
+}
+
+/// Build the Gondeli [`PromptRegistry`] (`binary_triage`, `vuln_audit`, `firmware_bringup`, `dynamic_bug_hunt`).
 #[must_use]
 pub fn build_prompt_registry(sanitization: OutputSanitization) -> PromptRegistry {
     PromptRegistry::new()
         .with_output_floor(sanitization.to_llm_tool())
         .with_prompt(BinaryTriage)
         .with_prompt(VulnAudit)
+        .with_prompt(FirmwareBringup)
+        .with_prompt(DynamicBugHunt)
 }
 
 /// Build the Gondeli [`ResourceRegistry`] (`gondeli://project/{info,revision,f0}`).

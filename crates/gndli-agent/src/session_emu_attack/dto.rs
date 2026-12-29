@@ -1,4 +1,4 @@
-//! Strongly-typed `G19` attack-mode report DTOs for [`crate::session_emu_attack`].
+//! Strongly-typed hardware fault-tolerance and timing/speculation verification DTOs for [`crate::session_emu_attack`].
 
 use gndli_system::{CtLeak, DmaToctouFinding, GlitchHit, RevizorViolation, TransientFinding};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,7 @@ pub struct StaleIotlbHitDto {
     pub stale_pa: u64,
 }
 
-/// Strongly-typed `G19` attack-mode report returned by `emu_run` and `sys_boot`.
+/// Strongly-typed hardware fault-tolerance and timing/speculation verification report returned by `emu_run` and `sys_boot`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AttackReportDto {

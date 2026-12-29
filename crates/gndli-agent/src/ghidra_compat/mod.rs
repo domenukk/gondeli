@@ -1,8 +1,8 @@
 //! Opt-in `--profile=ghidra-compat` (`52` strongly-typed compatibility MCP routes).
 //!
-//! Maps classic reverse-engineering MCP tool names deterministically onto Gondeli's native
+//! Maps classic binary-analysis MCP tool names deterministically onto Gondeli's native
 //! `v2` / legacy handlers while enforcing the exact same `--tools` group filters,
-//! `SandboxMode::Secure`, and monotonic `--no-decompile` policy. Includes Wave-13 `C2` fixes:
+//! `SandboxMode::Secure`, and monotonic `--no-decompile` policy:
 //! `rename_data` defaults `kind = "data"`, `set_local_variable_type` maps `new_type` +
 //! `variable_name`, and `set_function_prototype` parses C prototype strings.
 

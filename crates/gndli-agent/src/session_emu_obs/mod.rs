@@ -348,7 +348,7 @@ impl CodeInjector for CompositeCodeInjector {
     }
 }
 
-/// Install optional combined user-sanitizer and `G19` attack-probe [`CodeInjector`] on `emu`.
+/// Install optional combined user-sanitizer and hardware fault/timing probe [`CodeInjector`] on `emu`.
 pub(crate) fn install_emu_injectors(
     emu: &mut Emulator,
     user_sanitizer: Option<&Arc<Mutex<UserSanitizerSuite>>>,

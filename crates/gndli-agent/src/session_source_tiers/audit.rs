@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Scoped base `G30` source-vs-binary audit: source tree walk, compile-path remapped DWARF line
+//! Scoped base source-vs-binary audit: source tree walk, compile-path remapped DWARF line
 //! linking (`C3`), and lifted `MidFunc` UB-elision / dead-zeroize / constant-time checks.
 
 use std::collections::BTreeMap;

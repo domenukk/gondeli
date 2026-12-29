@@ -1,4 +1,4 @@
-//! Clean-room address, architecture, hexadecimal, and Base64 encoding/decoding helpers.
+//! Deterministic address, architecture, hexadecimal, and Base64 encoding/decoding helpers.
 
 use gndli_core::{Address, AddressSpaceId, ArchId, Endianness};
 use gndli_loader::{BinaryFormat, custom_arch_id_from_language};

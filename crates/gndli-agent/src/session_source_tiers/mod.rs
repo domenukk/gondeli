@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Scoped `G30` source audit pipeline (`A3.2`) wiring Tier-A ingestion
+//! Scoped source audit pipeline wiring Tier-A ingestion
 //! ([`DefaultTierAIngestor`] / [`ingest_tier_a_into`]), opt-in Tier-B hermetic builds
 //! (`TierBRunner` / `parse_compile_commands_json`, denied under `--secure`),
 //! [`SourceToBinaryAligner`], [`LayoutDriftChecker::check_struct`], and [`link_jni_natives`]

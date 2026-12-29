@@ -797,6 +797,27 @@ pub(crate) fn tool_cwe_scan(
         MAX_LIST_LIMIT,
     )?;
     let mut code_cache: gndli_core::FastMap<u64, String> = gndli_core::new_fast_map();
+    let (policy, base_symbols) = if ground {
+        let pol = session.analysis_policy()?;
+        let mut sym_buf = String::new();
+        if let Ok(view) = session.view() {
+            for func in view.functions() {
+                sym_buf.push_str(&func.name);
+                sym_buf.push('\n');
+            }
+            for sym in view.symbols() {
+                sym_buf.push_str(&sym.name);
+                sym_buf.push('\n');
+            }
+            for seg in view.segments() {
+                sym_buf.push_str(&seg.name);
+                sym_buf.push('\n');
+            }
+        }
+        (pol, sym_buf)
+    } else {
+        (gndli_core::AnalysisPolicy::default(), String::new())
+    };
     let items: Vec<CweFindingItemDto> = page
         .items
         .into_iter()
@@ -804,20 +825,14 @@ pub(crate) fn tool_cwe_scan(
             let promo = promo_by_id.get(f.id.as_str());
             let ungrounded_identifiers = if ground {
                 let code = code_cache.entry(f.func_addr.offset).or_insert_with(|| {
-                    let sel = format_hex_addr(f.func_addr.offset);
-                    match session.resolve_function(&sel) {
-                        Ok(frec) => match session.decompile_function(frec.id) {
-                            Ok(out) => format!("{}\n{}", out.c_code, out.rs_code),
-                            Err(_err) => String::new(),
-                        },
-                        Err(_err) => String::new(),
-                    }
+                    build_finding_grounding_corpus(
+                        session,
+                        policy,
+                        f.func_addr.offset,
+                        &base_symbols,
+                    )
                 });
-                Some(if code.is_empty() {
-                    Vec::new()
-                } else {
-                    ground_finding_identifiers(code, &f.message)
-                })
+                Some(ground_finding_identifiers(code, &f.message))
             } else {
                 None
             };
@@ -850,6 +865,53 @@ pub(crate) fn tool_cwe_scan(
         next_cursor: page.next_cursor,
         truncated: page.truncated,
     })
+}
+
+fn build_finding_grounding_corpus(
+    session: &ProjectSession,
+    policy: gndli_core::AnalysisPolicy,
+    func_offset: u64,
+    base_symbols: &str,
+) -> String {
+    const NON_DECOMP_DISASM_CAP: usize = 512;
+    const FALLBACK_LINEAR_DISASM_CAP: usize = 64;
+
+    let sel = format_hex_addr(func_offset);
+    let mut corpus = String::from(base_symbols);
+    if policy.allow_decompile()
+        && let Ok(frec) = session.resolve_function(&sel)
+        && let Ok(out) = session.decompile_function(frec.id)
+    {
+        corpus.push('\n');
+        corpus.push_str(&out.c_code);
+        corpus.push('\n');
+        corpus.push_str(&out.rs_code);
+        return corpus;
+    }
+    if policy.allow_disasm {
+        let lines = session
+            .disasm(Some(&sel), None, NON_DECOMP_DISASM_CAP)
+            .or_else(|_err| session.disasm(None, Some(&sel), FALLBACK_LINEAR_DISASM_CAP));
+        if let Ok(dis) = lines {
+            for line in dis {
+                corpus.push('\n');
+                corpus.push_str(&line.mnemonic);
+                corpus.push(' ');
+                corpus.push_str(&line.operands);
+            }
+        }
+    }
+    if policy.allow_ir_output
+        && let Ok(ir) = session.format_function_ir(
+            &sel,
+            crate::session_ir::IrOutputMode::Opt,
+            &gndli_ir::IrFormatOptions::default(),
+        )
+    {
+        corpus.push('\n');
+        corpus.push_str(&ir.text);
+    }
+    corpus
 }
 
 pub(crate) fn tool_symbex_reach(

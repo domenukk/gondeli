@@ -262,6 +262,22 @@ pub enum SpecFixupKind {
         /// Width in bytes (`> 0`).
         size_bytes: u32,
     },
+    /// Patch a single constructor's semantics (and optional display) inside the active `SpecModel`.
+    PatchConstructor {
+        /// Optional sub-table name (`None` or empty targets the root `instruction` table).
+        #[serde(default)]
+        table: Option<String>,
+        /// Bit/context pattern expression (after `is`) identifying the constructor.
+        match_pattern: String,
+        /// Optional replacement display template (preserves existing display when `None`).
+        #[serde(default)]
+        display: Option<String>,
+        /// Replacement P-Code semantic body (inside `{ ... }`).
+        action: String,
+        /// Optional mnemonic hint used for disambiguation or lookup when patching a constructor.
+        #[serde(default)]
+        mnemonic: Option<String>,
+    },
 }
 
 impl SpecFixupKind {
@@ -317,6 +333,14 @@ impl SpecFixupKind {
                 if alias.trim().is_empty() || canonical.trim().is_empty() || *size_bytes == 0 {
                     return Err(ProgramError::InvalidFixup(
                         "RegisterAlias requires non-empty names and size_bytes > 0".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::PatchConstructor { match_pattern, .. } => {
+                if match_pattern.trim().is_empty() {
+                    return Err(ProgramError::InvalidFixup(
+                        "PatchConstructor requires a non-empty match_pattern".to_string(),
                     ));
                 }
                 Ok(())
@@ -387,6 +411,8 @@ pub enum DecodeProblemKind {
     TruncatedInstruction,
     /// Unclassified decode or loading problem.
     Other,
+    /// Execution encountered an unmodeled `CALLOTHER` user-defined P-Code operation.
+    UnmodeledUserOp,
 }
 
 /// Diagnostic report emitted by an inner worker when decoding or lifting encounters an anomaly.
@@ -592,5 +618,25 @@ mod tests {
             "steward",
         );
         assert_eq!(res.status, FixupStatus::Applied);
+
+        let patch = SpecFixupKind::PatchConstructor {
+            table: None,
+            match_pattern: "op=0x10".to_string(),
+            display: Some("ADDI r0, imm".to_string()),
+            action: "r0 = r0 + imm;".to_string(),
+            mnemonic: Some("ADDI".to_string()),
+        };
+        assert!(patch.validate().is_ok());
+        let pbytes = postcard::to_allocvec(&patch).expect("encode patch");
+        let pdec: SpecFixupKind = postcard::from_bytes(&pbytes).expect("decode patch");
+        assert_eq!(pdec, patch);
+        let bad_patch = SpecFixupKind::PatchConstructor {
+            table: None,
+            match_pattern: "   ".to_string(),
+            display: None,
+            action: "r0 = 0;".to_string(),
+            mnemonic: None,
+        };
+        assert!(bad_patch.validate().is_err());
     }
 }

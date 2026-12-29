@@ -42,11 +42,20 @@ pub(crate) enum EmuRunToolResponse {
     WithLua(Box<crate::lua_bridge::LuaEmuRunOutcome>),
 }
 
-/// Polymorphic strongly-typed response for `sys_boot` (with or without Lua outcome).
+/// Flattened `sys_boot` response when kernel sanitizers (`kasan`/`kmsan`/`ktsan`/`kmemleak`) are active.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SysBootSanitizedResponse {
+    #[serde(flatten)]
+    pub summary: SysBootSummary,
+    pub sanitizers: gndli_system::sys_sanitizers::SysSanitizerReport,
+}
+
+/// Polymorphic strongly-typed response for `sys_boot` (plain, sanitized, or with Lua outcome).
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(crate) enum SysBootToolResponse {
     Summary(Box<SysBootSummary>),
+    WithSanitizers(Box<SysBootSanitizedResponse>),
     #[cfg(feature = "lua")]
     WithLua(Box<crate::lua_bridge::LuaSysBootOutcome>),
 }
@@ -391,12 +400,38 @@ pub(crate) fn tool_sys_boot(
         exec_mode: args.exec_mode.clone(),
         chip_id: args.chip_id,
     };
+    let san_cfg = gndli_system::sys_sanitizers::SysSanitizerConfig::from_flags(
+        args.kasan.unwrap_or(false),
+        args.kmsan.unwrap_or(false),
+        args.ktsan.unwrap_or(false),
+        args.kmemleak.unwrap_or(false),
+    );
     let lua_input = McpLuaInput {
         script: args.lua_script.as_deref(),
         path: args.lua_path.as_deref(),
         fuel: args.lua_fuel,
         memfs: args.lua_memfs.unwrap_or(false),
     };
+    if san_cfg.any_enabled() {
+        let has_lua = lua_input.script.is_some_and(|s| !s.trim().is_empty())
+            || lua_input.path.is_some_and(|s| !s.trim().is_empty());
+        let has_attack = req
+            .attack
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty() && !a.trim().eq_ignore_ascii_case("none"));
+        if has_lua || has_attack {
+            return Err(AgentError::InvalidArgument(
+                "kernel sanitizers (`kasan`/`kmsan`/`ktsan`/`kmemleak`) cannot be combined with Lua scripts or `attack` modes in `sys_boot`".to_string(),
+            ));
+        }
+        let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
+        return Ok(SysBootToolResponse::WithSanitizers(Box::new(
+            SysBootSanitizedResponse {
+                summary: outcome.summary,
+                sanitizers: outcome.sanitizers,
+            },
+        )));
+    }
     #[cfg(feature = "lua")]
     if let Some(script) = load_optional_mcp_lua(session, &lua_input, eff_sandbox)? {
         let outcome = session.sys_boot_with_lua(req, &script)?;

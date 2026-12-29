@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Clean-room pure-Rust RFC 6455 loopback WebSocket collaboration relay.
+//! Pure-Rust RFC 6455 loopback WebSocket collaboration relay.
 //!
 //! Features:
 //! - Loopback-only binding by default (explicit `allow_non_loopback` opt-in; always forbidden

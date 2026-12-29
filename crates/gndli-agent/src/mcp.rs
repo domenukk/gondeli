@@ -4,7 +4,7 @@
 //! - [`BoundedLineReader`] capping NDJSON wire lines at [`MAX_LINE_BYTES`] (`8 MiB`)
 //! - Live `SandboxMode` and `AnalysisPolicy` meets against the active [`crate::ProjectSession`] on every call
 //! - Registered `#[llm_resource]` providers (`gondeli://project/{info,revision,f0}`)
-//! - Registered `#[llm_prompt]` workflows (`binary_triage`, `vuln_audit` via `md_tmpl::include_template!`)
+//! - Registered `#[llm_prompt]` workflows (`binary_triage`, `vuln_audit`, `firmware_bringup`, `dynamic_bug_hunt` via `md_tmpl::include_template!`)
 //! - Synchronous bridge (`handle_request_str`, `serve_stdio`) backed by a reusable single-threaded
 //!   Tokio runtime AND native async transports (`serve_stdio_async`, `listen_tcp`, `listen_unix`).
 
@@ -35,7 +35,8 @@ mod native {
         McpRuntimeState, ResourceBudgetOverride, build_tool_registry, dispatch_tool_call_inner,
     };
     use crate::mcp_prompts::{
-        BinaryTriage, ProjectF0Resource, ProjectInfoResource, ProjectRevisionResource, VulnAudit,
+        BinaryTriage, DynamicBugHunt, FirmwareBringup, ProjectF0Resource, ProjectInfoResource,
+        ProjectRevisionResource, VulnAudit,
     };
     use crate::mcp_v2::{McpProfile, ToolGroup, tool_group_for_name};
     use crate::sandbox::{SandboxMode, strict_meet_policy, strict_meet_sandbox};
@@ -638,10 +639,12 @@ mod native {
                         .with_resource(ProjectF0Resource)
                         .with_prompt(BinaryTriage)
                         .with_prompt(VulnAudit)
+                        .with_prompt(FirmwareBringup)
+                        .with_prompt(DynamicBugHunt)
                         .build();
                 debug_assert_eq!(
                     crate::mcp_prompts::build_prompt_registry(self.sanitization).len(),
-                    2
+                    4
                 );
                 debug_assert_eq!(
                     crate::mcp_prompts::build_resource_registry(self.sanitization).len(),

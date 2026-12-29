@@ -192,6 +192,7 @@ pub enum ProjectAction {
     /// Build a budgeted first-turn dossier summary.
     Dossier,
     /// Load a binary into the active or named target session.
+    #[serde(alias = "open")]
     Load,
     /// Import C header or `.gdt` type archives.
     ImportTypes,
@@ -793,10 +794,14 @@ pub enum QueryAction {
     TaintConcolic,
     /// Query a fleet index directory.
     Fleet,
-    /// Resolve a malware API hash against built-in symbol tables.
+    /// Resolve 32-bit symbol-name hash (ror13, djb2, fnv1a32, murmur3_32) against standard library export tables.
     ApiHash,
     /// Extract a bounded backward/forward CPG program slice seeded at `addr`.
     CpgSlice,
+    /// Scan executable segments for ROP/JOP/syscall tail sequences (x86_64, aarch64, riscv32, riscv64).
+    Rop,
+    /// Scan loaded segments for standard cryptographic constants (AES, SHA, ChaCha20, Salsa20, CRC32, Curve25519).
+    CryptoScan,
 }
 
 /// Strongly-typed parameters for the MCP v2 `query` composite tool.
@@ -840,7 +845,7 @@ pub struct QueryArgs {
     /// Jaccard similarity threshold (`0.0..=1.0`).
     #[serde(default)]
     pub dedup_threshold: Option<f64>,
-    /// Ground finding identifiers against decompiled source.
+    /// Ground backticked finding identifiers against function symbols, disassembly/Mid-IR, or decompiled output (when allowed).
     #[serde(default)]
     pub ground_identifiers: Option<bool>,
     /// Target function selector.
@@ -863,12 +868,23 @@ pub struct QueryArgs {
     /// Replay witness verification toggle.
     #[serde(default)]
     pub verify_replay: Option<bool>,
-    /// API hash algorithm (`ror13|djb2|fnv1a32|murmur3_32`).
+    /// Symbol-name hash algorithm (`ror13|djb2|fnv1a32|murmur3_32`).
     #[serde(default)]
     pub algo: Option<String>,
-    /// 32-bit API hash target value.
+    /// 32-bit symbol-name hash target value.
     #[serde(default)]
     pub hash: Option<u64>,
+    /// Maximum prefix byte window ahead of each tail instruction for `rop` (`1..=64`).
+    #[serde(default, alias = "max_prefix")]
+    #[schemars(range(min = 1, max = 64))]
+    pub max_prefix_bytes: Option<usize>,
+    /// Maximum gadgets returned by `rop` (`1..=100000`).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100_000))]
+    pub max_gadgets: Option<usize>,
+    /// Restrict `rop` (default `true`) or `crypto_scan` (default `false`) to executable segments.
+    #[serde(default)]
+    pub executable_only: Option<bool>,
     /// Artifact URI for SARIF export.
     #[serde(default)]
     pub binary_uri: Option<String>,

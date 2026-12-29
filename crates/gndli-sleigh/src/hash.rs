@@ -19,6 +19,23 @@ use crate::sla_v4::model::{
 };
 use crate::spec_model::{SpecConstructor, SpecModel};
 
+/// Stable identifier for a single SLEIGH constructor within a compiled specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CtorKey {
+    /// Sub-table identifier (matching keys in `ctor_semantic_hashes`).
+    pub table_id: u32,
+    /// Zero-based constructor index within `table_id`.
+    pub ctor_idx: u32,
+}
+
+impl CtorKey {
+    /// Return `(table_id, ctor_idx)` for lookup in `ctor_semantic_hashes` maps.
+    #[must_use]
+    pub const fn as_pair(self) -> (u32, u32) {
+        (self.table_id, self.ctor_idx)
+    }
+}
+
 /// 256-bit deterministic BLAKE3 digest of a single SLEIGH constructor's semantic template
 /// (independent of display print pieces).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

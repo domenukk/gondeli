@@ -33,28 +33,28 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     let disasm_def = if !allow_disasm && !allow_ir {
         tool_def_from_schema::<DisasmPolicySchema<DisasmAsmOnlyAction>>(
             "disasm",
-            "Assemble a single instruction (action=asm).",
+            "Assemble instructions into verified machine code (action=asm, arch, insn).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
     } else if !allow_ir {
         tool_def_from_schema::<DisasmPolicySchema<DisasmNoIrAction>>(
             "disasm",
-            "Disassemble a function or address range, or assemble an instruction (action=asm).",
+            "Disassemble functions/addresses or assemble instructions (action=disasm|asm, func/addr, insn).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
     } else if !allow_disasm {
         tool_def_from_schema::<DisasmPolicySchema<DisasmNoDisasmAction>>(
             "disasm",
-            "Emit raw/opt Mid-IR or flat P-Code (action=ir|pcode), or assemble an instruction (action=asm).",
+            "Emit Mid-IR or P-Code, or assemble instructions (action=ir|pcode|asm, func/addr, mode, insn).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
     } else {
         tool_def_from_schema::<DisasmArgs>(
             "disasm",
-            "Disassemble a function or address range, emit raw/opt Mid-IR or flat P-Code (action=ir|pcode), or assemble a single instruction (action=asm).",
+            "Disassemble instructions, emit Mid-IR or P-Code, or assemble machine code (action=disasm|ir|pcode|asm, func/addr, mode, insn).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
@@ -62,14 +62,14 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     let verify_def = if allow_decomp {
         tool_def_from_schema::<VerifyArgs>(
             "verify",
-            "Run F0 symbol accounting and F1/F2/F5 equivalence verification rungs (action=rungs), or sandboxed L0/L1/L2 recompilation verification (action=recomp).",
+            "Evaluate F0..F5 equivalence rungs or sandboxed L0..L2 recompilation parity (action=rungs|recomp, rungs, func, cand_func).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
     } else {
         tool_def_from_schema::<VerifyNoDecompSchema>(
             "verify",
-            "Run F0 symbol accounting and F1/F2/F5 equivalence verification rungs (action=rungs).",
+            "Evaluate F0 symbol accounting and F1..F5 equivalence rungs (action=rungs, rungs, func, cand_func).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
@@ -77,14 +77,14 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     let source_def = if allow_decomp {
         tool_def_from_schema::<SourceArgs>(
             "source",
-            "Inspect bidirectional decompiled source overlays or reversible external SourceMount mappings/audits.",
+            "Manage external SourceMount mappings, source-to-binary audits, selector resolution, or source overlays (action=overlay|mount|list|audit|audit_tiers|resolve).",
             ToolEffect::Mutating,
             ToolProvenance::WorkspaceLocal,
         )
     } else {
         tool_def_from_schema::<SourceNoDecompSchema>(
             "source",
-            "Inspect or manage reversible external SourceMount mappings, audits, and selector resolution.",
+            "Manage external SourceMount mappings, source-to-binary audits, and selector resolution (action=mount|unmount|list|audit|audit_ext|audit_tiers|resolve).",
             ToolEffect::Mutating,
             ToolProvenance::WorkspaceLocal,
         )
@@ -92,14 +92,14 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     let export_def = if allow_decomp {
         tool_def_from_schema::<ExportArgs>(
             "export",
-            "Return read-only ISO C11, Rust Edition 2024, or SARIF 2.1.0 previews (never writes files).",
+            "Generate read-only ISO C11, Rust 2024, or OASIS SARIF 2.1.0 previews in memory (action=c|rs|sarif).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
     } else {
         tool_def_from_schema::<ExportNoDecompSchema>(
             "export",
-            "Return read-only OASIS SARIF 2.1.0 previews (never writes files).",
+            "Generate read-only OASIS SARIF 2.1.0 report in memory (action=sarif, promote_f3).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         )
@@ -108,13 +108,13 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     let mut defs = Vec::with_capacity(16);
     defs.push(tool_def_from_schema::<ProjectArgs>(
         "project",
-        "Manage multi-binary workspace targets, first-turn dossier summary, type-archive imports, VCS operations, and project lifecycle.",
+        "Manage workspace targets, load binaries, build first-turn dossier, import type archives, and run jj VCS operations (action=info|dossier|load|import_types|vcs_diff).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<InspectArgs>(
         "inspect",
-        "Read-only inspection of functions, symbols, strings, segments, or raw memory bytes.",
+        "Inspect functions, symbols, strings, segments, or raw memory bytes (action=functions|symbols|strings|segments|read_bytes, filter, addr, len).",
         ToolEffect::ReadOnly,
         ToolProvenance::WorkspaceLocal,
     ));
@@ -122,65 +122,65 @@ pub fn v2_llm_tool_definitions(policy: AnalysisPolicy, allow_decomp: bool) -> Ve
     if allow_decomp {
         defs.push(tool_def_from_schema::<DecompArgs>(
             "decomp",
-            "Decompile a single function (func/addr) or a budgeted batch (funcs/addrs) to ISO C11 or Rust with metrics, optional source map, and optional slicing.",
+            "Decompile single function or budgeted batch to ISO C11 or Rust with metrics and optional slicing (func/addr, funcs/addrs, format).",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         ));
     }
     defs.push(tool_def_from_schema::<MutateArgs>(
         "mutate",
-        "Transactionally apply symbol, comment, type, prototype, patch, indirect-edge, function, or atomic batch mutations.",
+        "Apply transactional symbol, comment, type, prototype, byte-patch, indirect-edge, function, or batch mutations (action, addr, ops).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<QueryArgs>(
         "query",
-        "Run GNDQL queries, CWE security scans, SARIF 2.1.0 reports, API-hash lookup, bounded/snapshot-seeded symbex, taint-concolic, or fleet queries.",
+        "Run GNDQL queries, CWE scans (with F3 promotion), SARIF reports, symbol-hash lookup, ROP/crypto scans, CPG slices, concolic symbex, or fleet queries (action=gndql|cwe_scan|rop|crypto_scan|cpg_slice|symbex|taint_concolic|api_hash).",
         ToolEffect::ReadOnly,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(verify_def);
     defs.push(tool_def_from_schema::<EmuArgs>(
         "emu",
-        "Run user-mode emulation, manage CoW snapshots, seek TTD, inspect DrCov blocks, or commit trace symbiosis.",
+        "Run user-mode emulation with sanitizers/taint/TTD/Lua, manage CoW snapshots, seek TTD, export DrCov, or commit trace symbiosis (action=run|snapshot|ttd|symbiosis|drcov, sanitize, taint).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<SysArgs>(
         "sys",
-        "Boot a clean-room full-system board preset (or run multiple machines in WorldRuntime via action=world_run) and return UART output and fidelity report.",
+        "Boot full-system board presets with optional kernel sanitizers (kasan/kmsan/ktsan/kmemleak) or run multi-node topologies (action=boot|world_run, board, hex, quanta).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<WorldArgs>(
         "world",
-        "Load, orchestrate, pause/resume, step, fault-inject, snapshot/restore, and access serial I/O on a deterministic multi-machine WorldRuntime.",
+        "Orchestrate multi-machine WorldRuntime topologies: load, step, pause/resume, inject link faults, snapshot/restore, and access UART I/O (action, spec, machine, chip).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<PatchToolArgs>(
         "patch",
-        "Read-only assembly (decode-verified when ISA is loaded), code-cave discovery, detour/NOP emission, and in-memory patch/BPS/IPS/section-inject preview (never writes host files).",
+        "Assemble instructions, find code caves, emit detours/NOPs, rewrite ELF64 trampolines/guards, or preview/apply in-memory patches and BPS/IPS deltas (action=asm|caves|rewrite|preview|apply|inject|detour|nop; read-only).",
         ToolEffect::ReadOnly,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(tool_def_from_schema::<DiffArgs>(
         "diff",
-        "Deterministically diff two workspace targets (fast or BSim cascade + struct drift) or migrate annotations (action=migrate).",
+        "Diff two targets (fast or BSim cascade + struct drift), diff function basic blocks, or migrate annotations (action=diff|diff_blocks|migrate, mode, target_a, target_b).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(source_def);
     defs.push(tool_def_from_schema::<AgentsArgs>(
         "agents",
-        "Invoke autonomous helper workflows (wavefront, loader_analyze, spec_synth, deobf_probe, fixup steward barrier, rehost).",
+        "Run autonomous workflows: loader_analyze, loader_plan, spec_synth, fixup barrier, wavefront leases, deobf_probe/deobf_dyn, compile_repair, and firmware rehost (action, board, model).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
     defs.push(export_def);
     defs.push(tool_def_from_schema::<FuzzArgs>(
         "fuzz",
-        "Run a bounded deterministic coverage-guided fuzzing campaign on the active binary.",
+        "Run deterministic coverage-guided fuzzing with CmpLog and snapshot restore on the active binary (entry, input_at, max_iters, seed).",
         ToolEffect::Mutating,
         ToolProvenance::WorkspaceLocal,
     ));
@@ -331,7 +331,7 @@ pub fn full_llm_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def_from_schema::<SysBootArgs>(
             "sys_boot",
-            "Boot a clean-room full-system board preset with a hex image and return UART + fidelity report.",
+            "Boot full-system board preset with optional kernel sanitizers (kasan/kmsan/ktsan/kmemleak) and return UART + fidelity report.",
             ToolEffect::Mutating,
             ToolProvenance::WorkspaceLocal,
         ),
@@ -367,7 +367,7 @@ pub fn full_llm_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def_from_schema::<SpecSynthValidateArgs>(
             "spec_synth_validate",
-            "Validate a declarative SpecModel JSON through the 6-rung clean-room validation ladder.",
+            "Validate declarative SpecModel JSON across the 6-rung ISA validation ladder.",
             ToolEffect::ReadOnly,
             ToolProvenance::WorkspaceLocal,
         ),

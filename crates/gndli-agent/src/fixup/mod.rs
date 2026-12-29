@@ -10,8 +10,12 @@
 //! wavefront (even if validation fails).
 
 mod apply;
+mod patch;
 
-pub(crate) use apply::invalidate_range_caches;
+pub(crate) use apply::{invalidate_range_caches, preserved_compile_config};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use patch::record_runtime_decode_problem;
+pub(crate) use patch::{record_emu_exit_problem, record_sys_exit_problem, sample_emu_bytes};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -127,6 +131,7 @@ impl StewardBarrier {
                 | DecodeProblemKind::BadBaseAddress
                 | DecodeProblemKind::WrongEndianOrArch
                 | DecodeProblemKind::PackedOrEncrypted
+                | DecodeProblemKind::UnmodeledUserOp
         );
         if blocks_spec {
             let _ins_a = self
@@ -140,6 +145,21 @@ impl StewardBarrier {
         }
         self.problems.push(report.clone());
         report
+    }
+
+    // PUBLIC-SDK: record a decode problem deduplicated by (addr, kind, target_id) for loop-safe reporting.
+    /// Record a decode problem only if no entry with the same `(addr, kind, target_id)` already
+    /// exists, returning the existing record on duplicates so execution loops do not spam.
+    pub fn report_decode_problem_dedup(
+        &mut self,
+        report: DecodeProblemReport,
+    ) -> DecodeProblemReport {
+        if let Some(existing) = self.problems.iter().find(|p| {
+            p.addr == report.addr && p.kind == report.kind && p.target_id == report.target_id
+        }) {
+            return existing.clone();
+        }
+        self.report_decode_problem(report)
     }
 
     /// Validate and enqueue a [`LoaderFixupRequest`].

@@ -27,6 +27,8 @@ use crate::rehost_run::{
     TrialSpec, align_down, execute_trial, extract_default_uart, overlaps_non_synth_peripheral,
     rank_refinement_targets, sync_register_counts,
 };
+pub use crate::rehost_skeleton::{BringupSkeletonDto, SkeletonMmioRegion};
+use crate::rehost_skeleton::{BringupSkeletonInput, ObservedDecodeGap, build_bringup_skeleton};
 
 /// Deterministic behavioral model assigned to a synthesized MMIO register.
 ///
@@ -68,6 +70,8 @@ pub struct RehostConfig {
     pub candidate_data_values: Vec<u64>,
     /// Optional deterministic fuzz-fed seed bytes tried when refining a data-like register.
     pub fuzz_seed: Vec<u8>,
+    /// When `true`, emit a deterministic [`BringupSkeletonDto`] (`cit-lua` + `.slaspec`).
+    pub export_skeleton: bool,
 }
 
 impl Default for RehostConfig {
@@ -86,6 +90,7 @@ impl Default for RehostConfig {
             target_output: None,
             candidate_data_values: DEFAULT_DATA_CANDIDATES.to_vec(),
             fuzz_seed: Vec::new(),
+            export_skeleton: false,
         }
     }
 }
@@ -94,7 +99,7 @@ impl Default for RehostConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RehostBoardRequest {
-    /// Board preset name (`aarch64_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
+    /// Board preset name (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
     pub board: String,
     /// Primary firmware image bytes (optional; falls back to active project image when empty).
     pub image: Vec<u8>,
@@ -319,6 +324,9 @@ pub struct RehostReport {
     pub fuzz_config: RehostFuzzSeedConfig,
     /// Deterministic per-round audit log.
     pub rounds: Vec<RehostRoundLog>,
+    /// Optional deterministic `cit-lua` + `.slaspec` bring-up skeleton (`config.export_skeleton`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton: Option<BringupSkeletonDto>,
 }
 
 /// Deterministic ring-buffer polling-loop detector.
@@ -783,6 +791,76 @@ impl RehostAgent {
         };
 
         let fuzz_config = build_fuzz_seed_config(entry_pc, &models);
+        let skeleton = if config.export_skeleton {
+            let mut user_ops = BTreeSet::new();
+            let mut decode_gaps = BTreeMap::new();
+            for hit in &fidelity.machine_fidelity_hits {
+                let is_unmodeled = hit.fidelity.to_string().eq_ignore_ascii_case("unmodeled");
+                if is_unmodeled {
+                    let cleaned = hit
+                        .component
+                        .strip_prefix("userop:")
+                        .or_else(|| hit.component.strip_prefix("callother:"))
+                        .unwrap_or(hit.component.as_str())
+                        .trim();
+                    if !cleaned.is_empty() && !cleaned.starts_with("mmio") {
+                        let _i = user_ops.insert(cleaned.to_string());
+                    }
+                }
+            }
+            match &current.exit {
+                SysExit::UnmodeledAccess {
+                    size: 0, component, ..
+                } => {
+                    let _i = user_ops.insert(component.clone());
+                }
+                SysExit::EmuExit {
+                    exit: gndli_emu::EmuExit::UnmodeledOp { name, addr, .. },
+                    ..
+                } => {
+                    let _i = user_ops.insert(name.clone());
+                    let raw = machine.chip_mut(chip_id).map_or_else(Vec::new, |c| {
+                        crate::fixup::sample_emu_bytes(c.emu_mut(), *addr, 16)
+                    });
+                    let _p = decode_gaps.insert(
+                        addr.offset,
+                        ObservedDecodeGap {
+                            addr: addr.offset,
+                            raw_bytes: raw,
+                            detail: format!("unmodeled userop `{name}`"),
+                        },
+                    );
+                }
+                SysExit::EmuExit {
+                    exit: gndli_emu::EmuExit::DecodeError { addr, msg },
+                    ..
+                } => {
+                    let raw = machine.chip_mut(chip_id).map_or_else(Vec::new, |c| {
+                        crate::fixup::sample_emu_bytes(c.emu_mut(), *addr, 16)
+                    });
+                    let _p = decode_gaps.insert(
+                        addr.offset,
+                        ObservedDecodeGap {
+                            addr: addr.offset,
+                            raw_bytes: raw,
+                            detail: msg.clone(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+            Some(build_bringup_skeleton(&BringupSkeletonInput {
+                arch: &profile.arch,
+                endian: &profile.endian,
+                board: profile.board.as_deref(),
+                models: &models,
+                remaining_unmapped: &fidelity.remaining_unmapped,
+                user_ops: &user_ops,
+                decode_gaps: &decode_gaps,
+            }))
+        } else {
+            None
+        };
 
         Ok(RehostReport {
             outcome,
@@ -795,6 +873,7 @@ impl RehostAgent {
             fidelity,
             fuzz_config,
             rounds,
+            skeleton,
         })
     }
 

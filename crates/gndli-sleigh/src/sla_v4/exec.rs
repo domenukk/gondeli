@@ -5,6 +5,7 @@ use gndli_core::Address;
 use crate::backend::{RawContextEffect, RawDecoded};
 use crate::context::{ContextState, MAX_CONTEXT_BYTES};
 use crate::error::SleighError;
+use crate::hash::CtorKey;
 use crate::sla_v4::arena::{NONE_U32, SlaArena, Span};
 use crate::sla_v4::lut::RootLut16Table;
 use crate::sla_v4::model::{
@@ -703,6 +704,57 @@ impl<'a> ParseTree<'a> {
 /// Decode one instruction at `addr` from `bytes` under `ctx` using a parsed [`SlaSpec`],
 /// optionally accelerating root dispatch with `root_lut` and skipping display formatting
 /// when `exec_only` is `true`.
+fn collect_tree_ctors(tree: &ParseTree<'_>, out: &mut Vec<CtorKey>) {
+    for node in &tree.nodes {
+        if let NodeKind::Subtable {
+            table_id, ctor_idx, ..
+        } = node.kind
+        {
+            out.push(CtorKey { table_id, ctor_idx });
+        }
+    }
+}
+
+pub(crate) fn matched_constructors_with_lut(
+    spec: &SlaSpec,
+    root_lut: Option<&RootLut16Table>,
+    addr: Address,
+    bytes: &[u8],
+    ctx: ContextState,
+) -> Option<Vec<CtorKey>> {
+    let ctx_words = ctx_state_to_ghidra_words(ctx);
+    let tree = match ParseTree::resolve(spec, root_lut, addr, 0, bytes, ctx_words) {
+        Ok(t) => t,
+        Err(_err) => return None,
+    };
+    let mut out = Vec::new();
+    collect_tree_ctors(&tree, &mut out);
+    let root_len = tree.nodes[tree.root_idx].length;
+    let req_delay = tree
+        .ctor_of(tree.root_idx)
+        .filter(|c| c.main_tpl != NONE_U32)
+        .map_or(0, |c| {
+            spec.arena.construct_tpls[c.main_tpl as usize].delay_slot as usize
+        });
+    let mut delay_bytes = 0usize;
+    let mut cur_off = root_len;
+    while delay_bytes < req_delay {
+        let daddr = Address {
+            space: addr.space,
+            offset: addr.offset.wrapping_add(cur_off as u64),
+        };
+        let dtree = match ParseTree::resolve(spec, root_lut, daddr, cur_off, bytes, ctx_words) {
+            Ok(t) => t,
+            Err(_err) => return None,
+        };
+        let dlen = dtree.nodes[dtree.root_idx].length;
+        collect_tree_ctors(&dtree, &mut out);
+        delay_bytes = delay_bytes.checked_add(dlen)?;
+        cur_off = cur_off.checked_add(dlen)?;
+    }
+    Some(out)
+}
+
 pub(crate) fn decode_instruction_with_lut(
     spec: &SlaSpec,
     root_lut: Option<&RootLut16Table>,

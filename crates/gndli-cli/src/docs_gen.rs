@@ -5,6 +5,34 @@ use std::fmt::Write as _;
 
 use crate::args::ALL_SUBCOMMANDS;
 
+/// Emulation-first display order for top-level help and `docs/CLI.md` generation.
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Emulation & Rehosting",
+        &["run", "emu", "sys", "world", "rehost", "debug"],
+    ),
+    (
+        "Bug Finding & Instrumentation",
+        &["fuzz", "rewrite", "patch", "asm", "query", "diff", "verify"],
+    ),
+    (
+        "Projects, Specs & Servers",
+        &["project", "spec", "serve", "mcp", "web", "collab"],
+    ),
+    (
+        "Inspection & Static Analysis",
+        &[
+            "info",
+            "load",
+            "disasm",
+            "objdump",
+            "ir",
+            "unpack",
+            "decompile",
+        ],
+    ),
+];
+
 /// Return formatted help text for the CLI or a specific subcommand.
 #[must_use]
 pub fn usage(topic: Option<&str>) -> &'static str {
@@ -47,6 +75,8 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "         [--lua-script PATH | --lua-path PATH] [--lua-fuel N] [--lua-memfs | --lua-dir DIR]\n",
             "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
             "Boards: aarch64_virt, aarch64_virt_el2, arm_virt, riscv64_virt, cortex_m33_tz, dual_chip_soc, x86_64_pc\n",
+            "Note: other shared observability flags (--strace, --trace-blocks, --drcov, --jit-stats, --record-ttd, --sanitize)\n",
+            "      parse uniformly and fail closed with exit 2 on `sys` (use `gndli emu` or `gndli run`).\n",
         ),
         Some("world") => crate::args_world::WORLD_USAGE,
         Some("query") => concat!(
@@ -91,12 +121,22 @@ pub fn usage(topic: Option<&str>) -> &'static str {
         Some("fuzz") => {
             "Usage: gndli fuzz <binary> [--engine builtin|libafl] [--entry HEX] [--at HEX] [--run-until HEX] [--from-snapshot FILE] [--stop-at HEX] [--input-at HEX] [--input-len-reg REG] [--input-max-len N] [--max-iters N] [--max-insns N] [--seed N] [--jit] [--no-calibration] [--no-cmplog] [--colorization] [--no-tokens] [--no-splice] [--power-schedule fast|explore|exploit] [--stop-on-crash] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
         }
-        Some("rehost") => {
-            "Usage: gndli rehost <binary> [--board aarch64_virt|aarch64_virt_el2|arm_virt|riscv64_virt|cortex_m33_tz|dual_chip_soc|x86_64_pc] [--profile FILE] [--load-addr HEX] [--entry HEX] [--uart-base HEX] [--max-rounds N] [--steps-per-round N] [--target-output STR] [--out PATH] [--profile-format json|toml] [--fuzz-config-out PATH] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n"
-        }
-        Some("serve") => {
-            "Usage: gndli serve <mcp|collab|web|daemon> [ARGS...]\n  daemon [--target ID] [--bind ADDR] [--registry PATH [--prune-older-than SECS]] [--tap-socket PATH] [--dry-run]\n  Note: `gndli serve mcp` defaults to --profile v2 (16 compact tools); `gndli mcp` defaults to --profile full (31 tools).\n"
-        }
+        Some("rehost") => concat!(
+            "Usage: gndli rehost <binary> [--board aarch64_virt|aarch64_virt_el2|arm_virt|riscv64_virt|cortex_m33_tz|dual_chip_soc|x86_64_pc]\n",
+            "         [--profile FILE] [--load-addr HEX] [--entry HEX] [--uart-base HEX] [--max-rounds N] [--steps-per-round N]\n",
+            "         [--target-output STR] [--out PATH] [--profile-format json|toml] [--fuzz-config-out PATH]\n",
+            "         [OBSERVABILITY/LUA FLAGS] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
+            "  Note: shared observability/Lua flags parse uniformly; unsupported flags fail closed with exit 2.\n",
+        ),
+        Some("serve") => concat!(
+            "Usage: gndli serve <mcp|web|collab|world|daemon> [ARGS...]\n",
+            "  mcp    [--profile v2|full|ghidra-compat] [MCP FLAGS...]  (defaults to --profile v2; 16 compact tools)\n",
+            "  web    [--bind 127.0.0.1:8080] [WEB FLAGS...]            (loopback static web workbench HTTP server)\n",
+            "  collab [--bind 127.0.0.1:8765] [COLLAB FLAGS...]         (loopback WebSocket collaboration relay)\n",
+            "  world  <spec.toml|json> [--bind 127.0.0.1:8090] [ARGS...] (alias for `gndli world serve`)\n",
+            "  daemon [--target ID] [--bind ADDR] [--registry PATH [--prune-older-than SECS]] [--tap-socket PATH] [--dry-run]\n",
+            "  Note: `gndli serve mcp` defaults to --profile v2 (16 compact tools); `gndli mcp` defaults to --profile full (31 tools).\n",
+        ),
         Some("project") => concat!(
             "Usage: gndli project <info|source-mount|source-list|source-unmount|source-audit|check-docs|annotate|vcs|index|check|workspace> [ARGS...]\n",
             "  info <binary> [--base HEX] [--arch NAME] [--json]\n",
@@ -136,43 +176,46 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "         [--sleigh-dir DIR] [--cache DIR] <binary>...\n",
         ),
         _ => concat!(
-            "gndli — Gondeli reverse-engineering CLI\n\n",
+            "gndli — Gondeli emulation, rehosting, and binary-analysis CLI\n\n",
             "Usage:\n  gndli [OPTIONS] <COMMAND> [ARGS]\n\n",
             "Global options:\n",
-            "  -h, --help             Show help text\n",
-            "  -V, --version          Show version\n",
+            "  -h, --help                Show help text\n",
+            "  -V, --version             Show version\n",
             "      --json                Emit structured JSON output\n",
             "      --format FMT          Global output format (table|json|jsonl|sarif)\n",
             "      --secure[=BOOL]       Enable fail-closed sandbox mode (true|false)\n",
             "      --secure-os[=BOOL]    Re-exec inside Linux bubblewrap (bwrap) namespace sandbox (implies --secure)\n",
             "      --no-decompile[=BOOL] Forbid C/Rust decompilation and export (monotonic; allows disasm/ir/pcode)\n\n",
-            "Commands:\n",
+            "Emulation & Rehosting:\n",
+            "  run        Run a static or dynamic Linux ELF via qemu-user emulation\n",
+            "  emu        Run user-mode emulation (--jit, --gdb, --gdb-source, --drcov, --sanitize)\n",
+            "  sys        Boot a full-system board preset (--el2, --smp, --kernel, --jit, --gdb)\n",
+            "  world      Run, inspect, or serve a multi-machine deterministic world\n",
+            "  rehost     Run autonomous iterative firmware rehosting or replay a saved profile\n",
+            "  debug      Run deterministic crash root-cause analysis (`debug rca`)\n\n",
+            "Bug Finding & Instrumentation:\n",
+            "  fuzz       Run deterministic coverage-guided fuzzing (builtin or libafl)\n",
+            "  rewrite    Rewrite an ELF64 (x86_64/AArch64) with PT_LOAD trampoline hooks\n",
+            "  patch      Patch a binary on disk, emit BPS1 deltas, or find code caves\n",
+            "  asm        Assemble instructions via two-tier MiniAssembler / SleighAssembler\n",
+            "  query      Run a GNDQL query or built-in CWE scan (--format sarif)\n",
+            "  diff       Deterministically diff two binaries\n",
+            "  verify     Evaluate fidelity verification rungs\n\n",
+            "Projects, Specs & Servers:\n",
+            "  project    Inspect project metadata or external SourceMount overlays\n",
+            "  spec       Validate, render, or install SLEIGH specs and multi-call `gndli-*` links\n",
+            "  serve      Unified server entry point (`serve mcp|web|collab|world|daemon`)\n",
+            "  mcp        Serve stdio MCP v2 JSON-RPC (default full profile; `serve mcp` uses v2)\n",
+            "  web        Run the loopback static web workbench server (alias: `serve web`)\n",
+            "  collab     Run the RFC 6455 loopback WebSocket relay (alias: `serve collab`)\n\n",
+            "Inspection & Static Analysis:\n",
             "  info       Inspect binary format, architecture, counts, and byte patterns\n",
             "  load       Load a binary into ProgramDb (optional WAL)\n",
             "  disasm     Disassemble instructions (binary or standalone Capstone-style --hex/--stdin)\n",
+            "  objdump    Drop-in GNU objdump-compatible disassembler and binary inspector\n",
             "  ir         Emit raw/optimized Mid-IR or flat SLEIGH P-Code\n",
-            "  decompile  Decompile to C11, Rust, JSON, export-c, or export-rs\n",
-            "  emu        Run user-mode emulation (--jit, --gdb, --gdb-source, --drcov, --sanitize)\n",
-            "  run        Run a static or dynamic Linux ELF via qemu-user emulation\n",
-            "  sys        Boot a full-system board preset (--el2, --smp, --kernel, --jit, --gdb)\n",
-            "  world      Run, inspect, or serve a multi-machine deterministic world\n",
-            "  query      Run a GNDQL query or built-in CWE scan (--format sarif)\n",
-            "  verify     Evaluate fidelity verification rungs\n",
-            "  diff       Deterministically diff two binaries\n",
             "  unpack     Unpack a UPX (NRV2B/2D/2E) binary via pure-Rust loader\n",
-            "  patch      Patch a binary on disk, emit BPS1 deltas, or find code caves\n",
-            "  rewrite    Rewrite an ELF64 (x86_64/AArch64) with PT_LOAD trampoline hooks\n",
-            "  asm        Assemble instructions via two-tier MiniAssembler / SleighAssembler\n",
-            "  fuzz       Run deterministic coverage-guided fuzzing (builtin or libafl)\n",
-            "  rehost     Run autonomous iterative firmware rehosting or replay a saved profile\n",
-            "  serve      Run mcp (default v2 profile), collab, or web server\n",
-            "  project    Inspect project metadata or external SourceMount overlays\n",
-            "  mcp        Serve stdio MCP v2 JSON-RPC (default full profile)\n",
-            "  collab     Run the RFC 6455 loopback WebSocket relay\n",
-            "  web        Run the loopback static web workbench server\n",
-            "  debug      Run deterministic crash root-cause analysis (`debug rca`)\n",
-            "  spec       Validate, render, or install SLEIGH specs and multi-call `gndli-*` links\n",
-            "  objdump    Drop-in GNU objdump-compatible disassembler and binary inspector\n\n",
+            "  decompile  Decompile to C11, Rust, JSON, export-c, or export-rs\n\n",
             "Environment:\n",
             "  GONDELI_SLEIGH_DIR      Directory containing SLEIGH processor specs\n",
             "  GONDELI_GHIDRA_SLA_DIR  Fallback Ghidra Processors SLEIGH directory\n",
@@ -184,18 +227,27 @@ pub fn usage(topic: Option<&str>) -> &'static str {
     }
 }
 
-/// Render a canonical markdown appendix section covering any subcommand missing from `existing`.
+/// Render a canonical markdown appendix section covering any subcommand missing from `existing`,
+/// emitted in emulation-first grouped order (followed by any ungrouped `ALL_SUBCOMMANDS` entry).
 #[must_use]
 pub fn missing_subcommand_sections(existing: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    for &sub in ALL_SUBCOMMANDS {
+    let mut append_if_missing = |sub: &'static str| {
         let heading = format!("### `{sub}`");
-        if !existing.contains(&heading) {
+        if !existing.contains(&heading) && !out.iter().any(|(name, _)| *name == sub) {
             let mut block = String::new();
             let _w1 = writeln!(block, "\n### `{sub}`\n");
             let _w2 = writeln!(block, "```text\n{}```", usage(Some(sub)));
             out.push((sub, block));
         }
+    };
+    for &(_group, members) in COMMAND_GROUPS {
+        for &sub in members {
+            append_if_missing(sub);
+        }
+    }
+    for &sub in ALL_SUBCOMMANDS {
+        append_if_missing(sub);
     }
     out
 }

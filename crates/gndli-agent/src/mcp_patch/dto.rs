@@ -1,36 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Strongly-typed argument and response DTOs for the read-only MCP v2 `patch` tool.
 
-use schemars::JsonSchema;
+use std::borrow::Cow;
+use std::fmt;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::error::AgentError;
+use crate::codec::parse_address;
 use crate::mcp_types::{BudgetArgs, HexAddr};
-
-/// Host-path keys flagged with an explicit read-only message when rejected by `deny_unknown_fields`.
-const FORBIDDEN_HOST_PATH_KEYS: &[&str] = &[
-    "out",
-    "output",
-    "out_path",
-    "output_path",
-    "path",
-    "file",
-    "input",
-    "input_path",
-    "patch_file",
-    "delta_file",
-    "payload_file",
-    "apply",
-    "bps_out",
-    "ips_out",
-    "backup",
-    "backup_path",
-    "sleigh_dir",
-    "cache",
-    "cache_dir",
-    "dest",
-    "dir",
-];
 
 /// Action selector for the strictly read-only MCP v2 `patch` composite tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +31,124 @@ pub enum PatchAction {
     Detour,
     /// Emit an architectural NOP sled of length `nop_len`.
     Nop,
+    /// Rewrite an ELF64 (`x86_64`/`aarch64`) image in memory with `PT_LOAD` trampoline hooks.
+    Rewrite,
+}
+
+/// Strongly-typed page alignment input accepting an integer (`4096`) or hex string (`"0x1000"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct PageAlignArg(pub u64);
+
+impl<'de> Deserialize<'de> for PageAlignArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PageAlignVisitor;
+        impl Visitor<'_> for PageAlignVisitor {
+            type Value = PageAlignArg;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a page alignment integer or hex string (e.g. 4096 or \"0x1000\")")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PageAlignArg(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_address(v).map(PageAlignArg).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(PageAlignVisitor)
+    }
+}
+
+impl JsonSchema for PageAlignArg {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("PageAlignArg")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": ["integer", "string"] })
+    }
+}
+
+/// Instrumentation stub kind selector for `patch(action="rewrite")`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum PatchRewriteStubKind {
+    /// Pass-through trampoline (displaced prologue + jump back).
+    #[default]
+    None,
+    /// Stack-canary integrity check (`canary_value`).
+    StackCanary,
+    /// Return-address bounds guard (`allowed_low`..`allowed_high`).
+    ReturnAddressGuard,
+    /// Caller-supplied position-independent machine-code bytes (`bytes_hex`).
+    CustomMachineCode,
+}
+
+/// Nested instrumentation stub payload for [`PatchRewriteHookArg`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(inline)]
+pub enum PatchRewriteStubArg {
+    /// Pass-through trampoline (displaced prologue + jump back).
+    None,
+    /// Stack-canary integrity check.
+    StackCanary {
+        /// Expected 64-bit canary value (defaults to `0xd6ca_4a79_5afe_c0de` when omitted).
+        #[serde(default)]
+        canary_value: Option<HexAddr>,
+    },
+    /// Return-address bounds guard (`allowed_low <= ret_addr < allowed_high`).
+    ReturnAddressGuard {
+        /// Inclusive lower bound of valid return addresses.
+        allowed_low: HexAddr,
+        /// Exclusive upper bound of valid return addresses.
+        allowed_high: HexAddr,
+    },
+    /// Position-independent machine-code stub bytes.
+    CustomMachineCode {
+        /// Hex-encoded machine-code bytes (`<= 64 KiB`, 4-byte aligned on `aarch64`).
+        #[serde(alias = "hex", alias = "custom_hex")]
+        bytes_hex: String,
+    },
+}
+
+/// Single trampoline hook specification for `patch(action="rewrite")`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchRewriteHookArg {
+    /// Virtual address of the instruction boundary to overwrite with a detour.
+    #[serde(alias = "va", alias = "addr")]
+    pub target_va: HexAddr,
+    /// Displaced prologue byte length (`>= 5` on `x86_64`; `>= 16` and multiple of 4 on `aarch64`).
+    #[serde(alias = "len")]
+    #[schemars(range(min = 4, max = 4096))]
+    pub displaced_len: usize,
+    /// Flat stub kind selector (`none|stack_canary|return_address_guard|custom_machine_code`).
+    #[serde(default)]
+    pub kind: Option<PatchRewriteStubKind>,
+    /// Nested stub specification object (alternative to flat `kind`).
+    #[serde(default)]
+    pub stub: Option<PatchRewriteStubArg>,
+    /// Expected 64-bit canary constant for `stack_canary`.
+    #[serde(default)]
+    pub canary_value: Option<HexAddr>,
+    /// Inclusive lower return-address bound for `return_address_guard`.
+    #[serde(default)]
+    pub allowed_low: Option<HexAddr>,
+    /// Exclusive upper return-address bound for `return_address_guard`.
+    #[serde(default)]
+    pub allowed_high: Option<HexAddr>,
+    /// Hex-encoded machine-code bytes for `custom_machine_code`.
+    #[serde(default, alias = "hex", alias = "custom_hex")]
+    pub bytes_hex: Option<String>,
 }
 
 /// Delta patch container format selector for `patch(action="apply")`.
@@ -95,13 +192,12 @@ pub enum PatchModeArg {
 
 /// Strongly-typed parameters for the strictly read-only MCP v2 `patch` composite tool.
 ///
-/// Anti-gaming invariant: `#[serde(deny_unknown_fields)]` ensures host file-path/output keys
-/// (`path`, `out`, `output`, `bps_out`, etc.) are absent from the schema and rejected at
-/// deserialization time.
+/// `#[serde(deny_unknown_fields)]` enforces an in-memory-only parameter schema allowlist with no
+/// host filesystem path fields.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PatchToolArgs {
-    /// Read-only patch action (`asm|caves|preview|apply|inject|detour|nop`).
+    /// Read-only patch action (`asm|caves|preview|apply|inject|detour|nop|rewrite`).
     pub action: PatchAction,
     /// Target architecture (`x86_64`, `aarch64`, `arm`, `thumb`, `riscv64`, etc.).
     pub arch: Option<String>,
@@ -150,24 +246,13 @@ pub struct PatchToolArgs {
     pub expected_blake3: Option<String>,
     /// Also include IPS delta hex in `preview`.
     pub include_ips: Option<bool>,
+    /// Trampoline hook specifications for `rewrite`.
+    pub hooks: Option<Vec<PatchRewriteHookArg>>,
+    /// Page alignment for the appended `PT_LOAD` trampoline cave in `rewrite` (`0x1000`).
+    pub page_align: Option<PageAlignArg>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,
-}
-
-/// Improve serde `deny_unknown_fields` errors on `PatchToolArgs` when a caller passes a
-/// forbidden host file/output key (`out`, `path`, `bps_out`, etc.).
-pub(crate) fn format_patch_deser_error(err: &serde_json::Error) -> AgentError {
-    let raw = err.to_string();
-    for &key in FORBIDDEN_HOST_PATH_KEYS {
-        let needle = format!("unknown field `{key}`");
-        if raw.contains(&needle) {
-            return AgentError::InvalidArgument(format!(
-                "MCP `patch` is strictly read-only; field `{key}` is forbidden (use `gndli patch --out`)"
-            ));
-        }
-    }
-    AgentError::InvalidArgument(format!("invalid `patch` arguments: {raw}"))
 }
 
 /// Output of assembling an instruction sequence with optional SLEIGH decode-back verification.
@@ -283,6 +368,33 @@ pub(crate) struct PatchNopResponse {
     pub hex: String,
 }
 
+/// Installed trampoline metadata entry inside [`PatchRewriteResponse`].
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PatchRewriteTrampolineDto {
+    pub target_va: String,
+    pub target_file_offset: String,
+    pub displaced_len: usize,
+    pub trampoline_va: String,
+    pub resume_va: String,
+    pub trampoline_len: usize,
+}
+
+/// Typed response for `patch(action="rewrite")`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PatchRewriteResponse {
+    pub read_only: bool,
+    pub arch: String,
+    pub cave_vaddr: String,
+    pub cave_file_offset: String,
+    pub cave_len: u64,
+    pub hooks_applied: usize,
+    pub trampolines: Vec<PatchRewriteTrampolineDto>,
+    pub orig_blake3: String,
+    pub patched_blake3: String,
+    pub bps_hex: String,
+    pub rewritten_hex: String,
+}
+
 /// Polymorphic strongly-typed response for `patch` tool actions.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
@@ -294,4 +406,5 @@ pub(crate) enum PatchToolResponse {
     Inject(PatchInjectResponse),
     Detour(PatchDetourResponse),
     Nop(PatchNopResponse),
+    Rewrite(PatchRewriteResponse),
 }

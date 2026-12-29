@@ -10,10 +10,11 @@ use crate::codec::{decode_hex, encode_hex, format_hex_addr, parse_arch};
 use crate::error::AgentError;
 use gndli_core::{ArchId, Endianness, Perms};
 use gndli_loader::{
-    BinaryFormat, MAX_PATCH_FILE_BYTES, PatchMode, PatchOp, append_container_section_in_slice,
-    apply_bps, apply_ips, apply_patches_bytes_with_mode, detect_format, encode_bps, encode_ips,
-    find_code_caves, is_macho_fat, parse_macho_fat, patch_macho_fat_slice,
-    resolve_va_to_file_offset, verify_macho_adhoc, verify_macho_adhoc_slice,
+    BinaryFormat, DEFAULT_REWRITE_PAGE_ALIGN, InstrumentationStub, MAX_PATCH_FILE_BYTES, PatchMode,
+    PatchOp, RewriteHook, append_container_section_in_slice, apply_bps, apply_ips,
+    apply_patches_bytes_with_mode, detect_format, encode_bps, encode_ips, find_code_caves,
+    is_macho_fat, parse_macho_fat, patch_macho_fat_slice, resolve_va_to_file_offset,
+    rewrite_elf_bytes, verify_macho_adhoc, verify_macho_adhoc_slice,
 };
 use gndli_sleigh::{CompiledIsa, MiniAssembler, emit_detour, emit_nop_sled};
 mod dto;
@@ -43,6 +44,12 @@ const MCP_MAX_CAVES: usize = 4_096;
 
 /// Maximum NOP sled byte length returned by a single MCP `patch.nop` call.
 const MCP_MAX_NOP_BYTES: usize = 65_536;
+
+/// Default 64-bit stack-canary constant when `canary_value` is omitted in `patch.rewrite`.
+const DEFAULT_REWRITE_CANARY: u64 = 0xd6ca_4a79_5afe_c0de;
+
+/// Maximum custom machine-code stub length (`64 KiB`) accepted by `patch.rewrite`.
+const MAX_REWRITE_STUB_BYTES: usize = 64 * 1024;
 
 /// BPS1 patch container header magic and trailing 3×CRC32 footer length.
 const BPS_MAGIC: &[u8] = b"BPS1";
@@ -650,6 +657,9 @@ pub(crate) fn handle_patch_tool(
         PatchAction::Inject => handle_patch_inject(args).map(PatchToolResponse::Inject),
         PatchAction::Detour => handle_patch_detour(args).map(PatchToolResponse::Detour),
         PatchAction::Nop => handle_patch_nop(args).map(PatchToolResponse::Nop),
+        PatchAction::Rewrite => {
+            handle_patch_rewrite(workspace, args).map(PatchToolResponse::Rewrite)
+        }
     }
 }
 
@@ -952,5 +962,183 @@ fn handle_patch_nop(args: &PatchToolArgs) -> Result<PatchNopResponse, AgentError
         arch: arch.to_string(),
         len: bytes.len(),
         hex: encode_hex(&bytes),
+    })
+}
+
+fn convert_rewrite_hook_arg(arg: &PatchRewriteHookArg) -> Result<RewriteHook, AgentError> {
+    if arg.kind.is_some() && arg.stub.is_some() {
+        return Err(AgentError::InvalidArgument(
+            "patch.rewrite hook accepts at most one of flat `kind` or nested `stub`".to_string(),
+        ));
+    }
+    let target_va = arg.target_va.parse_u64()?;
+    let stub = if let Some(ref nested) = arg.stub {
+        match nested {
+            PatchRewriteStubArg::None => InstrumentationStub::None,
+            PatchRewriteStubArg::StackCanary { canary_value } => {
+                let canary = match canary_value.as_ref().or(arg.canary_value.as_ref()) {
+                    Some(v) => v.parse_u64()?,
+                    None => DEFAULT_REWRITE_CANARY,
+                };
+                InstrumentationStub::StackCanary {
+                    canary_value: canary,
+                }
+            }
+            PatchRewriteStubArg::ReturnAddressGuard {
+                allowed_low,
+                allowed_high,
+            } => InstrumentationStub::ReturnAddressGuard {
+                allowed_low: allowed_low.parse_u64()?,
+                allowed_high: allowed_high.parse_u64()?,
+            },
+            PatchRewriteStubArg::CustomMachineCode { bytes_hex } => {
+                let bytes = decode_hex_bounded(bytes_hex, "hooks[].stub.bytes_hex")?;
+                if bytes.is_empty() || bytes.len() > MAX_REWRITE_STUB_BYTES {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "patch.rewrite `custom_machine_code` must be 1..={MAX_REWRITE_STUB_BYTES} bytes"
+                    )));
+                }
+                InstrumentationStub::CustomMachineCode { bytes }
+            }
+        }
+    } else {
+        match arg.kind.unwrap_or_default() {
+            PatchRewriteStubKind::None => InstrumentationStub::None,
+            PatchRewriteStubKind::StackCanary => {
+                let canary = match arg.canary_value.as_ref() {
+                    Some(v) => v.parse_u64()?,
+                    None => DEFAULT_REWRITE_CANARY,
+                };
+                InstrumentationStub::StackCanary {
+                    canary_value: canary,
+                }
+            }
+            PatchRewriteStubKind::ReturnAddressGuard => {
+                let low = arg.allowed_low.as_ref().ok_or_else(|| {
+                    AgentError::InvalidArgument(
+                        "patch.rewrite `return_address_guard` requires `allowed_low`".to_string(),
+                    )
+                })?;
+                let high = arg.allowed_high.as_ref().ok_or_else(|| {
+                    AgentError::InvalidArgument(
+                        "patch.rewrite `return_address_guard` requires `allowed_high`".to_string(),
+                    )
+                })?;
+                InstrumentationStub::ReturnAddressGuard {
+                    allowed_low: low.parse_u64()?,
+                    allowed_high: high.parse_u64()?,
+                }
+            }
+            PatchRewriteStubKind::CustomMachineCode => {
+                let raw = arg.bytes_hex.as_deref().ok_or_else(|| {
+                    AgentError::InvalidArgument(
+                        "patch.rewrite `custom_machine_code` requires `bytes_hex`".to_string(),
+                    )
+                })?;
+                let bytes = decode_hex_bounded(raw, "hooks[].bytes_hex")?;
+                if bytes.is_empty() || bytes.len() > MAX_REWRITE_STUB_BYTES {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "patch.rewrite `custom_machine_code` must be 1..={MAX_REWRITE_STUB_BYTES} bytes"
+                    )));
+                }
+                InstrumentationStub::CustomMachineCode { bytes }
+            }
+        }
+    };
+    Ok(RewriteHook {
+        target_va,
+        displaced_len: arg.displaced_len,
+        stub,
+    })
+}
+
+fn load_rewrite_orig_bytes(
+    workspace: &AgentWorkspace,
+    args: &PatchToolArgs,
+) -> Result<Vec<u8>, AgentError> {
+    if let Some(orig_hex) = args.orig_hex.as_deref() {
+        return decode_hex_bounded(orig_hex, "orig_hex");
+    }
+    let sess = workspace.active_session();
+    let inner = sess.lock()?;
+    let raw = inner.raw_image_bytes.as_deref().ok_or_else(|| {
+        AgentError::InvalidArgument(
+            "patch.rewrite requires `orig_hex` or a binary loaded in the active session"
+                .to_string(),
+        )
+    })?;
+    if raw.len() > MCP_MAX_PATCH_BYTES {
+        return Err(AgentError::InvalidArgument(format!(
+            "MCP patch.rewrite active binary ({} bytes) exceeds limit {MCP_MAX_PATCH_BYTES} bytes",
+            raw.len()
+        )));
+    }
+    Ok(raw.to_vec())
+}
+
+fn handle_patch_rewrite(
+    workspace: &AgentWorkspace,
+    args: &PatchToolArgs,
+) -> Result<PatchRewriteResponse, AgentError> {
+    if let Some(PageAlignArg(align_raw)) = args.page_align {
+        let align = if align_raw == 0 {
+            DEFAULT_REWRITE_PAGE_ALIGN
+        } else {
+            align_raw
+        };
+        if !(0x1000..=0x0100_0000).contains(&align) || !align.is_power_of_two() {
+            return Err(AgentError::InvalidArgument(format!(
+                "`page_align` {align:#x} must be a power of two in 0x1000..=0x1000000"
+            )));
+        }
+        if align != DEFAULT_REWRITE_PAGE_ALIGN {
+            return Err(AgentError::InvalidArgument(format!(
+                "MCP patch.rewrite supports 4 KiB `page_align` ({DEFAULT_REWRITE_PAGE_ALIGN:#x}); got {align:#x}"
+            )));
+        }
+    }
+    let hook_args = args.hooks.as_deref().ok_or_else(|| {
+        AgentError::InvalidArgument("patch.rewrite requires non-empty `hooks` array".to_string())
+    })?;
+    if hook_args.is_empty() {
+        return Err(AgentError::InvalidArgument(
+            "patch.rewrite requires at least one entry in `hooks`".to_string(),
+        ));
+    }
+    let mut hooks = Vec::with_capacity(hook_args.len());
+    for item in hook_args {
+        hooks.push(convert_rewrite_hook_arg(item)?);
+    }
+    let orig = load_rewrite_orig_bytes(workspace, args)?;
+    if let Some(expected) = args.expected_blake3.as_deref() {
+        verify_expected_blake3(&orig, expected)?;
+    }
+    let (rewritten, report) = rewrite_elf_bytes(&orig, &hooks)?;
+    ensure_mcp_output_cap(rewritten.len(), "patch.rewrite")?;
+    let bps = encode_bps(&orig, &rewritten, b"gndli")?;
+    let trampolines: Vec<PatchRewriteTrampolineDto> = report
+        .trampolines
+        .iter()
+        .map(|t| PatchRewriteTrampolineDto {
+            target_va: format_hex_addr(t.target_va),
+            target_file_offset: format_hex_addr(t.target_file_offset),
+            displaced_len: t.displaced_len,
+            trampoline_va: format_hex_addr(t.trampoline_va),
+            resume_va: format_hex_addr(t.resume_va),
+            trampoline_len: t.trampoline_len,
+        })
+        .collect();
+    Ok(PatchRewriteResponse {
+        read_only: true,
+        arch: report.arch.as_str().to_string(),
+        cave_vaddr: format_hex_addr(report.cave_vaddr),
+        cave_file_offset: format_hex_addr(report.cave_file_offset),
+        cave_len: report.cave_len,
+        hooks_applied: trampolines.len(),
+        trampolines,
+        orig_blake3: encode_hex(blake3::hash(&orig).as_bytes()),
+        patched_blake3: encode_hex(blake3::hash(&rewritten).as_bytes()),
+        bps_hex: encode_hex(&bps),
+        rewritten_hex: encode_hex(&rewritten),
     })
 }

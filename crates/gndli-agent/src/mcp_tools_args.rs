@@ -319,7 +319,7 @@ pub struct CweScanArgs {
     pub dedup: Option<bool>,
     /// Jaccard similarity threshold (`0.0..=1.0`).
     pub dedup_threshold: Option<f64>,
-    /// Ground identifiers against decompiled code.
+    /// Ground backticked finding identifiers against function symbols, disassembly/Mid-IR, or decompiled output (when allowed).
     pub ground_identifiers: Option<bool>,
     /// Pagination cursor.
     pub cursor: Option<String>,
@@ -465,7 +465,7 @@ pub struct EmuRunArgs {
     pub taint_sink_mem: Option<Vec<TaintMemRangeInput>>,
     /// Syscall trace mode (`raw|decode|summary`).
     pub strace: Option<String>,
-    /// `G19` attack simulation mode.
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     pub attack: Option<String>,
     /// Include JIT counters in summary.
     pub jit_stats: Option<bool>,
@@ -570,7 +570,7 @@ pub struct SysBootArgs {
     #[serde(default)]
     #[schemars(length(max = 16))]
     pub plugins: Option<Vec<String>>,
-    /// `G19` attack simulation mode.
+    /// Hardware fault-tolerance and timing/speculation verification mode (glitch, rowhammer, weakmem, spectre, dma-toctou, stale-iotlb, revizor, ct).
     #[serde(default)]
     pub attack: Option<String>,
     /// Inline Lua 5.4 script (allowed in `--secure` under non-JIT `--features lua`).
@@ -607,12 +607,24 @@ pub struct SysBootArgs {
     /// Optional SMP vCPU count (`1..=64`).
     #[serde(default)]
     pub num_cpus: Option<u32>,
-    /// Optional execution mode (`"el1"`, `"el2"`).
+    /// Optional execution mode (`"el1"`, `"el2"`, `"mttcg"`).
     #[serde(default)]
     pub exec_mode: Option<String>,
     /// Optional target chip ID for Lua/peripheral attachment.
     #[serde(default)]
     pub chip_id: Option<u16>,
+    /// Enable Kernel Address Sanitizer (KASAN) shadow-memory checks.
+    #[serde(default)]
+    pub kasan: Option<bool>,
+    /// Enable Kernel Memory Sanitizer (KMSAN) uninitialized-read checks.
+    #[serde(default)]
+    pub kmsan: Option<bool>,
+    /// Enable Kernel Thread Sanitizer (KTSAN) data-race checks.
+    #[serde(default)]
+    pub ktsan: Option<bool>,
+    /// Enable kernel memory-leak scanner (kmemleak) sweep at exit.
+    #[serde(default)]
+    pub kmemleak: Option<bool>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,
