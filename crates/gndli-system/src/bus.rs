@@ -171,6 +171,7 @@ pub struct BusMappingInfo {
 struct BusMapping {
     base: u64,
     size: u64,
+    fidelity_key: (String, ExecutionFidelity),
     device: Box<dyn Peripheral>,
 }
 
@@ -276,7 +277,16 @@ impl BusRouter {
                 existing: next.device.name().to_string(),
             });
         }
-        self.mappings.insert(pos, BusMapping { base, size, device });
+        let fidelity_key = (device.name().to_string(), device.fidelity());
+        self.mappings.insert(
+            pos,
+            BusMapping {
+                base,
+                size,
+                fidelity_key,
+                device,
+            },
+        );
         self.last_hit_idx = pos;
         Ok(())
     }
@@ -515,8 +525,7 @@ impl BusRouter {
         let offset = txn.addr - mapping.base;
         let res = mapping.device.read(offset, txn, buf);
         let info = AccessCompletion {
-            name: mapping.device.name(),
-            fid: mapping.device.fidelity(),
+            fidelity_key: &mapping.fidelity_key,
             addr: txn.addr,
             len,
             is_read: true,
@@ -535,8 +544,7 @@ impl BusRouter {
         let offset = txn.addr - mapping.base;
         let res = mapping.device.write(offset, txn, data);
         let info = AccessCompletion {
-            name: mapping.device.name(),
-            fid: mapping.device.fidelity(),
+            fidelity_key: &mapping.fidelity_key,
             addr: txn.addr,
             len,
             is_read: false,
@@ -691,8 +699,7 @@ impl BusRouter {
 }
 
 struct AccessCompletion<'a> {
-    name: &'a str,
-    fid: ExecutionFidelity,
+    fidelity_key: &'a (String, ExecutionFidelity),
     addr: u64,
     len: u64,
     is_read: bool,
@@ -707,7 +714,7 @@ fn finish_access_checked(
 ) -> Result<(), BusError> {
     match res {
         Ok(()) => {
-            fidelity.record(info.name, info.fid);
+            fidelity.record_owned_key(info.fidelity_key);
             Ok(())
         }
         Err(BusError::Unmodeled { component, .. }) => {

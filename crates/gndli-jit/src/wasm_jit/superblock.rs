@@ -25,6 +25,7 @@ const MAX_BLOCKS_CAP: usize = 32;
 const MAX_INSNS_CAP: usize = 256;
 const MAX_TRACE_DISTANCE: u64 = 1024 * 1024;
 const MAX_INST_SPAN: usize = 64;
+const MAX_INLINE_LEAF_CALL_INSNS: usize = 16;
 
 /// Contiguous guest virtual-address byte range covered by a compiled Wasm unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,7 +510,7 @@ fn trace_blocks_bfs(
     let mut call_returns = BTreeSet::new();
     let mut queue = VecDeque::new();
     seen.insert(meta.entry_pc);
-    enqueue_targets(&entry_blk, meta, &seen, &mut queue, &mut call_returns);
+    enqueue_targets(emu, &entry_blk, meta, &seen, &mut queue, &mut call_returns);
     blocks.push(entry_blk);
 
     while blocks.len() < max_blocks {
@@ -557,7 +558,7 @@ fn trace_blocks_bfs(
         }
         total_insns = total_insns.saturating_add(blk.insts.len());
         seen.insert(target_pc);
-        enqueue_targets(&blk, meta, &seen, &mut queue, &mut call_returns);
+        enqueue_targets(emu, &blk, meta, &seen, &mut queue, &mut call_returns);
         blocks.push(blk);
     }
     let ret_pcs: Vec<u64> = call_returns.into_iter().collect();
@@ -636,7 +637,30 @@ fn find_interior_inst(
     None
 }
 
+fn is_small_leaf_callee(emu: &mut Emulator, meta: &TraceMeta, target_pc: u64) -> bool {
+    let target_addr = Address::new(meta.default_space, target_pc);
+    if emu.has_breakpoint(target_addr) {
+        return false;
+    }
+    let Ok(blk) = lift_traced_block(emu, meta, target_pc, MAX_INLINE_LEAF_CALL_INSNS + 1) else {
+        return false;
+    };
+    if blk.insts.is_empty() || blk.insts.len() > MAX_INLINE_LEAF_CALL_INSNS {
+        return false;
+    }
+    let Some(last) = blk.insts.last() else {
+        return false;
+    };
+    last.next_context == meta.start_ctx
+        && last.delay_slot_bytes == 0
+        && last
+            .ops
+            .iter()
+            .any(|op| matches!(op.op, PcodeOp::Return | PcodeOp::BranchInd))
+}
+
 fn enqueue_targets(
+    emu: &mut Emulator,
     blk: &TracedBlock,
     meta: &TraceMeta,
     seen: &BTreeSet<u64>,
@@ -672,13 +696,17 @@ fn enqueue_targets(
             && let Some(target) = op.inputs.first()
             && target.space == dec.addr.space
         {
-            // Enqueue the return continuation before the callee so caller loops stay intact
-            // even when a callee approaches the superblock budget.
-            if inst_next.abs_diff(meta.entry_pc) <= MAX_TRACE_DISTANCE {
+            let callee = target.offset & meta.addr_mask;
+            // Only trace small single-block leaf callees so multi-block functions are not
+            // duplicated across every caller superblock.
+            if callee.abs_diff(meta.entry_pc) <= MAX_TRACE_DISTANCE
+                && inst_next.abs_diff(meta.entry_pc) <= MAX_TRACE_DISTANCE
+                && is_small_leaf_callee(emu, meta, callee)
+            {
                 call_returns.insert(inst_next);
                 push(inst_next);
+                push(callee);
             }
-            push(target.offset);
             uncond_ext = true;
             continue;
         }

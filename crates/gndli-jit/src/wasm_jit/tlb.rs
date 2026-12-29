@@ -6,8 +6,8 @@
 use cit::wasm::{BlockType, Instruction, mem_arg_unaligned};
 
 use super::emit::{
-    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A, LOC_TMP_B,
-    LOC_UNIQ_BASE, LOC_VAL,
+    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_STATUS, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A,
+    LOC_TMP_B, LOC_UNIQ_BASE, LOC_VAL,
 };
 use super::wasm_ctx_off;
 
@@ -268,8 +268,7 @@ pub(super) fn emit_store_ram_span_tlb<F>(
 fn emit_effective_addr(state: &mut EmitState) {
     state.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
     state.insn(&Instruction::I32Load(mem_arg_unaligned(HOST_DELTA_OFF)));
-    state.insn(&Instruction::LocalGet(LOC_ADDR));
-    state.insn(&Instruction::I32WrapI64);
+    state.insn(&Instruction::LocalGet(LOC_STATUS));
     state.insn(&Instruction::I32Add);
 }
 
@@ -293,11 +292,16 @@ fn emit_tlb_guard_and_hit<H, M>(
         state.insn(&Instruction::BrIf(0));
     }
 
+    // Wrap low 32 bits of `LOC_ADDR` once into `LOC_STATUS` for cross-page check, slot index,
+    // 32-bit tag check, and effective host address addition.
+    state.insn(&Instruction::LocalGet(LOC_ADDR));
+    state.insn(&Instruction::I32WrapI64);
+    state.insn(&Instruction::LocalSet(LOC_STATUS));
+
     // Reject cross-page accesses without overflow: miss when (addr & 0xfff) >_u (4096 - size).
     if size > 1 {
         let max_off = (PAGE_SIZE - u32::from(size)) as i32;
-        state.insn(&Instruction::LocalGet(LOC_ADDR));
-        state.insn(&Instruction::I32WrapI64);
+        state.insn(&Instruction::LocalGet(LOC_STATUS));
         state.insn(&Instruction::I32Const(PAGE_OFFSET_MASK));
         state.insn(&Instruction::I32And);
         state.insn(&Instruction::I32Const(max_off));
@@ -305,31 +309,40 @@ fn emit_tlb_guard_and_hit<H, M>(
         state.insn(&Instruction::BrIf(0));
     }
 
-    // vpn = addr >> 12 (unsigned); stored in LOC_TMP_A.
-    state.insn(&Instruction::LocalGet(LOC_ADDR));
-    state.insn(&Instruction::I64Const(12));
-    state.insn(&Instruction::I64ShrU);
-    state.insn(&Instruction::LocalTee(LOC_TMP_A));
-
-    // slot = tlb_base + (((vpn & 255) as i32) << 4).
-    state.insn(&Instruction::I32WrapI64);
-    state.insn(&Instruction::I32Const(WASM_TLB_MASK as i32));
+    // slot = tlb_base + (((addr >> 8) & 0xff0) as i32) == tlb_base + (((vpn & 255) as i32) << 4).
+    const SLOT_BYTE_MASK: i32 = (WASM_TLB_MASK as i32) << 4;
+    state.insn(&Instruction::LocalGet(LOC_STATUS));
+    state.insn(&Instruction::I32Const(8));
+    state.insn(&Instruction::I32ShrU);
+    state.insn(&Instruction::I32Const(SLOT_BYTE_MASK));
     state.insn(&Instruction::I32And);
-    state.insn(&Instruction::I32Const(4));
-    state.insn(&Instruction::I32Shl);
     state.insn(&Instruction::LocalGet(LOC_TLB_BASE));
     state.insn(&Instruction::I32Add);
     state.insn(&Instruction::LocalTee(LOC_TLB_SLOT));
 
-    // tag_vpn == (vpn << 1) | 1.
-    state.insn(&Instruction::I64Load(mem_arg_unaligned(TAG_VPN_OFF)));
-    state.insn(&Instruction::LocalGet(LOC_TMP_A));
-    state.insn(&Instruction::I64Const(1));
-    state.insn(&Instruction::I64Shl);
-    state.insn(&Instruction::I64Const(1));
-    state.insn(&Instruction::I64Or);
-    state.insn(&Instruction::I64Ne);
-    state.insn(&Instruction::BrIf(0));
+    // tag_vpn == (vpn << 1) | 1. On 32-bit guests inside `WasmJitExec`, all valid VPNs are
+    // 20-bit (`<= 0xf_ffff`), so `tag_vpn` fits in `i32` as `(addr32 >>_u 11) | 1`.
+    if state.is_32bit_guest && state.assume_tlb_non_null {
+        state.insn(&Instruction::I32Load(mem_arg_unaligned(TAG_VPN_OFF)));
+        state.insn(&Instruction::LocalGet(LOC_STATUS));
+        state.insn(&Instruction::I32Const(11));
+        state.insn(&Instruction::I32ShrU);
+        state.insn(&Instruction::I32Const(1));
+        state.insn(&Instruction::I32Or);
+        state.insn(&Instruction::I32Ne);
+        state.insn(&Instruction::BrIf(0));
+    } else {
+        state.insn(&Instruction::I64Load(mem_arg_unaligned(TAG_VPN_OFF)));
+        state.insn(&Instruction::LocalGet(LOC_ADDR));
+        state.insn(&Instruction::I64Const(12));
+        state.insn(&Instruction::I64ShrU);
+        state.insn(&Instruction::I64Const(1));
+        state.insn(&Instruction::I64Shl);
+        state.insn(&Instruction::I64Const(1));
+        state.insn(&Instruction::I64Or);
+        state.insn(&Instruction::I64Ne);
+        state.insn(&Instruction::BrIf(0));
+    }
 
     // (perm_flags & required_perm) != 0.
     state.insn(&Instruction::LocalGet(LOC_TLB_SLOT));

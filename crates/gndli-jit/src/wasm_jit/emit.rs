@@ -34,7 +34,7 @@ const LOC_DISPATCH: u32 = 3; // i32
 pub(super) const LOC_TMP_A: u32 = 4; // i64
 pub(super) const LOC_TMP_B: u32 = 5; // i64
 pub(super) const LOC_TMP_C: u32 = 6; // i64
-const LOC_STATUS: u32 = 7; // i32
+pub(super) const LOC_STATUS: u32 = 7; // i32
 const LOC_SMC: u32 = 8; // i32
 const LOC_BUDGET: u32 = 9; // i64
 const LOC_EXEC: u32 = 10; // i64
@@ -115,6 +115,7 @@ pub(super) struct EmitState {
     helpers: HelperFuncs,
     enable_tlb: bool,
     pub(super) assume_tlb_non_null: bool,
+    pub(super) is_32bit_guest: bool,
     enable_self_loop: bool,
     strict_fp: bool,
     can_loop: bool,
@@ -197,6 +198,7 @@ pub(super) fn emit_unit_function(
         helpers,
         enable_tlb: opts.enable_tlb,
         assume_tlb_non_null: internal.assume_tlb_non_null,
+        is_32bit_guest: blocks[0].addr_mask <= u64::from(u32::MAX),
         enable_self_loop: opts.enable_self_loop,
         strict_fp: opts.strict_fp,
         can_loop,

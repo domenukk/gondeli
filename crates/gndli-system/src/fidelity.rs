@@ -139,17 +139,20 @@ impl FidelityRecorder {
         if count == 0 {
             return;
         }
-        if self.counts.len() <= 32 {
-            for ((name, fid), entry) in &mut self.counts {
-                if *fid == fidelity && name == component {
-                    *entry = entry.saturating_add(count);
-                    return;
-                }
-            }
-        }
         let key = (component.to_string(), fidelity);
         let entry = self.counts.entry(key).or_insert(0);
         *entry = entry.saturating_add(count);
+    }
+
+    /// Record one access using a pre-owned `(component, fidelity)` key with zero heap allocation
+    /// once present in the map.
+    #[inline]
+    pub(crate) fn record_owned_key(&mut self, key: &(String, ExecutionFidelity)) {
+        if let Some(entry) = self.counts.get_mut(key) {
+            *entry = entry.saturating_add(1);
+            return;
+        }
+        let _prev = self.counts.insert(key.clone(), 1);
     }
 
     /// Record an active [`StubOverride`] for inclusion in generated reports.
