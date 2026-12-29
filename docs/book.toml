@@ -1,0 +1,16 @@
+[book]
+title = "Gondeli"
+description = "User and architecture guide for Gondeli, a pure-Rust reverse-engineering and emulation toolkit."
+authors = ["The Gondeli Contributors"]
+language = "en"
+src = "book/src"
+
+[build]
+build-dir = "book/build"
+
+[output.html]
+site-url = "/gondeli/"
+default-theme = "rust"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/domenukk/gondeli"
+edit-url-template = "https://github.com/domenukk/gondeli/edit/main/docs/book/src/{path}"
