@@ -994,6 +994,40 @@ fn real_five_isa_host_compile_and_parity() {
     let bb1 = single_bb(rv, 0x4004, emu.context(), &code[4..]);
     let sb = compile_superblock_to_wasm(&[bb0, bb1], rv.info(), opts).expect("sb");
     assert!(sb.wasm_bytes.starts_with(b"\0asm\x01\x00\x00\x00"));
+
+    // Verify direct-call tracing + in-Wasm return dispatch (`jal ra, +12; addi a0, a0, -1; bne a0, x0, -8; ret`).
+    // 0x4000: jal ra, 0x4010 (0x010000ef) | 0x4004: addi a0, a0, -1 (0xfff50513)
+    // 0x4008: bne a0, x0, 0x4000 (0xfe051ce3) | 0x400c: ebreak/nop | 0x4010: addi a1, a1, 3 (0x00358593) | 0x4014: jalr x0, 0(ra) (0x00008067)
+    let call_code = hex_dec("ef0000011305f5ffe31c05fe130000009385350067800000");
+    let mut ce = Emulator::from_compiled_isa(Arc::clone(rv));
+    ce.mmu_mut()
+        .map_range(Address::new(sp, 0x4000), 0x1000, rwx)
+        .expect("mc2");
+    ce.mmu_mut()
+        .write_bytes_raw(Address::new(sp, 0x4000), &call_code, true)
+        .expect("wc2");
+    ce.add_breakpoint(Address::new(sp, 0x400c));
+    ce.set_reg("a0", 5).expect("a0");
+    ce.set_reg("a1", 0).expect("a1");
+    ce.set_pc(Address::new(sp, 0x4000));
+    let cw = ce.context().words[0];
+    let call_unit = compile_block_for_host(&mut ce, 0x4000, cw, opts).expect("call_u");
+    assert!(call_unit.block_count >= 3 && call_unit.has_self_loop);
+    let min_r = 0x6000usize;
+    let init_r = ce.cpu_mut().reg_file.split_mut(min_r, 0x2000).0[..min_r].to_vec();
+    let _ex = ce.run(100);
+    let cr = run_node(&call_unit.wasm_bytes, |c| {
+        c.ctx_w0 = cw;
+        c.cfg(0x4000, 100);
+        c.init_regs = init_r;
+        c.dump_regs_len = min_r;
+    });
+    assert_eq!(
+        [cr.rc as u64, cr.next_pc, cr.exec],
+        [0, 0x400c, ce.icount()]
+    );
+    let a1_vn = rv.info().registers.varnode_by_name("a1").expect("a1");
+    assert_eq!(cr.r64(a1_vn.offset as u32), 15);
     fs::remove_dir_all(&cache).expect("rm cache");
 }
 

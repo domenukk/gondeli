@@ -178,7 +178,8 @@ struct BusMapping {
 /// explicit stub overrides, and [`FidelityRecorder`].
 #[derive(Default)]
 pub struct BusRouter {
-    mappings: BTreeMap<u64, BusMapping>,
+    mappings: Vec<BusMapping>,
+    last_hit_idx: usize,
     firewall: Option<BusFirewall>,
     fabric_firewall: Option<SharedFabricFirewall>,
     fidelity: FidelityRecorder,
@@ -254,7 +255,9 @@ impl BusRouter {
     pub fn map(&mut self, base: u64, device: Box<dyn Peripheral>) -> Result<(), BusError> {
         let size = device.size();
         let end = checked_end(base, size)?;
-        if let Some((_, prev)) = self.mappings.range(..=base).next_back() {
+        let pos = self.mappings.partition_point(|m| m.base < base);
+        if pos > 0 {
+            let prev = &self.mappings[pos - 1];
             let prev_end = prev.base.saturating_add(prev.size);
             if prev_end > base {
                 return Err(BusError::Overlap {
@@ -264,7 +267,7 @@ impl BusRouter {
                 });
             }
         }
-        if let Some((_, next)) = self.mappings.range(base..).next()
+        if let Some(next) = self.mappings.get(pos)
             && next.base < end
         {
             return Err(BusError::Overlap {
@@ -273,21 +276,23 @@ impl BusRouter {
                 existing: next.device.name().to_string(),
             });
         }
-        let _prev = self
-            .mappings
-            .insert(base, BusMapping { base, size, device });
+        self.mappings.insert(pos, BusMapping { base, size, device });
+        self.last_hit_idx = pos;
         Ok(())
     }
 
     /// Unmap the peripheral whose base address equals `base`.
     pub fn unmap(&mut self, base: u64) -> Option<Box<dyn Peripheral>> {
-        self.mappings.remove(&base).map(|m| m.device)
+        let idx = self.find_exact_idx(base)?;
+        let removed = self.mappings.remove(idx);
+        self.last_hit_idx = 0;
+        Some(removed.device)
     }
 
     /// Return `true` if `addr` falls within any mapped peripheral.
     #[must_use]
     pub fn contains(&self, addr: u64) -> bool {
-        self.find_mapping_base(addr, 1).is_some()
+        self.find_mapping_idx(addr, 1).is_some()
     }
 
     /// Return `true` if `addr` falls within a mapped peripheral or a configured stub override.
@@ -303,12 +308,14 @@ impl BusRouter {
             return false;
         }
         let end = addr.saturating_add(len);
-        if let Some((_, prev)) = self.mappings.range(..=addr).next_back()
-            && prev.base.saturating_add(prev.size) > addr
-        {
-            return true;
+        let pos = self.mappings.partition_point(|m| m.base <= addr);
+        if pos > 0 {
+            let prev = &self.mappings[pos - 1];
+            if prev.base.saturating_add(prev.size) > addr {
+                return true;
+            }
         }
-        if let Some((_, next)) = self.mappings.range(addr..).next()
+        if let Some(next) = self.mappings.get(pos)
             && next.base < end
         {
             return true;
@@ -325,7 +332,7 @@ impl BusRouter {
         if len == 0 || addr.checked_add(len).is_none() {
             return false;
         }
-        self.find_mapping_base(addr, len).is_some()
+        self.find_mapping_idx(addr, len).is_some()
             || self.stub_overrides.iter().any(|s| s.covers(addr, len))
     }
 
@@ -337,14 +344,14 @@ impl BusRouter {
 
     /// Visit each mapped peripheral's `(base, size)` without allocating.
     pub(crate) fn for_each_mapping_range(&self, mut f: impl FnMut(u64, u64)) {
-        for m in self.mappings.values() {
+        for m in &self.mappings {
             f(m.base, m.size);
         }
     }
 
     /// Visit each mapped `(base, &dyn Peripheral)` without allocating.
     pub(crate) fn for_each_device(&self, mut f: impl FnMut(u64, &dyn Peripheral)) {
-        for m in self.mappings.values() {
+        for m in &self.mappings {
             f(m.base, m.device.as_ref());
         }
     }
@@ -353,7 +360,7 @@ impl BusRouter {
     #[must_use]
     pub fn mappings_info(&self) -> Vec<BusMappingInfo> {
         self.mappings
-            .values()
+            .iter()
             .map(|m| BusMappingInfo {
                 base: m.base,
                 size: m.size,
@@ -366,18 +373,21 @@ impl BusRouter {
     /// Borrow the peripheral mapped at `base` (exact base address).
     #[must_use]
     pub fn device_at(&self, base: u64) -> Option<&dyn Peripheral> {
-        self.mappings.get(&base).map(|m| m.device.as_ref())
+        let idx = self.find_exact_idx(base)?;
+        Some(self.mappings[idx].device.as_ref())
     }
 
     /// Mutably borrow the peripheral mapped at `base` (exact base address).
     pub fn device_at_mut(&mut self, base: u64) -> Option<&mut dyn Peripheral> {
-        self.mappings.get_mut(&base).map(|m| m.device.as_mut())
+        let idx = self.find_exact_idx(base)?;
+        Some(self.mappings[idx].device.as_mut())
     }
 
     /// Mutably borrow the peripheral whose aperture covers `addr`, if any.
     pub fn device_covering_mut(&mut self, addr: u64) -> Option<&mut dyn Peripheral> {
-        let base = self.find_mapping_base(addr, 1)?;
-        self.mappings.get_mut(&base).map(|m| m.device.as_mut())
+        let idx = self.find_mapping_idx(addr, 1)?;
+        self.last_hit_idx = idx;
+        Some(self.mappings[idx].device.as_mut())
     }
 
     /// Borrow the peripheral mapped at `base` downcast to concrete type `P`.
@@ -395,7 +405,7 @@ impl BusRouter {
     #[must_use]
     pub fn base_of(&self, name: &str) -> Option<u64> {
         self.mappings
-            .values()
+            .iter()
             .find(|m| m.device.name() == name)
             .map(|m| m.base)
     }
@@ -403,7 +413,7 @@ impl BusRouter {
     /// Return `true` if every mapped peripheral supports deterministic snapshot/restore.
     #[must_use]
     pub fn ttd_supported(&self) -> bool {
-        self.mappings.values().all(|m| m.device.ttd_supported())
+        self.mappings.iter().all(|m| m.device.ttd_supported())
     }
 
     /// Check range validity, firewall policy, and mapping existence without mutating device state.
@@ -411,8 +421,7 @@ impl BusRouter {
         let len = u64::from(txn.size);
         let _end = checked_end(txn.addr, len)?;
         self.check_firewalls(txn)?;
-        if self.find_mapping_base(txn.addr, len).is_some()
-            || self.find_stub(txn.addr, len).is_some()
+        if self.find_mapping_idx(txn.addr, len).is_some() || self.find_stub(txn.addr, len).is_some()
         {
             Ok(())
         } else {
@@ -428,21 +437,9 @@ impl BusRouter {
         }
         let _end = checked_end(txn.addr, len)?;
         self.check_firewalls(txn)?;
-        if let Some(base) = self.find_mapping_base(txn.addr, len) {
-            let offset = txn.addr - base;
-            let (name, fid, res) = {
-                let mapping = self
-                    .mappings
-                    .get_mut(&base)
-                    .ok_or(BusError::Unmapped { addr: txn.addr })?;
-                let res = mapping.device.read(offset, txn, buf);
-                (
-                    mapping.device.name().to_string(),
-                    mapping.device.fidelity(),
-                    res,
-                )
-            };
-            return self.finish_access(&name, fid, txn.addr, len, true, buf, res);
+        if let Some(idx) = self.find_mapping_idx(txn.addr, len) {
+            self.last_hit_idx = idx;
+            return self.dispatch_mapped_read(idx, txn, len, buf);
         }
         if let Some(stub) = self.find_stub(txn.addr, len).cloned() {
             fill_stub_bytes(stub.read_value, buf);
@@ -453,6 +450,23 @@ impl BusRouter {
         Err(BusError::Unmapped { addr: txn.addr })
     }
 
+    /// Single-lookup fast path for JIT MMIO reads: returns `None` without running firewalls when
+    /// `[txn.addr, txn.addr + buf.len())` is not fully covered by a mapped peripheral.
+    #[cfg(any(feature = "jit", feature = "wasm-jit"))]
+    pub(crate) fn try_read_mapped(
+        &mut self,
+        txn: &BusTxn,
+        buf: &mut [u8],
+    ) -> Option<Result<(), BusError>> {
+        let len = buf.len() as u64;
+        let idx = self.find_mapping_idx(txn.addr, len)?;
+        self.last_hit_idx = idx;
+        if let Err(err) = self.check_firewalls(txn) {
+            return Some(Err(err));
+        }
+        Some(self.dispatch_mapped_read(idx, txn, len, buf))
+    }
+
     /// Perform a checked, firewall-gated write from `data`.
     pub fn write(&mut self, txn: &BusTxn, data: &[u8]) -> Result<(), BusError> {
         let len = data.len() as u64;
@@ -461,22 +475,9 @@ impl BusRouter {
         }
         let _end = checked_end(txn.addr, len)?;
         self.check_firewalls(txn)?;
-        if let Some(base) = self.find_mapping_base(txn.addr, len) {
-            let offset = txn.addr - base;
-            let (name, fid, res) = {
-                let mapping = self
-                    .mappings
-                    .get_mut(&base)
-                    .ok_or(BusError::Unmapped { addr: txn.addr })?;
-                let res = mapping.device.write(offset, txn, data);
-                (
-                    mapping.device.name().to_string(),
-                    mapping.device.fidelity(),
-                    res,
-                )
-            };
-            let mut empty = [];
-            return self.finish_access(&name, fid, txn.addr, len, false, &mut empty, res);
+        if let Some(idx) = self.find_mapping_idx(txn.addr, len) {
+            self.last_hit_idx = idx;
+            return self.dispatch_mapped_write(idx, txn, len, data);
         }
         if let Some(stub) = self.find_stub(txn.addr, len).cloned() {
             self.fidelity
@@ -486,39 +487,68 @@ impl BusRouter {
         Err(BusError::Unmapped { addr: txn.addr })
     }
 
-    // HYGIENE: internal read/write completion helper shares unmodeled-stub fallback
-    #[expect(clippy::too_many_arguments)]
-    fn finish_access(
+    /// Single-lookup fast path for JIT MMIO writes: returns `None` without running firewalls when
+    /// `[txn.addr, txn.addr + data.len())` is not fully covered by a mapped peripheral.
+    #[cfg(any(feature = "jit", feature = "wasm-jit"))]
+    pub(crate) fn try_write_mapped(
         &mut self,
-        name: &str,
-        fid: ExecutionFidelity,
-        addr: u64,
-        len: u64,
-        is_read: bool,
-        buf: &mut [u8],
-        res: Result<(), BusError>,
-    ) -> Result<(), BusError> {
-        match res {
-            Ok(()) => {
-                self.fidelity.record(name, fid);
-                Ok(())
-            }
-            Err(BusError::Unmodeled { component, .. }) => {
-                if let Some(stub) = self.find_stub(addr, len).cloned() {
-                    if is_read {
-                        fill_stub_bytes(stub.read_value, buf);
-                    }
-                    self.fidelity
-                        .record(&stub.component, ExecutionFidelity::Stubbed);
-                    Ok(())
-                } else {
-                    self.fidelity
-                        .record(&component, ExecutionFidelity::Unmodeled);
-                    Err(BusError::Unmodeled { addr, component })
-                }
-            }
-            Err(err) => Err(err),
+        txn: &BusTxn,
+        data: &[u8],
+    ) -> Option<Result<(), BusError>> {
+        let len = data.len() as u64;
+        let idx = self.find_mapping_idx(txn.addr, len)?;
+        self.last_hit_idx = idx;
+        if let Err(err) = self.check_firewalls(txn) {
+            return Some(Err(err));
         }
+        Some(self.dispatch_mapped_write(idx, txn, len, data))
+    }
+
+    fn dispatch_mapped_read(
+        &mut self,
+        idx: usize,
+        txn: &BusTxn,
+        len: u64,
+        buf: &mut [u8],
+    ) -> Result<(), BusError> {
+        let mapping = &mut self.mappings[idx];
+        let offset = txn.addr - mapping.base;
+        let res = mapping.device.read(offset, txn, buf);
+        let info = AccessCompletion {
+            name: mapping.device.name(),
+            fid: mapping.device.fidelity(),
+            addr: txn.addr,
+            len,
+            is_read: true,
+        };
+        finish_access_checked(&mut self.fidelity, &self.stub_overrides, info, buf, res)
+    }
+
+    fn dispatch_mapped_write(
+        &mut self,
+        idx: usize,
+        txn: &BusTxn,
+        len: u64,
+        data: &[u8],
+    ) -> Result<(), BusError> {
+        let mapping = &mut self.mappings[idx];
+        let offset = txn.addr - mapping.base;
+        let res = mapping.device.write(offset, txn, data);
+        let info = AccessCompletion {
+            name: mapping.device.name(),
+            fid: mapping.device.fidelity(),
+            addr: txn.addr,
+            len,
+            is_read: false,
+        };
+        let mut empty = [];
+        finish_access_checked(
+            &mut self.fidelity,
+            &self.stub_overrides,
+            info,
+            &mut empty,
+            res,
+        )
     }
 
     /// Convenience little-endian 32-bit read (updates `txn.size = 4`).
@@ -551,7 +581,7 @@ impl BusRouter {
 
     /// Advance every mapped peripheral to `now` in deterministic ascending base-address order.
     pub fn tick_all(&mut self, now: SimTime) -> Result<(), BusError> {
-        for mapping in self.mappings.values_mut() {
+        for mapping in &mut self.mappings {
             mapping.device.tick(now)?;
         }
         Ok(())
@@ -561,7 +591,7 @@ impl BusRouter {
     #[must_use]
     pub fn collect_pending_irqs(&self) -> Vec<u32> {
         let mut irqs = Vec::new();
-        for mapping in self.mappings.values() {
+        for mapping in &self.mappings {
             for irq in mapping.device.pending_irqs() {
                 if !irqs.contains(&irq) {
                     irqs.push(irq);
@@ -574,7 +604,7 @@ impl BusRouter {
 
     /// Reset every mapped peripheral in deterministic ascending base-address order.
     pub fn reset_all(&mut self) -> Result<(), BusError> {
-        for mapping in self.mappings.values_mut() {
+        for mapping in &mut self.mappings {
             mapping.device.reset()?;
         }
         Ok(())
@@ -583,21 +613,22 @@ impl BusRouter {
     /// Capture snapshots of all mapped peripherals keyed by base address.
     pub fn snapshot_all(&self) -> Result<BTreeMap<u64, Vec<u8>>, BusError> {
         let mut snaps = BTreeMap::new();
-        for (&base, mapping) in &self.mappings {
+        for mapping in &self.mappings {
             if !mapping.device.ttd_supported() {
                 return Err(BusError::SnapshotUnsupported {
                     component: mapping.device.name().to_string(),
                 });
             }
             let bytes = mapping.device.snapshot()?;
-            let _prev = snaps.insert(base, bytes);
+            let _prev = snaps.insert(mapping.base, bytes);
         }
         Ok(snaps)
     }
 
     /// Restore snapshots of all mapped peripherals from a map produced by [`Self::snapshot_all`].
     pub fn restore_all(&mut self, snaps: &BTreeMap<u64, Vec<u8>>) -> Result<(), BusError> {
-        for (&base, mapping) in &mut self.mappings {
+        for mapping in &mut self.mappings {
+            let base = mapping.base;
             let data = snaps.get(&base).ok_or_else(|| BusError::SnapshotCorrupt {
                 component: mapping.device.name().to_string(),
                 msg: format!("missing snapshot for mapping at {base:#x}"),
@@ -627,15 +658,77 @@ impl BusRouter {
         Ok(())
     }
 
-    fn find_mapping_base(&self, addr: u64, len: u64) -> Option<u64> {
+    #[inline]
+    fn find_exact_idx(&self, base: u64) -> Option<usize> {
+        let idx = self.mappings.partition_point(|m| m.base < base);
+        self.mappings
+            .get(idx)
+            .is_some_and(|m| m.base == base)
+            .then_some(idx)
+    }
+
+    #[inline]
+    fn find_mapping_idx(&self, addr: u64, len: u64) -> Option<usize> {
         let end = addr.checked_add(len)?;
-        let (&base, mapping) = self.mappings.range(..=addr).next_back()?;
-        let map_end = base.checked_add(mapping.size)?;
-        if end <= map_end { Some(base) } else { None }
+        if let Some(m) = self.mappings.get(self.last_hit_idx)
+            && addr >= m.base
+            && end <= m.base.saturating_add(m.size)
+        {
+            return Some(self.last_hit_idx);
+        }
+        let idx = self
+            .mappings
+            .partition_point(|m| m.base <= addr)
+            .checked_sub(1)?;
+        let mapping = &self.mappings[idx];
+        let map_end = mapping.base.checked_add(mapping.size)?;
+        if end <= map_end { Some(idx) } else { None }
     }
 
     fn find_stub(&self, addr: u64, len: u64) -> Option<&StubOverride> {
         self.stub_overrides.iter().find(|s| s.covers(addr, len))
+    }
+}
+
+struct AccessCompletion<'a> {
+    name: &'a str,
+    fid: ExecutionFidelity,
+    addr: u64,
+    len: u64,
+    is_read: bool,
+}
+
+fn finish_access_checked(
+    fidelity: &mut FidelityRecorder,
+    stub_overrides: &[StubOverride],
+    info: AccessCompletion<'_>,
+    buf: &mut [u8],
+    res: Result<(), BusError>,
+) -> Result<(), BusError> {
+    match res {
+        Ok(()) => {
+            fidelity.record(info.name, info.fid);
+            Ok(())
+        }
+        Err(BusError::Unmodeled { component, .. }) => {
+            if let Some(stub) = stub_overrides
+                .iter()
+                .find(|s| s.covers(info.addr, info.len))
+            {
+                if info.is_read {
+                    fill_stub_bytes(stub.read_value, buf);
+                }
+                fidelity.record(&stub.component, ExecutionFidelity::Stubbed);
+                Ok(())
+            } else {
+                fidelity.record(&component, ExecutionFidelity::Unmodeled);
+                Err(BusError::Unmodeled {
+                    addr: info.addr,
+                    component,
+                })
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 

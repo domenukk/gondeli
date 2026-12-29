@@ -17,7 +17,8 @@ use crate::pcode_opt::{
     LowerPolicy, OptBlock, OptOptions, optimize_block, optimize_decoded_with_policy,
 };
 
-use super::emit::is_inst_supported;
+use super::emit::EmitInternalOpts;
+use super::pin::is_inst_supported;
 use super::{BuiltUnitModule, WasmCompileOptions, build_wasm_unit_module};
 
 const MAX_BLOCKS_CAP: usize = 32;
@@ -95,7 +96,7 @@ pub fn compile_opt_superblock_to_wasm(
     opts: WasmCompileOptions,
 ) -> Result<BuiltWasmJitModule, JitError> {
     let selected = select_opt_blocks(blocks, opts)?;
-    let built = build_wasm_unit_module(&selected, opts)?;
+    let built = build_wasm_unit_module(&selected, opts, EmitInternalOpts::default())?;
     Ok(built.module)
 }
 
@@ -146,7 +147,7 @@ pub fn compile_opt_unit_for_host(
     opts: WasmCompileOptions,
 ) -> Result<WasmCompiledUnit, JitError> {
     let selected = select_opt_blocks(blocks, opts)?;
-    let built = build_wasm_unit_module(&selected, opts)?;
+    let built = build_wasm_unit_module(&selected, opts, EmitInternalOpts::default())?;
     Ok(assemble_compiled_unit(&selected, built, opts.enable_tlb))
 }
 
@@ -175,7 +176,7 @@ pub fn compile_block_for_host(
     ctx_w0: u32,
     opts: WasmCompileOptions,
 ) -> Result<WasmCompiledUnit, JitError> {
-    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts)?;
+    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts, false)?;
     Ok(finalize_compiled_unit(
         selected_meta,
         built,
@@ -190,7 +191,7 @@ pub(crate) fn compile_built_unit_for_host(
     ctx_w0: u32,
     opts: WasmCompileOptions,
 ) -> Result<CompiledHostModule, JitError> {
-    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts)?;
+    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts, true)?;
     let module = built.module.clone();
     let unit = finalize_compiled_unit(selected_meta, built, opts.enable_tlb);
     Ok(CompiledHostModule { module, unit })
@@ -262,6 +263,7 @@ fn compile_traced_unit(
     entry_pc: u64,
     ctx_w0: u32,
     opts: WasmCompileOptions,
+    assume_tlb_non_null: bool,
 ) -> Result<(SelectedUnitMeta, BuiltUnitModule), JitError> {
     let info = emu.isa_info();
     let default_space = info.default_space;
@@ -303,7 +305,7 @@ fn compile_traced_unit(
         start_ctx,
     };
 
-    let traced = trace_blocks_bfs(emu, &meta, opts)?;
+    let (traced, call_return_pcs) = trace_blocks_bfs(emu, &meta, opts)?;
     let fp_cfg = emu.cpu().fp;
     let strict_fp = fp_cfg.strict_softfloat && opts.strict_fp;
     let fp_allowed = matches!(
@@ -359,7 +361,11 @@ fn compile_traced_unit(
     }
     let selected = select_opt_blocks(&opt_blocks, emit_opts)?;
     let meta = collect_selected_meta(&selected);
-    let built = build_wasm_unit_module(&selected, emit_opts)?;
+    let internal = EmitInternalOpts {
+        assume_tlb_non_null,
+        call_return_pcs: &call_return_pcs,
+    };
+    let built = build_wasm_unit_module(&selected, emit_opts, internal)?;
     Ok((meta, built))
 }
 
@@ -492,7 +498,7 @@ fn trace_blocks_bfs(
     emu: &mut Emulator,
     meta: &TraceMeta,
     opts: WasmCompileOptions,
-) -> Result<Vec<TracedBlock>, JitError> {
+) -> Result<(Vec<TracedBlock>, Vec<u64>), JitError> {
     let max_blocks = opts.max_superblock_blocks.clamp(1, MAX_BLOCKS_CAP);
     let max_insns = opts.max_superblock_insns.clamp(1, MAX_INSNS_CAP);
 
@@ -500,9 +506,10 @@ fn trace_blocks_bfs(
     let mut total_insns = entry_blk.insts.len();
     let mut blocks = Vec::with_capacity(max_blocks);
     let mut seen = BTreeSet::new();
+    let mut call_returns = BTreeSet::new();
     let mut queue = VecDeque::new();
     seen.insert(meta.entry_pc);
-    enqueue_targets(&entry_blk, meta, &seen, &mut queue);
+    enqueue_targets(&entry_blk, meta, &seen, &mut queue, &mut call_returns);
     blocks.push(entry_blk);
 
     while blocks.len() < max_blocks {
@@ -550,10 +557,11 @@ fn trace_blocks_bfs(
         }
         total_insns = total_insns.saturating_add(blk.insts.len());
         seen.insert(target_pc);
-        enqueue_targets(&blk, meta, &seen, &mut queue);
+        enqueue_targets(&blk, meta, &seen, &mut queue, &mut call_returns);
         blocks.push(blk);
     }
-    Ok(blocks)
+    let ret_pcs: Vec<u64> = call_returns.into_iter().collect();
+    Ok((blocks, ret_pcs))
 }
 
 fn lift_traced_block(
@@ -633,6 +641,7 @@ fn enqueue_targets(
     meta: &TraceMeta,
     seen: &BTreeSet<u64>,
     queue: &mut VecDeque<u64>,
+    call_returns: &mut BTreeSet<u64>,
 ) {
     let Some(dec) = blk.insts.last() else {
         return;
@@ -643,7 +652,7 @@ fn enqueue_targets(
     if dec.ops.iter().any(|op| {
         matches!(
             op.op,
-            PcodeOp::Call | PcodeOp::CallInd | PcodeOp::Return | PcodeOp::BranchInd
+            PcodeOp::CallInd | PcodeOp::Return | PcodeOp::BranchInd
         )
     }) {
         return;
@@ -659,6 +668,20 @@ fn enqueue_targets(
     let inst_next = dec.fallthrough_addr().offset & meta.addr_mask;
     let op_count = dec.ops.len();
     for (idx, op) in dec.ops.iter().enumerate() {
+        if op.op == PcodeOp::Call
+            && let Some(target) = op.inputs.first()
+            && target.space == dec.addr.space
+        {
+            // Enqueue the return continuation before the callee so caller loops stay intact
+            // even when a callee approaches the superblock budget.
+            if inst_next.abs_diff(meta.entry_pc) <= MAX_TRACE_DISTANCE {
+                call_returns.insert(inst_next);
+                push(inst_next);
+            }
+            push(target.offset);
+            uncond_ext = true;
+            continue;
+        }
         if matches!(op.op, PcodeOp::Branch | PcodeOp::CBranch)
             && let Some(target) = op.inputs.first()
         {

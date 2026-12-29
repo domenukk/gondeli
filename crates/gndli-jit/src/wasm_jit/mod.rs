@@ -152,6 +152,7 @@ struct BuiltUnitModule {
 fn build_wasm_unit_module(
     blocks: &[&OptBlock],
     opts: WasmCompileOptions,
+    internal: emit::EmitInternalOpts<'_>,
 ) -> Result<BuiltUnitModule, JitError> {
     let mut builder = WasmJitModuleBuilder::new(1);
     let _b = builder
@@ -192,7 +193,7 @@ fn build_wasm_unit_module(
         bailout,
     };
 
-    let emitted = emit::emit_unit_function(blocks, helpers, opts);
+    let emitted = emit::emit_unit_function(blocks, helpers, opts, internal);
 
     let _func_idx = builder
         .try_add_function_owned(

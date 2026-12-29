@@ -286,10 +286,12 @@ fn emit_tlb_guard_and_hit<H, M>(
     state.push_block(BlockType::Empty); // $done (depth 1 from inside $miss)
     state.push_block(BlockType::Empty); // $miss (depth 0 from inside $miss)
 
-    // Bypass when TLB_BASE == 0.
-    state.insn(&Instruction::LocalGet(LOC_TLB_BASE));
-    state.insn(&Instruction::I32Eqz);
-    state.insn(&Instruction::BrIf(0));
+    // Bypass when TLB_BASE == 0 (skipped for internal WasmJitExec where TLB is always live).
+    if !state.assume_tlb_non_null {
+        state.insn(&Instruction::LocalGet(LOC_TLB_BASE));
+        state.insn(&Instruction::I32Eqz);
+        state.insn(&Instruction::BrIf(0));
+    }
 
     // Reject cross-page accesses without overflow: miss when (addr & 0xfff) >_u (4096 - size).
     if size > 1 {

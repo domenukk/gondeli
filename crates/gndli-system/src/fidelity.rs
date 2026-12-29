@@ -139,6 +139,14 @@ impl FidelityRecorder {
         if count == 0 {
             return;
         }
+        if self.counts.len() <= 32 {
+            for ((name, fid), entry) in &mut self.counts {
+                if *fid == fidelity && name == component {
+                    *entry = entry.saturating_add(count);
+                    return;
+                }
+            }
+        }
         let key = (component.to_string(), fidelity);
         let entry = self.counts.entry(key).or_insert(0);
         *entry = entry.saturating_add(count);

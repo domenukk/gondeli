@@ -15,9 +15,11 @@ use crate::pcode_opt::{
     UndoSlot, width_mask,
 };
 
-use super::alu::emit_alu;
+use super::alu::{emit_alu, emit_div_rem};
 use super::float::{FloatEmitArgs, emit_float_op};
-use super::pin::{WasmPinPlan, assign_inst_uniques};
+use super::pin::{
+    WasmPinPlan, assign_inst_uniques, block_has_self_edge, is_inst_supported, unit_has_cycle,
+};
 use super::tlb::{
     emit_load_ram_pair_tlb, emit_load_ram_tlb, emit_load_tlb_base, emit_store_ram_pair_tlb,
     emit_store_ram_span_tlb, emit_store_ram_tlb,
@@ -77,6 +79,16 @@ struct EmitTarget {
     retired: u64,
 }
 
+struct ArmBranchIndArgs {
+    from_idx: usize,
+    target: OptOperand,
+    tmode: OptOperand,
+    tmode_bit: u32,
+    addr_mask: u64,
+    base_ctx_w0: u32,
+    retired: u64,
+}
+
 pub(super) struct AluArgs {
     pub(super) opcode: PcodeOp,
     pub(super) dst_size: u8,
@@ -90,11 +102,19 @@ struct IntraBlockEntry {
     depth: u32,
 }
 
+/// Internal emission flags beyond public [`WasmCompileOptions`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct EmitInternalOpts<'a> {
+    pub(super) assume_tlb_non_null: bool,
+    pub(super) call_return_pcs: &'a [u64],
+}
+
 /// Mutable Wasm function builder tracking structured control-flow nesting depth.
 pub(super) struct EmitState {
     func: Function,
     helpers: HelperFuncs,
     enable_tlb: bool,
+    pub(super) assume_tlb_non_null: bool,
     enable_self_loop: bool,
     strict_fp: bool,
     can_loop: bool,
@@ -110,6 +130,7 @@ pub(super) struct EmitState {
     intra_blocks: Vec<IntraBlockEntry>,
     pc_to_idx: BTreeMap<u64, usize>,
     entries: Vec<BlockEntry>,
+    return_indices: Vec<usize>,
     exit_targets: Vec<u64>,
     pub(super) loc_f32_a: u32,
     pub(super) loc_f32_b: u32,
@@ -117,66 +138,46 @@ pub(super) struct EmitState {
     pub(super) loc_f64_b: u32,
 }
 
-/// Returns `true` when `kind` can be lowered directly without an instruction-boundary bailout.
-pub(super) fn is_inst_supported(kind: &OptInstKind) -> bool {
-    let OptInstKind::Ops {
-        ops, undo_slots, ..
-    } = kind
-    else {
-        return false;
-    };
-    undo_slots.len() <= MAX_UNDO_SLOTS
-        && !ops.iter().any(|op| {
-            matches!(
-                op,
-                OptOp::LoadSpace { .. }
-                    | OptOp::StoreSpace { .. }
-                    | OptOp::StoreRamQuad { .. }
-                    | OptOp::ZeroCacheLine { .. }
-                    | OptOp::UMulHi { .. }
-                    | OptOp::UDiv128 { .. }
-                    | OptOp::SDiv128 { .. }
-            )
-        })
-}
-
-fn block_has_self_edge(opt: &OptBlock) -> bool {
-    let entry_pc = opt.entry_pc;
-    let entry_w0 = opt.entry_ctx.words[0];
-    for inst in &opt.insts {
-        let OptInstKind::Ops { ops, .. } = &inst.kind else {
-            return false;
-        };
-        if !is_inst_supported(&inst.kind) {
-            return false;
-        }
-        for op in ops {
-            match *op {
-                OptOp::Branch {
-                    target: BranchTarget::ExternalPc(pc),
-                } => return pc == entry_pc && inst.next_ctx_w0 == entry_w0,
-                OptOp::CBranch {
-                    target: BranchTarget::ExternalPc(pc),
-                    ..
-                } if pc == entry_pc && inst.next_ctx_w0 == entry_w0 => return true,
-                OptOp::BranchInd { .. } => return false,
-                _ => {}
-            }
-        }
-    }
-    opt.fallthrough_pc == entry_pc && opt.fallthrough_ctx_w0 == entry_w0
-}
+const MAX_INLINE_RETURN_TARGETS: usize = 8;
 
 /// Emits the complete `run(regs_base: i32, ctx_base: i32) -> i32` Wasm function for `blocks`.
 pub(super) fn emit_unit_function(
     blocks: &[&OptBlock],
     helpers: HelperFuncs,
     opts: WasmCompileOptions,
+    internal: EmitInternalOpts<'_>,
 ) -> EmittedUnit {
     let multi_block = blocks.len() > 1;
     let single_loop = !multi_block && opts.enable_self_loop && block_has_self_edge(blocks[0]);
     let can_loop = multi_block || single_loop;
-    let pin = WasmPinPlan::build(blocks, LOC_EXTRA_BASE, can_loop);
+    let mut pc_to_idx = BTreeMap::new();
+    let mut entries = Vec::with_capacity(blocks.len());
+    for (idx, blk) in blocks.iter().enumerate() {
+        pc_to_idx.insert(blk.entry_pc, idx);
+        entries.push(BlockEntry {
+            entry_pc: blk.entry_pc,
+            ctx_w0: blk.entry_ctx.words[0],
+            insn_count: blk.insts.len() as u64,
+        });
+    }
+    let mut return_indices = Vec::new();
+    if multi_block && !internal.call_return_pcs.is_empty() {
+        for &ret_pc in internal.call_return_pcs {
+            if let Some(&idx) = pc_to_idx.get(&ret_pc)
+                && !return_indices.contains(&idx)
+            {
+                return_indices.push(idx);
+                if return_indices.len() >= MAX_INLINE_RETURN_TARGETS {
+                    break;
+                }
+            }
+        }
+    }
+    let has_cycle = single_loop
+        || (multi_block
+            && opts.enable_self_loop
+            && unit_has_cycle(blocks, !return_indices.is_empty()));
+    let pin = WasmPinPlan::build(blocks, LOC_EXTRA_BASE, has_cycle);
     let extra_i64 = (MAX_UNDO_SLOTS as u32) + pin.extra_i64_locals();
     let f32_base = LOC_UNDO_BASE + extra_i64;
     let f64_base = f32_base + 2;
@@ -191,20 +192,11 @@ pub(super) fn emit_unit_function(
         (2, ValType::F32),
         (2, ValType::F64),
     ];
-    let mut pc_to_idx = BTreeMap::new();
-    let mut entries = Vec::with_capacity(blocks.len());
-    for (idx, blk) in blocks.iter().enumerate() {
-        pc_to_idx.insert(blk.entry_pc, idx);
-        entries.push(BlockEntry {
-            entry_pc: blk.entry_pc,
-            ctx_w0: blk.entry_ctx.words[0],
-            insn_count: blk.insts.len() as u64,
-        });
-    }
     let mut state = EmitState {
         func: Function::new(locals),
         helpers,
         enable_tlb: opts.enable_tlb,
+        assume_tlb_non_null: internal.assume_tlb_non_null,
         enable_self_loop: opts.enable_self_loop,
         strict_fp: opts.strict_fp,
         can_loop,
@@ -220,6 +212,7 @@ pub(super) fn emit_unit_function(
         intra_blocks: Vec::new(),
         pc_to_idx,
         entries,
+        return_indices,
         exit_targets: Vec::new(),
         loc_f32_a: f32_base,
         loc_f32_b: f32_base + 1,
@@ -583,7 +576,9 @@ impl EmitState {
                     self.emit_load_ram_slow(mk_slow(size));
                 }
                 self.insn(&I::LocalGet(LOC_TMP_A));
-                self.emit_mask(size);
+                if !matches!(size, 1 | 2 | 4 | 8) {
+                    self.emit_mask(size);
+                }
                 self.emit_store_dest(dst);
                 false
             }
@@ -661,7 +656,7 @@ impl EmitState {
                     lhs,
                     rhs: Some(rhs),
                 };
-                self.emit_div_rem(args, dst, mk_slow(dst.size()));
+                emit_div_rem(self, args, dst, mk_slow(dst.size()));
                 false
             }
             OptOp::Branch { target: Ext(pc) } => {
@@ -698,7 +693,7 @@ impl EmitState {
                 false
             }
             OptOp::BranchInd { target } => {
-                self.emit_branch_ind(target, opt.addr_mask, inst.next_ctx_w0, retired);
+                self.emit_branch_ind(block_idx, target, opt.addr_mask, inst.next_ctx_w0, retired);
                 true
             }
             OptOp::ArmBranchInd {
@@ -706,14 +701,15 @@ impl EmitState {
                 tmode,
                 tmode_bit,
             } => {
-                self.emit_arm_branch_ind(
+                self.emit_arm_branch_ind(ArmBranchIndArgs {
+                    from_idx: block_idx,
                     target,
                     tmode,
                     tmode_bit,
-                    opt.addr_mask,
-                    inst.next_ctx_w0,
+                    addr_mask: opt.addr_mask,
+                    base_ctx_w0: inst.next_ctx_w0,
                     retired,
-                );
+                });
                 true
             }
             _ => false,
@@ -722,7 +718,8 @@ impl EmitState {
 
     fn emit_load_addr(&mut self, addr: OptOperand, addr_mask: u64) {
         self.emit_load_operand(addr);
-        if self.enable_tlb && addr_mask != u64::MAX {
+        let already_masked = (width_mask(addr.size()) & !addr_mask) == 0;
+        if self.enable_tlb && addr_mask != u64::MAX && !already_masked {
             self.insns(&[I::I64Const(addr_mask as i64), I::I64And]);
         }
         self.insn(&I::LocalSet(LOC_ADDR));
@@ -774,53 +771,6 @@ impl EmitState {
         self.insn(&I::LocalSet(LOC_STATUS));
         self.emit_return_exit_status(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
         self.pop_end();
-    }
-
-    fn emit_div_rem(&mut self, args: AluArgs, dst: OptDest, ctx: MemSlowCtx<'_>) {
-        let Some(rhs) = args.rhs else { return };
-        self.emit_load_operand(args.lhs);
-        self.insn(&I::LocalSet(LOC_TMP_A));
-        self.emit_load_operand(rhs);
-        self.insns(&[I::LocalTee(LOC_TMP_B), I::I64Eqz]);
-        self.push_if(BlockType::Empty);
-        self.emit_restore_undo(ctx.undo_slots);
-        self.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
-        self.pop_end();
-
-        if matches!(args.opcode, PcodeOp::IntSDiv | PcodeOp::IntSRem) {
-            let sign = (1u64 << (u32::from(args.lhs.size()) * 8 - 1)) as i64;
-            let ones = width_mask(rhs.size()) as i64;
-            self.insns(&[I::LocalGet(LOC_TMP_A), I::I64Const(sign), I::I64Eq]);
-            self.insns(&[
-                I::LocalGet(LOC_TMP_B),
-                I::I64Const(ones),
-                I::I64Eq,
-                I::I32And,
-            ]);
-            self.push_if(BlockType::Empty);
-            self.emit_restore_undo(ctx.undo_slots);
-            self.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
-            self.pop_end();
-            self.insn(&I::LocalGet(LOC_TMP_A));
-            self.emit_sext_i64(args.lhs.size());
-            self.insn(&I::LocalGet(LOC_TMP_B));
-            self.emit_sext_i64(rhs.size());
-            let op = if args.opcode == PcodeOp::IntSDiv {
-                I::I64DivS
-            } else {
-                I::I64RemS
-            };
-            self.insn(&op);
-        } else {
-            let op = if args.opcode == PcodeOp::IntDiv {
-                I::I64DivU
-            } else {
-                I::I64RemU
-            };
-            self.insns(&[I::LocalGet(LOC_TMP_A), I::LocalGet(LOC_TMP_B), op]);
-        }
-        self.emit_mask(dst.size());
-        self.emit_store_dest(dst);
     }
 
     fn resolve_internal_target(&self, target: &EmitTarget) -> Option<usize> {
@@ -893,12 +843,62 @@ impl EmitState {
         self.emit_return_exit(dest_pc, dest_w0, JitExitReason::BudgetExhausted, 0);
     }
 
-    fn emit_branch_ind(&mut self, target: OptOperand, addr_mask: u64, ctx_w0: u32, retired: u64) {
+    fn emit_inline_return_checks(
+        &mut self,
+        from_idx: usize,
+        fixed_ctx_w0: Option<u32>,
+        retired: u64,
+    ) {
+        if self.loop_level.is_none() || self.return_indices.is_empty() {
+            return;
+        }
+        for i in 0..self.return_indices.len() {
+            let ret_idx = self.return_indices[i];
+            if ret_idx <= from_idx && !self.enable_self_loop {
+                continue;
+            }
+            let ret_pc = self.entries[ret_idx].entry_pc;
+            let ret_w0 = self.entries[ret_idx].ctx_w0;
+            if let Some(w0) = fixed_ctx_w0 {
+                if w0 != ret_w0 {
+                    continue;
+                }
+                self.insns(&[I::LocalGet(LOC_TMP_A), I::I64Const(ret_pc as i64), I::I64Eq]);
+            } else {
+                self.insns(&[
+                    I::LocalGet(LOC_TMP_A),
+                    I::I64Const(ret_pc as i64),
+                    I::I64Eq,
+                    I::LocalGet(LOC_STATUS),
+                    I::I32Const(ret_w0 as i32),
+                    I::I32Eq,
+                    I::I32And,
+                ]);
+            }
+            self.push_if(BlockType::Empty);
+            if ret_idx <= from_idx {
+                self.has_self_loop = true;
+            }
+            self.emit_internal_jump(ret_idx, retired);
+            self.pop_end();
+        }
+    }
+
+    fn emit_branch_ind(
+        &mut self,
+        from_idx: usize,
+        target: OptOperand,
+        addr_mask: u64,
+        ctx_w0: u32,
+        retired: u64,
+    ) {
         self.emit_load_operand(target);
-        if addr_mask != u64::MAX {
+        let already_masked = (width_mask(target.size()) & !addr_mask) == 0;
+        if addr_mask != u64::MAX && !already_masked {
             self.insns(&[I::I64Const(addr_mask as i64), I::I64And]);
         }
         self.insn(&I::LocalSet(LOC_TMP_A));
+        self.emit_inline_return_checks(from_idx, Some(ctx_w0), retired);
         self.emit_flush_pinned();
         self.emit_commit_counts(retired);
         self.insns(&[I::LocalGet(LOC_CTX_BASE), I::LocalGet(LOC_TMP_A)]);
@@ -927,21 +927,13 @@ impl EmitState {
             .map(|b| self.depth.saturating_sub(b.depth))
     }
 
-    fn emit_arm_branch_ind(
-        &mut self,
-        target: OptOperand,
-        tmode: OptOperand,
-        tmode_bit: u32,
-        addr_mask: u64,
-        base_ctx_w0: u32,
-        retired: u64,
-    ) {
-        self.emit_load_operand(target);
-        let mask = addr_mask & !1u64;
+    fn emit_arm_branch_ind(&mut self, args: ArmBranchIndArgs) {
+        self.emit_load_operand(args.target);
+        let mask = args.addr_mask & !1u64;
         self.insns(&[I::I64Const(mask as i64), I::I64And, I::LocalSet(LOC_TMP_A)]);
-        let set_w0 = (base_ctx_w0 | tmode_bit) as i32;
-        let clr_w0 = (base_ctx_w0 & !tmode_bit) as i32;
-        self.emit_load_operand(tmode);
+        let set_w0 = (args.base_ctx_w0 | args.tmode_bit) as i32;
+        let clr_w0 = (args.base_ctx_w0 & !args.tmode_bit) as i32;
+        self.emit_load_operand(args.tmode);
         self.insns(&[I::I64Const(0), I::I64Ne]);
         self.push_if(BlockType::Result(ValType::I32));
         self.insn(&I::I32Const(set_w0));
@@ -949,8 +941,9 @@ impl EmitState {
         self.insn(&I::I32Const(clr_w0));
         self.pop_end();
         self.insn(&I::LocalSet(LOC_STATUS));
+        self.emit_inline_return_checks(args.from_idx, None, args.retired);
         self.emit_flush_pinned();
-        self.emit_commit_counts(retired);
+        self.emit_commit_counts(args.retired);
         self.insns(&[
             I::LocalGet(LOC_CTX_BASE),
             I::LocalGet(LOC_TMP_A),

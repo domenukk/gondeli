@@ -11,9 +11,60 @@
 
 use std::collections::BTreeMap;
 
-use crate::pcode_opt::{BranchTarget, OptBlock, OptDest, OptInstKind, OptOp, OptOperand};
+use crate::pcode_opt::{
+    BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInstKind, OptOp, OptOperand,
+};
 
-use super::emit::is_inst_supported;
+/// Returns `true` when `kind` can be lowered directly without an instruction-boundary bailout.
+pub(super) fn is_inst_supported(kind: &OptInstKind) -> bool {
+    let OptInstKind::Ops {
+        ops, undo_slots, ..
+    } = kind
+    else {
+        return false;
+    };
+    undo_slots.len() <= MAX_UNDO_SLOTS
+        && !ops.iter().any(|op| {
+            matches!(
+                op,
+                OptOp::LoadSpace { .. }
+                    | OptOp::StoreSpace { .. }
+                    | OptOp::StoreRamQuad { .. }
+                    | OptOp::ZeroCacheLine { .. }
+                    | OptOp::UMulHi { .. }
+                    | OptOp::UDiv128 { .. }
+                    | OptOp::SDiv128 { .. }
+            )
+        })
+}
+
+/// Returns `true` when a single basic block has a backward branch/fallthrough to its own entry.
+pub(super) fn block_has_self_edge(opt: &OptBlock) -> bool {
+    let entry_pc = opt.entry_pc;
+    let entry_w0 = opt.entry_ctx.words[0];
+    for inst in &opt.insts {
+        let OptInstKind::Ops { ops, .. } = &inst.kind else {
+            return false;
+        };
+        if !is_inst_supported(&inst.kind) {
+            return false;
+        }
+        for op in ops {
+            match *op {
+                OptOp::Branch {
+                    target: BranchTarget::ExternalPc(pc),
+                } => return pc == entry_pc && inst.next_ctx_w0 == entry_w0,
+                OptOp::CBranch {
+                    target: BranchTarget::ExternalPc(pc),
+                    ..
+                } if pc == entry_pc && inst.next_ctx_w0 == entry_w0 => return true,
+                OptOp::BranchInd { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    opt.fallthrough_pc == entry_pc && opt.fallthrough_ctx_w0 == entry_w0
+}
 
 /// Maximum guest register slots promoted to Wasm `i64` locals per compiled unit.
 pub(super) const MAX_WASM_PINNED_REGS: usize = 24;
@@ -53,13 +104,80 @@ pub(super) struct PinnedRegHit {
     pub(super) slot_size: u8,
 }
 
+/// Returns `true` when `blocks` contains at least one internal backward edge (`dest_idx <= idx`)
+/// or an indirect return edge capable of looping back within the superblock.
+pub(super) fn unit_has_cycle(blocks: &[&OptBlock], has_return_dispatch: bool) -> bool {
+    let mut pc_to_idx: BTreeMap<u64, usize> = BTreeMap::new();
+    for (idx, blk) in blocks.iter().enumerate() {
+        pc_to_idx.insert(blk.entry_pc, idx);
+    }
+    for (idx, blk) in blocks.iter().enumerate() {
+        let mut terminated = false;
+        for inst in &blk.insts {
+            if !is_inst_supported(&inst.kind) {
+                terminated = true;
+                break;
+            }
+            let OptInstKind::Ops { ops, .. } = &inst.kind else {
+                terminated = true;
+                break;
+            };
+            for &op in ops {
+                match op {
+                    OptOp::Branch {
+                        target: BranchTarget::ExternalPc(pc),
+                    } => {
+                        if let Some(&dst) = pc_to_idx.get(&pc)
+                            && blocks[dst].entry_ctx.words[0] == inst.next_ctx_w0
+                            && dst <= idx
+                        {
+                            return true;
+                        }
+                        terminated = true;
+                    }
+                    OptOp::CBranch {
+                        target: BranchTarget::ExternalPc(pc),
+                        ..
+                    } => {
+                        if let Some(&dst) = pc_to_idx.get(&pc)
+                            && blocks[dst].entry_ctx.words[0] == inst.next_ctx_w0
+                            && dst <= idx
+                        {
+                            return true;
+                        }
+                    }
+                    OptOp::BranchInd { .. } | OptOp::ArmBranchInd { .. } => {
+                        if has_return_dispatch {
+                            return true;
+                        }
+                        terminated = true;
+                    }
+                    _ => {}
+                }
+            }
+            if terminated {
+                break;
+            }
+        }
+        if !terminated
+            && let Some(&dst) = pc_to_idx.get(&blk.fallthrough_pc)
+            && blocks[dst].entry_ctx.words[0] == blk.fallthrough_ctx_w0
+            && dst <= idx
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl WasmPinPlan {
     /// Builds a deterministic pinning plan starting at Wasm local index `first_local`.
     ///
-    /// Guest-register pinning is enabled when `pin_regs` is `true` (looping/multi-block units);
-    /// per-instruction `unique` pinning is always enabled because it requires zero prologue/exit
-    /// memory traffic.
-    pub(super) fn build(blocks: &[&OptBlock], first_local: u32, pin_regs: bool) -> Self {
+    /// Looping units (`has_cycle == true`) pin all hot registers up to [`MAX_WASM_PINNED_REGS`].
+    /// Acyclic units only pin registers whose access count exceeds prologue/epilogue overhead
+    /// (`>= 2` read-only, `>= 3` when written), keeping cold branches out of prologues while still
+    /// keeping hot straight-line registers (`sp`, `r0..r3`) in Wasm locals.
+    pub(super) fn build(blocks: &[&OptBlock], first_local: u32, has_cycle: bool) -> Self {
         let mut max_uniq = 0usize;
         let mut max_regs_bytes = 0usize;
         let mut accesses: BTreeMap<(u32, u8), (usize, bool)> = BTreeMap::new();
@@ -77,9 +195,6 @@ impl WasmPinPlan {
                     break;
                 };
                 max_uniq = max_uniq.max(assign_inst_uniques(ops, 0, MAX_WASM_UNIQUE_LOCALS).len());
-                if !pin_regs {
-                    continue;
-                }
                 for slot in undo_slots {
                     let e = accesses
                         .entry((slot.reg_offset, slot.size))
@@ -97,13 +212,13 @@ impl WasmPinPlan {
             }
         }
 
-        let mut regs = if pin_regs && !accesses.is_empty() {
+        let mut regs = if !accesses.is_empty() {
             let bucket_bytes: u32 = if blocks[0].addr_mask <= u64::from(u32::MAX) {
                 4
             } else {
                 8
             };
-            select_pinned_regs(&accesses, bucket_bytes, max_regs_bytes)
+            select_pinned_regs(&accesses, bucket_bytes, max_regs_bytes, has_cycle)
         } else {
             Vec::new()
         };
@@ -171,6 +286,7 @@ fn select_pinned_regs(
     accesses: &BTreeMap<(u32, u8), (usize, bool)>,
     bucket_bytes: u32,
     max_regs_bytes: usize,
+    has_cycle: bool,
 ) -> Vec<WasmPinnedReg> {
     let items: Vec<((u32, u8), (usize, bool))> = accesses.iter().map(|(&k, &v)| (k, v)).collect();
     let mut cands: Vec<RegCandidate> = Vec::new();
@@ -258,6 +374,9 @@ fn select_pinned_regs(
         });
     }
 
+    if !has_cycle {
+        cands.retain(|c| (!c.written && c.count >= 2) || (c.written && c.count >= 3));
+    }
     cands.sort_by(|a, b| {
         b.count
             .cmp(&a.count)

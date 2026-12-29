@@ -577,10 +577,11 @@ pub(crate) struct ChipFastMmio<'a> {
 #[cfg(any(feature = "jit", feature = "wasm-jit"))]
 impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     fn try_read(&mut self, addr: u64, size: u32) -> Option<u64> {
-        if !self.allow_fast_mmio || self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
-            return None;
-        }
-        if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
+        if !self.allow_fast_mmio
+            || self.has_virtio
+            || (self.is_cortex_m && addr >= 0xE000_0000)
+            || !matches!(size, 1 | 2 | 4 | 8)
+        {
             return None;
         }
         let txn = BusTxn::cpu(
@@ -592,17 +593,19 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
             self.priv_lvl,
         );
         let mut buf = [0u8; 8];
-        match self.bus.read(&txn, &mut buf[..size as usize]) {
-            Ok(()) => Some(u64::from_le_bytes(buf)),
-            Err(_err) => None,
+        match self.bus.try_read_mapped(&txn, &mut buf[..size as usize]) {
+            Some(Ok(())) => Some(u64::from_le_bytes(buf)),
+            Some(Err(_bus_err)) => None,
+            None => None,
         }
     }
 
     fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool {
-        if !self.allow_fast_mmio || self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
-            return false;
-        }
-        if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
+        if !self.allow_fast_mmio
+            || self.has_virtio
+            || (self.is_cortex_m && addr >= 0xE000_0000)
+            || !matches!(size, 1 | 2 | 4 | 8)
+        {
             return false;
         }
         let txn = BusTxn::cpu(
@@ -614,7 +617,10 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
             self.priv_lvl,
         );
         let bytes = value.to_le_bytes();
-        self.bus.write(&txn, &bytes[..size as usize]).is_ok()
+        matches!(
+            self.bus.try_write_mapped(&txn, &bytes[..size as usize]),
+            Some(Ok(()))
+        )
     }
 
     fn observes_ram(&self) -> bool {

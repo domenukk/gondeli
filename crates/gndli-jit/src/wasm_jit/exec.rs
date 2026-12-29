@@ -806,14 +806,11 @@ impl WasmJitExec {
                 let mut last_reason = JitExitReason::NextBlock as u32;
                 self.ctx.unique_base = uniq_base;
                 self.ctx.tlb_base = tlb_base;
+                self.ctx.smc_pending = 0;
 
                 for _ in 0..MAX_CHAIN_STEPS {
-                    self.ctx.next_pc = cur_pc;
                     self.ctx.insns_executed = 0;
                     self.ctx.icount_budget = chain_rem;
-                    self.ctx.exit_reason = 0;
-                    self.ctx.next_ctx_w0 = cur_w0;
-                    self.ctx.smc_pending = 0;
 
                     // SAFETY: `cur_entry.table_index` was verified via `WasmJitArena` CPT for
                     // `FunctionKind::User2` (`extern "C" fn(i32, i32) -> i32`); `regs_base`,
