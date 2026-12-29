@@ -242,8 +242,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace (all targets)
         run: cargo check --workspace --all-targets
-      - name: Test CLI, loader, and sandbox-launch on macOS
-        run: cargo test -p gndli-cli -p gndli-loader -p gndli-sandbox-launch -- --test-threads=2
+      - name: Test JIT (AArch64 Tier-1), CLI, loader, and sandbox-launch on macOS
+        run: cargo test -p gndli-jit -p gndli-cli -p gndli-loader -p gndli-sandbox-launch -- --test-threads=2
 
   corpus-smoke:
     name: Deterministic Corpus Smoke
