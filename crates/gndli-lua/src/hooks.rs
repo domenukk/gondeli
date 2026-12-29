@@ -20,6 +20,7 @@ use crate::runtime::{
     EmuCallRequest, HandlerSlot, LuaConfig, LuaEngine, LuaError, MAX_STRING_BYTES_CAP,
     u64_to_lua_int,
 };
+use crate::runtime_sandbox::decode_action_table;
 
 const HOOK_SLOT_PREFIX: &str = "hook";
 pub(crate) const CONTINUE_SENTINEL: &str = "continue";
@@ -146,9 +147,9 @@ struct BreakpointSets<'a> {
 /// RAM, `pc`, `set_pc`, `icount`, and CoW `snapshot`/`restore`).
 ///
 /// Supported hook return values:
-/// - `nil`, `true`, or `"continue"` -> [`HookAction::Continue`]
-/// - `false` or `"stop"` -> [`HookAction::Stop`]
-/// - `"skip"` -> [`HookAction::Skip`]
+/// - `gndli.Action.Continue` (or `emu.Action.Continue`), `nil`, `true`, or legacy `"continue"` -> [`HookAction::Continue`]
+/// - `gndli.Action.Stop` (or `emu.Action.Stop`), `false`, or legacy `"stop"` -> [`HookAction::Stop`]
+/// - `gndli.Action.Skip` (or `emu.Action.Skip`) or legacy `"skip"` -> [`HookAction::Skip`]
 pub struct LuaHookRegistry {
     engine: Arc<LuaEngine>,
     hooks: BTreeMap<HookId, RegisteredHook>,
@@ -604,10 +605,14 @@ impl LuaHookRegistry {
                             return Ok(HookRunOutcome::StoppedByHook { hook, addr: pc });
                         }
                         HookAction::Skip => {
-                            if let Err(decode_exit) = skip_instruction(emu, pc) {
+                            if !dispatch.pc_redirected
+                                && let Err(decode_exit) = skip_instruction(emu, pc)
+                            {
                                 return Ok(HookRunOutcome::Completed(decode_exit));
                             }
-                            remaining = remaining.saturating_sub(1);
+                            if !dispatch.pc_redirected || executed == 0 {
+                                remaining = remaining.saturating_sub(1);
+                            }
                         }
                         HookAction::Continue => {
                             if dispatch.pc_redirected {
@@ -650,7 +655,9 @@ impl LuaHookRegistry {
                         return Ok(HookRunOutcome::StoppedByHook { hook, addr: pc });
                     }
                     HookAction::Skip => {
-                        if let Err(decode_exit) = skip_instruction(emu, pc) {
+                        if !dispatch.pc_redirected
+                            && let Err(decode_exit) = skip_instruction(emu, pc)
+                        {
                             return Ok(HookRunOutcome::Completed(decode_exit));
                         }
                         expected_next_pc = None;
@@ -759,7 +766,7 @@ impl LuaHookRegistry {
                     return Ok(HookDispatchOutcome {
                         action: HookAction::Skip,
                         stopped_by: None,
-                        pc_redirected: true,
+                        pc_redirected: result.exit.pc_changed,
                         mem_modified,
                         requires_full_flush,
                         written_ranges,
@@ -824,6 +831,9 @@ fn apply_mem_invalidation(
 }
 
 fn parse_hook_action(value: &LuaValue) -> Result<HookAction, LuaError> {
+    if let Some(decoded) = decode_action_table(value) {
+        return decoded;
+    }
     match value {
         LuaValue::Nil | LuaValue::Bool(true) => Ok(HookAction::Continue),
         LuaValue::Bool(false) => Ok(HookAction::Stop),

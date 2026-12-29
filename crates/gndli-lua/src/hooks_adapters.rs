@@ -14,6 +14,7 @@ use gndli_sleigh::{DecodedInst, IsaInfo};
 use crate::bridge::SnapshotStore;
 use crate::hooks::CONTINUE_SENTINEL;
 use crate::runtime::{EmuCallRequest, HandlerSlot, LuaConfig, LuaEngine, LuaError, u64_to_lua_int};
+use crate::runtime_sandbox::{DecodedSyscallSentinel, decode_syscall_table};
 use crate::userop::{HALT_SENTINEL, UNHANDLED_SENTINEL};
 
 const SYSCALL_SLOT_PREFIX: &str = "syscall";
@@ -211,10 +212,10 @@ fn describe_syscall(kind: SyscallKind) -> SyscallDesc {
 /// of `"syscall"`, `"swi"`, `"svc"`, `"arm_swi"`, or `"ecall"`.
 ///
 /// Supported return values:
-/// - `nil` or `"continue"` -> `Ok(None)` (resume execution)
-/// - integer `code` -> `Ok(Some(code as i32))` (exit via [`EmuExit::SyscallExit`])
-/// - `"unhandled"` -> delegate to fallback handler (or [`EmuExit::HostTrap`])
-/// - `"halt"` -> `Err(EmuExit::Halted)`
+/// - `gndli.Syscall.Continue` (or `nil` / legacy `"continue"`) -> `Ok(None)` (resume execution)
+/// - `gndli.Syscall.exit(code)` (or legacy integer `code`) -> `Ok(Some(code as i32))` (exit via [`EmuExit::SyscallExit`])
+/// - `gndli.Syscall.Unhandled` (or legacy `"unhandled"`) -> delegate to fallback handler (or [`EmuExit::HostTrap`])
+/// - `gndli.Syscall.Halt` (or legacy `"halt"`) -> `Err(EmuExit::Halted)`
 pub struct LuaSyscallHandler {
     engine: Arc<LuaEngine>,
     slot: Option<HandlerSlot>,
@@ -337,6 +338,19 @@ impl SyscallHandler for LuaSyscallHandler {
             .engine
             .call_with_parts(req, cpu, mmu, isa, &mut self.snapshots)
             .map_err(|err| EmuExit::HostTrap(format!("Lua syscall handler at {addr}: {err}")))?;
+        if let Some(decoded) = decode_syscall_table(&result.value) {
+            return match decoded {
+                Ok(DecodedSyscallSentinel::Continue) => Ok(None),
+                Ok(DecodedSyscallSentinel::Unhandled) => {
+                    self.delegate(cpu, mmu, isa, addr, kind, nondet)
+                }
+                Ok(DecodedSyscallSentinel::Halt) => Err(EmuExit::Halted),
+                Ok(DecodedSyscallSentinel::Exit(code)) => Ok(Some(code)),
+                Err(msg) => Err(EmuExit::HostTrap(format!(
+                    "Lua syscall handler at {addr}: {msg}"
+                ))),
+            };
+        }
         match result.value {
             LuaValue::Nil => Ok(None),
             LuaValue::Bytes(ref bytes) if bytes.as_slice() == CONTINUE_SENTINEL.as_bytes() => {

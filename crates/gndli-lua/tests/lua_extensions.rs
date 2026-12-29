@@ -374,6 +374,7 @@ fn sandbox_isolation_fuel_limit_module_reuse_and_no_rwx() {
         max_memory_bytes: 1024 * 1024,
         enable_jit: true,
         deterministic: true,
+        ..LuaConfig::default()
     };
     let engine = LuaEngine::new(cfg).expect("create engine");
 

@@ -380,7 +380,7 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
         args.sandbox.check_jit()?;
     }
     if let Some(ref script) = args.obs.lua_script {
-        check_lua_cli_allowed(script, args.sandbox)?;
+        check_lua_cli_allowed(script, args.obs.lua_dir.is_some(), args.sandbox)?;
     }
     if args.gdb.is_some() && args.sandbox.is_secure() {
         return Err(CliError::runtime(
@@ -424,12 +424,7 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
         }
     }
     #[cfg(feature = "lua")]
-    let loaded_lua = load_cli_lua_script(
-        args.obs.lua_script.as_deref(),
-        args.obs.effective_lua_fuel(),
-        args.gdb.is_some(),
-        args.sandbox,
-    )?;
+    let loaded_lua = load_cli_lua_script(&args.obs, args.gdb.is_some(), args.sandbox)?;
     let (session, report) = load_into_session(
         &args.binary,
         args.sleigh_dir.as_deref(),

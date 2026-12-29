@@ -134,10 +134,17 @@ pub struct EmuObservabilityFlags {
     pub attack: Option<String>,
     /// Optional sandboxed Lua 5.4 script path (`--lua-script PATH` or `--lua-path PATH`).
     ///
-    /// Strictly rejected under `--secure` and requires building with `--features lua`.
+    /// Allowed under `--secure` when built with non-JIT `--features lua` (rejected under
+    /// `--features lua-jit`).
     pub lua_script: Option<PathBuf>,
     /// Optional per-invocation Lua fuel cap (`--lua-fuel N`, defaults to [`DEFAULT_LUA_FUEL`]).
     pub lua_fuel: Option<u64>,
+    /// Enable `cit-lua`'s pure in-memory virtual filesystem and `coroutine` (`--lua-memfs`).
+    pub lua_memfs: bool,
+    /// Optional host directory confining Lua `io.*` and `require(...)` (`--lua-dir DIR`).
+    ///
+    /// Rejected under `--secure`.
+    pub lua_dir: Option<PathBuf>,
 }
 
 impl EmuObservabilityFlags {
@@ -147,6 +154,44 @@ impl EmuObservabilityFlags {
         match self.lua_fuel {
             Some(fuel) => fuel,
             None => DEFAULT_LUA_FUEL,
+        }
+    }
+
+    /// Validate mutual consistency of `--lua-script`, `--lua-fuel`, `--lua-memfs`, and `--lua-dir`.
+    pub fn validate_lua_flags(&self) -> Result<(), CliError> {
+        if self.lua_fuel.is_some() && self.lua_script.is_none() {
+            return Err(CliError::usage(
+                "--lua-fuel requires --lua-script or --lua-path",
+            ));
+        }
+        if self.lua_memfs && self.lua_script.is_none() {
+            return Err(CliError::usage(
+                "--lua-memfs requires --lua-script or --lua-path",
+            ));
+        }
+        if self.lua_dir.is_some() && self.lua_script.is_none() {
+            return Err(CliError::usage(
+                "--lua-dir requires --lua-script or --lua-path",
+            ));
+        }
+        if self.lua_memfs && self.lua_dir.is_some() {
+            return Err(CliError::usage(
+                "--lua-memfs and --lua-dir are mutually exclusive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve the configured [`gndli_agent::lua_bridge::LuaIoMode`].
+    #[cfg(feature = "lua")]
+    #[must_use]
+    pub fn lua_io_mode(&self) -> gndli_agent::lua_bridge::LuaIoMode {
+        if let Some(ref dir) = self.lua_dir {
+            gndli_agent::lua_bridge::LuaIoMode::ScopedDir(dir.clone())
+        } else if self.lua_memfs {
+            gndli_agent::lua_bridge::LuaIoMode::Memory
+        } else {
+            gndli_agent::lua_bridge::LuaIoMode::Sandboxed
         }
     }
 
@@ -359,6 +404,21 @@ pub(crate) fn try_parse_obs_flag(
                 return Err(CliError::usage("--lua-fuel must be > 0"));
             }
             obs.lua_fuel = Some(fuel);
+            Ok(true)
+        }
+        "--lua-memfs" => {
+            obs.lua_memfs = parse_strict_bool(flag, inline).map_err(CliError::usage)?;
+            Ok(true)
+        }
+        "--lua-dir" => {
+            let raw = take_val(flag, inline, iter)?;
+            if raw.trim().is_empty() {
+                return Err(CliError::usage("--lua-dir requires a non-empty directory"));
+            }
+            if obs.lua_dir.is_some() {
+                return Err(CliError::usage("specify at most one --lua-dir"));
+            }
+            obs.lua_dir = Some(PathBuf::from(raw));
             Ok(true)
         }
         _ => Ok(false),

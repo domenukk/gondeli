@@ -84,18 +84,28 @@ fn validate_lua_fuel(lua_fuel: Option<u64>) -> Result<Option<u64>, AgentError> {
     }
 }
 
+struct McpLuaInput<'a> {
+    script: Option<&'a str>,
+    path: Option<&'a str>,
+    fuel: Option<u64>,
+    memfs: bool,
+}
+
 #[cfg(feature = "lua")]
 fn load_optional_mcp_lua(
     session: &ProjectSession,
-    lua_script: Option<&str>,
-    lua_path: Option<&str>,
-    lua_fuel: Option<u64>,
+    input: &McpLuaInput<'_>,
     sandbox: SandboxMode,
 ) -> Result<Option<crate::lua_bridge::LoadedLuaScript>, AgentError> {
-    let fuel_opt = validate_lua_fuel(lua_fuel)?;
-    let inline = lua_script.filter(|s| !s.trim().is_empty());
-    let path = lua_path.filter(|s| !s.trim().is_empty());
+    let fuel_opt = validate_lua_fuel(input.fuel)?;
+    let inline = input.script.filter(|s| !s.trim().is_empty());
+    let path = input.path.filter(|s| !s.trim().is_empty());
     if inline.is_none() && path.is_none() {
+        if input.memfs {
+            return Err(AgentError::InvalidArgument(
+                "`lua_memfs` requires `lua_script` or `lua_path`".to_string(),
+            ));
+        }
         return Ok(None);
     }
     if inline.is_some() && path.is_some() {
@@ -104,20 +114,32 @@ fn load_optional_mcp_lua(
         ));
     }
     let eff_sandbox = crate::sandbox::strict_meet_sandbox(sandbox, session.sandbox_mode()?);
+    if eff_sandbox.is_secure() && path.is_some() {
+        return Err(AgentError::InvalidArgument(format!(
+            "{SANDBOX_VIOLATION_PREFIX}Lua script file paths (`lua_path`) are forbidden in --secure mode over MCP; pass inline `lua_script` instead"
+        )));
+    }
+    let io_mode = if input.memfs {
+        crate::lua_bridge::LuaIoMode::Memory
+    } else {
+        crate::lua_bridge::LuaIoMode::Sandboxed
+    };
     let trusted = false;
     let fuel = fuel_opt.unwrap_or(crate::lua_bridge::DEFAULT_LUA_FUEL);
     let script = if let Some(src) = inline {
-        crate::lua_bridge::LoadedLuaScript::from_source(
+        crate::lua_bridge::LoadedLuaScript::from_source_with_io(
             Some("mcp_inline.lua".to_string()),
             src.to_string(),
             fuel,
+            io_mode,
             eff_sandbox,
             trusted,
         )?
     } else if let Some(p) = path {
-        crate::lua_bridge::LoadedLuaScript::from_file(
+        crate::lua_bridge::LoadedLuaScript::from_file_with_io(
             std::path::Path::new(p),
             fuel,
+            io_mode,
             eff_sandbox,
             trusted,
         )?
@@ -129,19 +151,28 @@ fn load_optional_mcp_lua(
 
 #[cfg(not(feature = "lua"))]
 fn ensure_no_mcp_lua_without_feature(
-    lua_script: Option<&str>,
-    lua_path: Option<&str>,
-    lua_fuel: Option<u64>,
+    input: &McpLuaInput<'_>,
+    sandbox: SandboxMode,
 ) -> Result<(), AgentError> {
-    let _fuel = validate_lua_fuel(lua_fuel)?;
-    let has_inline = lua_script.is_some_and(|s| !s.trim().is_empty());
-    let has_path = lua_path.is_some_and(|s| !s.trim().is_empty());
-    if has_inline || has_path {
-        return Err(AgentError::Unsupported(
-            "Lua hooks require building `gndli-agent` with `--features lua`".to_string(),
-        ));
+    let _fuel = validate_lua_fuel(input.fuel)?;
+    let has_inline = input.script.is_some_and(|s| !s.trim().is_empty());
+    let has_path = input.path.is_some_and(|s| !s.trim().is_empty());
+    if !has_inline && !has_path {
+        if input.memfs {
+            return Err(AgentError::InvalidArgument(
+                "`lua_memfs` requires `lua_script` or `lua_path`".to_string(),
+            ));
+        }
+        return Ok(());
     }
-    Ok(())
+    if sandbox.is_secure() && has_path {
+        return Err(AgentError::InvalidArgument(format!(
+            "{SANDBOX_VIOLATION_PREFIX}Lua script file paths (`lua_path`) are forbidden in --secure mode over MCP; pass inline `lua_script` instead"
+        )));
+    }
+    Err(AgentError::Unsupported(
+        "Lua hooks require building `gndli-agent` with `--features lua`".to_string(),
+    ))
 }
 
 pub(crate) fn tool_emu_run(
@@ -229,26 +260,19 @@ pub(crate) fn tool_emu_run(
         attack: args.attack.clone(),
         jit_stats: args.jit_stats.unwrap_or(false),
     };
+    let lua_input = McpLuaInput {
+        script: args.lua_script.as_deref(),
+        path: args.lua_path.as_deref(),
+        fuel: args.lua_fuel,
+        memfs: args.lua_memfs.unwrap_or(false),
+    };
     #[cfg(feature = "lua")]
-    if let Some(script) = load_optional_mcp_lua(
-        session,
-        args.lua_script.as_deref(),
-        args.lua_path.as_deref(),
-        args.lua_fuel,
-        sandbox,
-    )? {
+    if let Some(script) = load_optional_mcp_lua(session, &lua_input, sandbox)? {
         let outcome = session.emu_run_with_lua(req, &script)?;
         return Ok(EmuRunToolResponse::WithLua(Box::new(outcome)));
     }
     #[cfg(not(feature = "lua"))]
-    {
-        let _unused = sandbox;
-        ensure_no_mcp_lua_without_feature(
-            args.lua_script.as_deref(),
-            args.lua_path.as_deref(),
-            args.lua_fuel,
-        )?;
-    }
+    ensure_no_mcp_lua_without_feature(&lua_input, sandbox)?;
     let summary = session.emu_run(req)?;
     Ok(EmuRunToolResponse::Summary(Box::new(summary)))
 }
@@ -367,23 +391,19 @@ pub(crate) fn tool_sys_boot(
         exec_mode: args.exec_mode.clone(),
         chip_id: args.chip_id,
     };
+    let lua_input = McpLuaInput {
+        script: args.lua_script.as_deref(),
+        path: args.lua_path.as_deref(),
+        fuel: args.lua_fuel,
+        memfs: args.lua_memfs.unwrap_or(false),
+    };
     #[cfg(feature = "lua")]
-    if let Some(script) = load_optional_mcp_lua(
-        session,
-        args.lua_script.as_deref(),
-        args.lua_path.as_deref(),
-        args.lua_fuel,
-        eff_sandbox,
-    )? {
+    if let Some(script) = load_optional_mcp_lua(session, &lua_input, eff_sandbox)? {
         let outcome = session.sys_boot_with_lua(req, &script)?;
         return Ok(SysBootToolResponse::WithLua(Box::new(outcome)));
     }
     #[cfg(not(feature = "lua"))]
-    ensure_no_mcp_lua_without_feature(
-        args.lua_script.as_deref(),
-        args.lua_path.as_deref(),
-        args.lua_fuel,
-    )?;
+    ensure_no_mcp_lua_without_feature(&lua_input, eff_sandbox)?;
     let summary = session.sys_boot(req)?;
     Ok(SysBootToolResponse::Summary(Box::new(summary)))
 }

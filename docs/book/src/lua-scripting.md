@@ -1,15 +1,18 @@
 # Lua Scripting & Hooks
 
-When built with `--features lua` (portable interpreter) or `--features lua-jit` (W^X Cranelift JIT via `cit-lua`), Gondeli embeds a sandboxed Lua 5.4 runtime for scripting dynamic analysis without recompiling Rust:
+When built with `--features lua` (pure-Rust `cit-lua` portable interpreter) or `--features lua-jit` (`cit-lua` with its W^X Cranelift JIT), Gondeli embeds a sandboxed Lua 5.4 runtime for scripting dynamic analysis without recompiling Rust:
 
-- **Execution hooks (`gndli.hook_addr`, `gndli.hook_range`, `gndli.hook_block`):** inspect or mutate registers and memory, redirect control flow, stub out C functions, or take ~1 µs CoW snapshots mid-run.
+- **Execution hooks (`gndli.hook_addr`, `gndli.hook_range`, `gndli.hook_block`):** inspect or mutate registers and memory, redirect control flow with `emu.set_pc`, stub out C functions, or take Copy-on-Write snapshots mid-run.
 - **On-the-fly custom instructions (`gndli.on_userop`):** implement missing vendor instructions, coprocessor registers, or SLEIGH `CALLOTHER` ops in a few lines of Lua.
 - **Syscall and trace callbacks (`on_syscall`, `on_insn`, `on_edge`):** intercept system calls or log instruction and indirect-branch traces.
 - **Custom MMIO peripherals (`on_read` / `on_write`):** model board peripherals with IRQ assertion on `gndli sys`.
 - **Custom firmware unpackers (`transform`):** add custom decryption or deobfuscation stages to `gndli unpack --transform lua:./script.lua`.
 
 ```bash
-# Build gndli with JIT-accelerated Lua 5.4
+# Build gndli with non-JIT cit-lua (also works under --secure)
+cargo build --release -p gndli-cli --features lua
+
+# Or build gndli with JIT-accelerated cit-lua
 cargo build --release -p gndli-cli --features lua-jit
 
 # Run a Lua hook script on user-mode or full-system targets
@@ -17,13 +20,30 @@ cargo build --release -p gndli-cli --features lua-jit
 ./target/release/gndli sys riscv64_virt --image ./fw.bin --lua-script ./periph.lua --lua-fuel 2000000
 ```
 
-## Sandbox & Fuel Model
+## Sandbox, `--secure`, and Fuel Model
 
-Lua scripts run deterministically with no host escape globals (`os`, `io`, `package`, `require`, `debug`, `load`, `dofile`, and `coroutine` are removed; `print(...)` is captured into the run report). Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps so a runaway loop inside a hook fails cleanly instead of hanging. Lua scripting is disabled when `--secure` is passed.
+By default, `cit-lua` scripts run deterministically in strict hermetic isolation: `os`, `io`, `package`, `require`, `debug`, `collectgarbage`, `load`, `loadfile`, `dofile`, `coroutine`, and `string.dump` are removed, and `print(...)` is captured into the run report. Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps so a runaway loop inside a hook fails cleanly instead of hanging. Script files loaded from disk must be regular, non-symlink UTF-8 files up to `1 MiB`.
+
+Under **`--secure`** (and `--secure-os`), `--lua-script` (and inline `lua_script` over MCP) is **allowed** when `gndli` is built with non-JIT `--features lua`: `cit-lua` runs strictly in `Interpreter` mode with zero JIT code generation and zero host disk I/O (under `--secure-os`, the script file is bind-mounted read-only). Because `--secure` forbids JIT code generation, builds with `--features lua-jit` reject `--lua-script` under `--secure` with an error pointing back to `--features lua`. Over MCP, host-file `lua_path` remains disabled under `--secure` (pass inline `lua_script` instead).
+
+## Virtual & Scoped Filesystem (`--lua-memfs` and `--lua-dir`)
+
+When a script needs Lua file I/O, helper modules, or coroutines, pass one of two mutually exclusive opt-in flags on `gndli emu` or `gndli sys` (both keep `debug`, `string.dump`, `collectgarbage`, binary chunk loading via `load(..., "b")`, `os.execute`, `os.exit`, and `io.popen` disabled; stackful `coroutine.create` fiber execution additionally requires `--features lua-jit` on native targets):
+
+- **`--lua-memfs`** *(also `lua_memfs: true` in MCP `emu` / `sys`)* — enables `cit-lua`'s pure in-memory virtual filesystem (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, plus `coroutine`) with **zero host disk access**. Safe and allowed under `--secure` (on non-JIT `--features lua` builds).
+- **`--lua-dir <DIR>`** — confines `io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, `require(...)`, and `coroutine` strictly inside an existing non-symlink directory `<DIR>`. Path traversal (`..`), absolute escapes, and symlinks leaving `<DIR>` are rejected. Because it grants host disk access inside `<DIR>`, `--lua-dir` is **rejected under `--secure`**.
+
+```bash
+# Pure in-memory scratch filesystem (works under --secure with --features lua)
+gndli emu --secure ./target.elf --lua-script ./analyze.lua --lua-memfs
+
+# Confined workspace directory for require("helpers") and dumping artifacts
+gndli emu ./target.elf --lua-script ./analyze.lua --lua-dir ./work
+```
 
 ## Registering Hooks (`gndli.*`)
 
-Inside a `--lua-script` passed to `gndli emu` or `gndli sys` (or `lua_script` / `lua_path` in the MCP `emu` and `sys` tools), use the `gndli` table to register hooks at load time:
+Inside a `--lua-script` passed to `gndli emu` or `gndli sys` (or `lua_script` / `lua_path` in the MCP `emu` and `sys` tools), use the read-only `gndli` table to register hooks at load time:
 
 | Function | When It Fires | Callback Signature |
 | --- | --- | --- |
@@ -32,17 +52,27 @@ Inside a `--lua-script` passed to `gndli emu` or `gndli sys` (or `lua_script` / 
 | `gndli.hook_block(fn)` (or global `on_block`) | At the entry of every basic block | `function(emu, addr)` |
 | `gndli.on_userop(name, fn)` | When a SLEIGH `CALLOTHER` op named `name` executes | `function(emu)` |
 
-### Hook Return Values
+### Typed Return Enums (`gndli.Action`, `gndli.UserOp`, `gndli.Syscall`)
 
-Address, range, and block hooks control what happens next via their return value:
+Gondeli exposes frozen, read-only enum tables on both `gndli` and `emu` (backed by tagged sentinel tables so they never collide with any 64-bit integer return value from `on_userop`):
 
-- `nil`, `true`, or `"continue"` — execute the instruction normally (or jump immediately if the callback called `emu.set_pc` or `emu.return_from_hook`).
-- `"skip"` — skip the current instruction and advance `pc` to the fall-through address.
-- `false` or `"stop"` — stop emulation cleanly before executing the instruction.
+| Callback | Return Value | Meaning |
+| --- | --- | --- |
+| Code / range / block hook | `gndli.Action.Continue` (or `nil`) | Execute the hooked instruction (or resume at the new address if `emu.set_pc` / `emu.return_from_hook` was called) |
+| Code / range / block hook | `gndli.Action.Skip` | Skip the current instruction and advance `pc` to its fall-through address (if `emu.set_pc` or `emu.return_from_hook` was already called, the redirected target is preserved) |
+| Code / range / block hook | `gndli.Action.Stop` | Stop emulation cleanly before executing the instruction |
+| `gndli.on_userop` | integer or boolean (or `nil`) | Write the returned value to the instruction's output varnode (all 64-bit integers are preserved verbatim) |
+| `gndli.on_userop` | `gndli.UserOp.Unhandled` | Delegate to the fallback handler |
+| `gndli.on_userop` | `gndli.UserOp.Halt` | Halt emulation cleanly |
+| `gndli.on_userop` | `gndli.UserOp.FlushIcache` | Flush decoded and JIT instruction caches |
+| `on_syscall` | `gndli.Syscall.Continue` (or `nil`) | Mark syscall handled and resume execution |
+| `on_syscall` | `gndli.Syscall.Unhandled` | Delegate to the built-in OS syscall handler |
+| `on_syscall` | `gndli.Syscall.Halt` | Halt emulation cleanly |
+| `on_syscall` | `gndli.Syscall.exit(code)` | Terminate emulation cleanly with integer exit code `code` |
 
 ## Live Emulator API (`emu.*`)
 
-Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also available as a global during the callback):
+Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also available as a global during the callback, including aliases `emu.Action`, `emu.UserOp`, and `emu.Syscall`):
 
 | Method | Description |
 | --- | --- |
@@ -61,6 +91,18 @@ Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also availabl
 | `emu.arg(i)` / `emu.arg_bytes(i)` | *(In `on_userop`)* Read 1-based SLEIGH `CALLOTHER` input operand (`emu.args` holds all integer args) |
 | `emu.arg_varnode(i)` | *(In `on_userop`)* Inspect operand metadata table (`space`, `space_name`, `offset`, `size`, `reg_name`) |
 
+### Redirecting Control Flow with `emu.set_pc(addr)`
+
+Calling `emu.set_pc(new_addr)` inside `hook_addr`, `hook_range`, or `hook_block` redirects execution immediately to `new_addr` in both interpreter mode and `--jit`. It works cleanly whether you return `nil`, `gndli.Action.Continue`, or `gndli.Action.Skip`—returning `gndli.Action.Skip` after `emu.set_pc(new_addr)` or `emu.return_from_hook(...)` will **not** overwrite `new_addr` with the original instruction's fall-through address. If `new_addr` itself has a hook installed, that hook fires on entry.
+
+```lua
+-- Skip an anti-debug check at 0x401120 and resume directly at 0x401190
+gndli.hook_addr(0x401120, function(emu, _addr)
+  emu.set_pc(0x401190)
+  return gndli.Action.Skip
+end)
+```
+
 ## Practical Recipes
 
 ### 1. Stubbing Out a Function & Logging Arguments
@@ -78,6 +120,7 @@ gndli.hook_addr(0x401280, function(emu, addr)
   local key_ptr = emu.call_arg(0)
   print(string.format("[0x%x] check_license(%q) -> forcing 1", addr, read_cstr(emu, key_ptr, 64)))
   emu.return_from_hook(1)
+  return gndli.Action.Skip
 end)
 ```
 
@@ -95,6 +138,7 @@ gndli.hook_addr(0x401500, function(emu, _addr)
   end
   local buf_ptr = emu.call_arg(0)
   emu.mem_write(buf_ptr, string.pack("<I4", trial * 0x1337))
+  return gndli.Action.Continue
 end)
 
 gndli.hook_addr(0x401590, function(emu, _addr)
@@ -102,18 +146,17 @@ gndli.hook_addr(0x401590, function(emu, _addr)
   trial = trial + 1
   if trial < 16 then
     emu.restore(snap)
-  else
-    return "stop"
+    return gndli.Action.Continue
   end
+  return gndli.Action.Stop
 end)
 ```
 
 ### 3. Extending Missing Instructions (`gndli.on_userop`)
 
-When firmware executes a vendor-specific coprocessor instruction or unmodeled SLEIGH `CALLOTHER`, implement its behavior on the fly:
+When firmware executes a vendor-specific coprocessor instruction or unmodeled SLEIGH `CALLOTHER`, implement its behavior on the fly. Because `gndli.UserOp.*` uses tagged sentinel tables, returning any 64-bit integer (including `0`, `1`, `2`, `3`, or `-1`) is written directly to the output register without ambiguity:
 
 ```lua
--- Return values: integer/boolean (written to output varnode), nil, "flush_icache", "halt", or "unhandled"
 gndli.on_userop("vendor_crc32_byte", function(emu)
   local acc = emu.arg(1)
   local byte = emu.arg(2) & 0xff
@@ -127,13 +170,12 @@ Define optional top-level `on_syscall`, `on_insn`, or `on_edge` functions:
 
 ```lua
 -- kind is "syscall", "svc", "ecall", "swi", or "arm_swi".
--- Return nil/"continue" (handled), "unhandled" (delegate to OS shim), integer (exit code), or "halt".
 function on_syscall(emu, kind, _imm)
   if kind == "syscall" and emu.reg_read("RAX") == 201 then -- sys_time
     emu.reg_write("RAX", 1700000000)
-    return "continue"
+    return gndli.Syscall.Continue
   end
-  return "unhandled"
+  return gndli.Syscall.Unhandled
 end
 
 function on_edge(from_addr, to_addr, is_indirect)

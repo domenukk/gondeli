@@ -44,8 +44,8 @@ pub(super) fn is_input_file_flag(cmd: &CliCommand, flag: &str) -> bool {
 }
 
 /// Return `true` when `flag` expects an input directory or regular file path (mounted read-only;
-/// `--rw-sysroot` is mounted read-only during planning and rejected by `gndli run` under
-/// `--secure` via `HostFsPolicy::DeniedBySandbox`).
+/// `--rw-sysroot` and `--lua-dir` are classified here and rejected under `--secure` before
+/// `--secure-os` re-exec so they are never bind-mounted).
 pub(super) fn is_input_dir_or_file_flag(flag: &str, is_objdump_cmd: bool) -> bool {
     matches!(
         flag,
@@ -61,6 +61,7 @@ pub(super) fn is_input_dir_or_file_flag(flag: &str, is_objdump_cmd: bool) -> boo
             | "--fleet"
             | "--sysroot"
             | "--rw-sysroot"
+            | "--lua-dir"
     ) || (flag == "-C" && !is_objdump_cmd)
 }
 
@@ -89,7 +90,12 @@ pub(super) fn positional_input_count(cmd: &CliCommand) -> usize {
     match cmd {
         CliCommand::Query(q) if matches!(q.mode, crate::args::QueryMode::Fleet { .. }) => 0,
         CliCommand::Disasm(d) if d.hex.is_some() || d.stdin => 0,
-        CliCommand::Spec(s) if s.action == crate::args::SpecAction::InstallBins => 0,
+        CliCommand::Spec(s)
+            if s.action == crate::args::SpecAction::InstallBins
+                || (s.action == crate::args::SpecAction::Fetch && s.remote.is_some()) =>
+        {
+            0
+        }
         CliCommand::Objdump(o) => o.binaries.len(),
         CliCommand::Info(_)
         | CliCommand::Load(_)
@@ -198,7 +204,7 @@ const VALUE_FLAG_GROUPS: &[&[&str]] = &[
     &["--oracle-case", "--prune-older-than"],
     &["--oracle-timeout-ms", "--sysroot", "--rw-sysroot"],
     &["--gdb-source", "--hook", "--max-prefix", "--max-gadgets"],
-    &["--manifest"],
+    &["--manifest", "--lua-dir"],
 ];
 
 fn flag_takes_value(flag: &str) -> bool {

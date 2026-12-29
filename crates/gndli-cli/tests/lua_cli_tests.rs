@@ -93,54 +93,14 @@ fn lua_cli_flags_parse_and_validate() {
 }
 
 #[test]
-fn lua_cli_rejected_under_secure_mode() {
+fn lua_cli_secure_mode_policy() {
     let dir = temp_dir("secure");
     let script = dir.join("ok.lua");
     fs::write(&script, "local x = 1\n").expect("write script");
     let script_str = script.to_string_lossy().into_owned();
+    let dir_str = dir.to_string_lossy().into_owned();
 
-    let cases: [Vec<&str>; 4] = [
-        vec![
-            "emu",
-            "missing.elf",
-            "--secure",
-            "--lua-script",
-            &script_str,
-        ],
-        vec![
-            "--secure",
-            "emu",
-            "missing.elf",
-            "--lua-script",
-            &script_str,
-        ],
-        vec![
-            "sys",
-            "riscv64_virt",
-            "--secure",
-            "--lua-script",
-            &script_str,
-        ],
-        vec![
-            "--secure",
-            "sys",
-            "riscv64_virt",
-            "--lua-script",
-            &script_str,
-        ],
-    ];
-    for argv in cases {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_with_io(argv.iter().copied(), &mut out, &mut err);
-        assert_eq!(code, EXIT_RUNTIME, "argv={argv:?}");
-        let err_txt = String::from_utf8(err).expect("utf8 stderr");
-        assert!(
-            err_txt.contains("sandbox violation") && err_txt.contains("--secure"),
-            "argv={argv:?} stderr={err_txt}"
-        );
-    }
-
+    // `--lua-dir` host disk access is always rejected under `--secure`.
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_with_io(
@@ -150,21 +110,41 @@ fn lua_cli_rejected_under_secure_mode() {
             "--secure",
             "--lua-script",
             &script_str,
-            "--json",
+            "--lua-dir",
+            &dir_str,
         ],
         &mut out,
         &mut err,
     );
     assert_eq!(code, EXIT_RUNTIME);
-    let env: Value = serde_json::from_slice(&err).expect("json error envelope");
-    assert_eq!(env["ok"], false);
-    assert!(
-        env["error"]
-            .as_str()
-            .expect("error string")
-            .contains("--secure"),
-        "env={env}"
+    let err_txt = String::from_utf8(err).expect("utf8 stderr");
+    assert!(err_txt.contains("sandbox violation") && err_txt.contains("--lua-dir"));
+
+    // `--lua-script` alone under `--secure`: allowed on non-JIT `lua`, rejected on `lua-jit`.
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let code2 = run_with_io(
+        [
+            "emu",
+            "missing.elf",
+            "--secure",
+            "--lua-script",
+            &script_str,
+            "--json",
+        ],
+        &mut out2,
+        &mut err2,
     );
+    assert_eq!(code2, EXIT_RUNTIME);
+    let env: Value = serde_json::from_slice(&err2).expect("json error envelope");
+    assert_eq!(env["ok"], false);
+    let msg = env["error"].as_str().expect("error string");
+    #[cfg(feature = "lua-jit")]
+    assert!(msg.contains("sandbox violation") && msg.contains("--features lua"));
+    #[cfg(all(feature = "lua", not(feature = "lua-jit")))]
+    assert!(!msg.contains("sandbox violation"), "unexpected: {msg}");
+    #[cfg(not(feature = "lua"))]
+    assert!(msg.contains("--features lua"), "unexpected: {msg}");
 
     fs::remove_dir_all(&dir).expect("cleanup");
 }
@@ -425,9 +405,19 @@ mod lua_enabled {
 
     #[test]
     fn lua_bridge_rejects_untrusted_secure_symlinks_and_bad_scripts() {
-        let sec_err = check_lua_sandbox(SandboxMode::Secure, false).unwrap_err();
-        assert_eq!(sec_err.code(), "sandbox_violation");
-        check_lua_sandbox(SandboxMode::Secure, true).expect("trusted secure allowed");
+        #[cfg(not(feature = "lua-jit"))]
+        {
+            check_lua_sandbox(SandboxMode::Secure, false)
+                .expect("non-JIT interpreter allowed in Secure");
+            check_lua_sandbox(SandboxMode::Secure, true).expect("trusted secure allowed");
+        }
+        #[cfg(feature = "lua-jit")]
+        {
+            let sec_err = check_lua_sandbox(SandboxMode::Secure, false).unwrap_err();
+            assert_eq!(sec_err.code(), "sandbox_violation");
+            let sec_trusted_err = check_lua_sandbox(SandboxMode::Secure, true).unwrap_err();
+            assert_eq!(sec_trusted_err.code(), "sandbox_violation");
+        }
 
         assert!(lua_config_with_fuel(0).is_err());
 
@@ -536,8 +526,17 @@ mod lua_enabled {
             );
         }
 
-        let sec_read = read_lua_script_file(&real, SandboxMode::Secure, false).unwrap_err();
-        assert_eq!(sec_read.code(), "sandbox_violation");
+        #[cfg(not(feature = "lua-jit"))]
+        {
+            let sec_read = read_lua_script_file(&real, SandboxMode::Secure, false)
+                .expect("non-JIT secure read allowed for regular non-symlink file");
+            assert_eq!(sec_read, "return 1\n");
+        }
+        #[cfg(feature = "lua-jit")]
+        {
+            let sec_read = read_lua_script_file(&real, SandboxMode::Secure, false).unwrap_err();
+            assert_eq!(sec_read.code(), "sandbox_violation");
+        }
 
         #[cfg(unix)]
         {
@@ -659,7 +658,7 @@ mod lua_enabled {
         let cfg = LuaConfig::default();
 
         // 1. Engine + UserOp + HookRegistry on synthetic ISA.
-        let engine = Arc::new(LuaEngine::new(cfg).expect("engine"));
+        let engine = Arc::new(LuaEngine::new(cfg.clone()).expect("engine"));
         let mut uops = LuaUserOpHandler::with_engine(Arc::clone(&engine)).expect("uops");
         uops.register(
             "add_magic",
@@ -732,7 +731,7 @@ mod lua_enabled {
             "demo",
             MMIO_BASE,
             0x1000,
-            cfg,
+            cfg.clone(),
             SandboxMode::Standard,
             false,
         )
@@ -1047,7 +1046,8 @@ mod lua_enabled {
             .expect("hits");
         assert_eq!(hits_after_second, 2);
 
-        // Session-level defense-in-depth: Secure session rejects untrusted LoadedLuaScript.
+        // Session-level defense-in-depth: Secure session rejects `lua-jit` and `ScopedDir`,
+        // while allowing non-JIT interpreter `Sandboxed` scripts.
         let loaded = LoadedLuaScript::from_source(
             None,
             "local k = 1\n".to_string(),
@@ -1060,20 +1060,59 @@ mod lua_enabled {
         sec_sess
             .set_sandbox_mode(SandboxMode::Secure)
             .expect("set secure");
-        assert_eq!(
-            sec_sess
-                .emu_run_with_lua(EmuRunRequest::default(), &loaded)
-                .unwrap_err()
-                .code(),
-            "sandbox_violation"
-        );
-        assert_eq!(
-            sec_sess
-                .sys_boot_with_lua(SysBootRequest::default(), &loaded)
-                .unwrap_err()
-                .code(),
-            "sandbox_violation"
-        );
+        #[cfg(feature = "lua-jit")]
+        {
+            assert_eq!(
+                sec_sess
+                    .emu_run_with_lua(EmuRunRequest::default(), &loaded)
+                    .unwrap_err()
+                    .code(),
+                "sandbox_violation"
+            );
+            assert_eq!(
+                sec_sess
+                    .sys_boot_with_lua(SysBootRequest::default(), &loaded)
+                    .unwrap_err()
+                    .code(),
+                "sandbox_violation"
+            );
+        }
+        #[cfg(not(feature = "lua-jit"))]
+        {
+            let scoped = LoadedLuaScript::from_source_with_io(
+                None,
+                "local k = 1\n".to_string(),
+                1000,
+                gndli_agent::lua_bridge::LuaIoMode::ScopedDir(dir.clone()),
+                SandboxMode::Standard,
+                false,
+            )
+            .expect("standard scoped load");
+            assert_eq!(
+                sec_sess
+                    .emu_run_with_lua(EmuRunRequest::default(), &scoped)
+                    .unwrap_err()
+                    .code(),
+                "sandbox_violation"
+            );
+            assert_eq!(
+                sec_sess
+                    .sys_boot_with_lua(SysBootRequest::default(), &scoped)
+                    .unwrap_err()
+                    .code(),
+                "sandbox_violation"
+            );
+            let _ok_sys = sec_sess
+                .sys_boot_with_lua(
+                    SysBootRequest {
+                        board: "riscv64_virt".to_string(),
+                        quanta: 1,
+                        ..SysBootRequest::default()
+                    },
+                    &loaded,
+                )
+                .expect("non-JIT sandboxed script allowed on Secure session");
+        }
 
         assert!(check_no_rwx().is_empty(), "detected host RWX mapping");
         fs::remove_dir_all(&dir).expect("cleanup");

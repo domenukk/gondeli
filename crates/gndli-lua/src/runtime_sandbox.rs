@@ -1,22 +1,135 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Private dispatch bootstrap and pre-parse namespace guard for [`crate::runtime::LuaEngine`].
 
+use std::path::{Path, PathBuf};
+
 use cit_lua::{Lua, LuaFunctionRef, LuaMultiValue, LuaValue};
 
 use crate::bridge::HOST_MOD;
-use crate::runtime::{LuaError, map_cit_error};
+use crate::hooks::HookAction;
+use crate::runtime::{LuaError, LuaIoMode, map_cit_error};
 
 const BOOT_GLOBAL: &str = "__gndli_boot";
+const CHECK_SRC_GLOBAL: &str = "__gndli_check_src";
 
-const BOOTSTRAP_LUA: &str = r#"
+const ACTION_TAG_KEY: &[u8] = b"__gndli_action";
+const ACTION_CONTINUE_TAG: i64 = 0;
+const ACTION_SKIP_TAG: i64 = 1;
+const ACTION_STOP_TAG: i64 = 2;
+
+const USEROP_TAG_KEY: &[u8] = b"__gndli_userop";
+const USEROP_UNHANDLED_TAG: i64 = 1;
+const USEROP_HALT_TAG: i64 = 2;
+const USEROP_FLUSH_ICACHE_TAG: i64 = 3;
+
+const SYSCALL_TAG_KEY: &[u8] = b"__gndli_syscall";
+const SYSCALL_CODE_KEY: &[u8] = b"code";
+const SYSCALL_CONTINUE_TAG: i64 = 1;
+const SYSCALL_UNHANDLED_TAG: i64 = 2;
+const SYSCALL_HALT_TAG: i64 = 3;
+const SYSCALL_EXIT_TAG: i64 = 4;
+
+const SINGLE_TAG_ENTRIES: usize = 1;
+const EXIT_TAG_ENTRIES: usize = 2;
+
+const BOOTSTRAP_LUA: &str = r##"
 do
     local orig_load = load
+    local orig_loadfile = loadfile
     local orig_type = type
     local orig_error = error
     local orig_tostring = tostring
     local orig_setmetatable = setmetatable
+    local orig_next = next
+    local orig_select = select
+    local orig_string_find = string and string.find or nil
+    local orig_math_type = math and math.type or nil
+    local orig_table_concat = table and table.concat or nil
+    local orig_io_open = io and io.open or nil
+    local orig_check_src = __gndli_check_src
     local handlers = {}
+    local sentinel_raw = {}
     local emu_proxy = nil
+
+    local function freeze_table(entries, label)
+        local proxy = {}
+        orig_setmetatable(proxy, {
+            __index = entries,
+            __newindex = function()
+                orig_error(label .. " is read-only")
+            end,
+            __metatable = false,
+        })
+        return proxy
+    end
+
+    local function make_sentinel(tag_key, tag_val, label)
+        local inner = {}
+        inner[tag_key] = tag_val
+        local proxy = freeze_table(inner, label)
+        sentinel_raw[proxy] = inner
+        return proxy
+    end
+
+    local function syscall_exit(code)
+        local is_int = orig_type(code) == "number"
+            and ((orig_math_type ~= nil and orig_math_type(code) == "integer") or code % 1 == 0)
+        if not is_int then
+            orig_error("gndli.Syscall.exit: code must be an integer")
+        end
+        return freeze_table({ __gndli_syscall = 4, code = code }, "gndli.Syscall.exit")
+    end
+
+    local action_enum = freeze_table({
+        Continue = make_sentinel("__gndli_action", 0, "gndli.Action.Continue"),
+        Skip = make_sentinel("__gndli_action", 1, "gndli.Action.Skip"),
+        Stop = make_sentinel("__gndli_action", 2, "gndli.Action.Stop"),
+    }, "gndli.Action")
+
+    local userop_enum = freeze_table({
+        Unhandled = make_sentinel("__gndli_userop", 1, "gndli.UserOp.Unhandled"),
+        Halt = make_sentinel("__gndli_userop", 2, "gndli.UserOp.Halt"),
+        FlushIcache = make_sentinel("__gndli_userop", 3, "gndli.UserOp.FlushIcache"),
+    }, "gndli.UserOp")
+
+    local syscall_enum = freeze_table({
+        Continue = make_sentinel("__gndli_syscall", 1, "gndli.Syscall.Continue"),
+        Unhandled = make_sentinel("__gndli_syscall", 2, "gndli.Syscall.Unhandled"),
+        Halt = make_sentinel("__gndli_syscall", 3, "gndli.Syscall.Halt"),
+        exit = syscall_exit,
+    }, "gndli.Syscall")
+
+    local function unwrap_return(ret)
+        if orig_type(ret) ~= "table" then
+            return ret
+        end
+        local known = sentinel_raw[ret]
+        if known ~= nil then
+            local copy = {}
+            for k, v in orig_next, known do
+                copy[k] = v
+            end
+            return copy
+        end
+        if orig_next(ret) == nil then
+            local sc = ret.__gndli_syscall
+            if orig_type(sc) == "number" then
+                if sc == 4 then
+                    return { __gndli_syscall = sc, code = ret.code }
+                end
+                return { __gndli_syscall = sc }
+            end
+            local act = ret.__gndli_action
+            if orig_type(act) == "number" then
+                return { __gndli_action = act }
+            end
+            local uop = ret.__gndli_userop
+            if orig_type(uop) == "number" then
+                return { __gndli_userop = uop }
+            end
+        end
+        return ret
+    end
 
     local function install_emu(bridge, proxy)
         local impl = {
@@ -36,6 +149,9 @@ do
             return_from_hook = bridge.return_from_hook,
             snapshot = bridge.snapshot,
             restore = bridge.restore,
+            Action = action_enum,
+            UserOp = userop_enum,
+            Syscall = syscall_enum,
         }
         local args_table = bridge.args_table
         orig_setmetatable(proxy, {
@@ -71,28 +187,169 @@ do
         if orig_type(fn) ~= "function" then
             orig_error("missing Lua handler " .. orig_tostring(slot_key))
         end
-        return fn(emu_proxy, ...)
+        return unwrap_return(fn(emu_proxy, ...))
     end
 
     local function remove_slot(slot_key)
         handlers[slot_key] = nil
     end
 
+    local function reject_binary_mode(mode)
+        if mode == nil then
+            return false
+        end
+        local ms = orig_tostring(mode)
+        return orig_string_find ~= nil and orig_string_find(ms, "b", 1, true) ~= nil
+    end
+
+    local function safe_load(chunk, chunkname, mode, ...)
+        if reject_binary_mode(mode) then
+            return nil, "binary chunk loading is disabled"
+        end
+        local src = nil
+        local ct = orig_type(chunk)
+        if ct == "string" or ct == "number" then
+            src = orig_tostring(chunk)
+        elseif ct == "function" then
+            local parts = {}
+            local idx = 1
+            while true do
+                local piece = chunk()
+                if piece == nil or piece == "" then
+                    break
+                end
+                local pt = orig_type(piece)
+                if pt ~= "string" and pt ~= "number" then
+                    return nil, "reader function must return a string"
+                end
+                parts[idx] = orig_tostring(piece)
+                idx = idx + 1
+            end
+            src = orig_table_concat(parts)
+        else
+            return orig_load(chunk, chunkname, "t")
+        end
+        if orig_check_src ~= nil then
+            local ok, err = orig_check_src(src)
+            if not ok then
+                return nil, err
+            end
+        end
+        if orig_select("#", ...) >= 1 then
+            local env = orig_select(1, ...)
+            return orig_load(src, chunkname, "t", env)
+        end
+        return orig_load(src, chunkname, "t")
+    end
+
+    local function safe_loadfile(filename, mode, ...)
+        if reject_binary_mode(mode) then
+            return nil, "binary chunk loading is disabled"
+        end
+        if orig_loadfile == nil then
+            return nil, "loadfile is disabled"
+        end
+        if orig_type(filename) == "string" and orig_io_open ~= nil and orig_check_src ~= nil then
+            local fh = orig_io_open(filename, "rb")
+            if fh ~= nil then
+                local raw = fh:read("a")
+                fh:close()
+                if orig_type(raw) == "string" then
+                    local ok, err = orig_check_src(raw)
+                    if not ok then
+                        return nil, err
+                    end
+                end
+            end
+        end
+        if orig_select("#", ...) >= 1 then
+            local env = orig_select(1, ...)
+            return orig_loadfile(filename, "t", env)
+        end
+        return orig_loadfile(filename, "t")
+    end
+
+    local function safe_dofile(filename)
+        local fn, err = safe_loadfile(filename, "t")
+        if fn == nil then
+            orig_error(err)
+        end
+        return fn()
+    end
+
+    local function finalize_sandbox(allow_io)
+        debug = nil
+        if package ~= nil then
+            if orig_type(package.loaded) == "table" then
+                package.loaded.debug = nil
+            end
+            package.loadlib = nil
+            if orig_type(package.searchers) == "table" then
+                package.searchers[3] = nil
+                local orig_s2 = package.searchers[2]
+                local orig_sp = package.searchpath
+                if orig_type(orig_s2) == "function" and orig_type(orig_sp) == "function" and orig_io_open ~= nil and orig_check_src ~= nil then
+                    package.searchers[2] = function(modname)
+                        local rel = orig_sp(modname, "?.lua;?/init.lua")
+                        if orig_type(rel) == "string" then
+                            local fh = orig_io_open(rel, "rb")
+                            if fh ~= nil then
+                                local raw = fh:read("a")
+                                fh:close()
+                                if orig_type(raw) == "string" then
+                                    local ok, err = orig_check_src(raw)
+                                    if not ok then
+                                        orig_error(err)
+                                    end
+                                end
+                            end
+                        end
+                        return orig_s2(modname)
+                    end
+                end
+            end
+        end
+        if string ~= nil then
+            string.dump = nil
+        end
+        if os ~= nil then
+            os.execute = nil
+            os.exit = nil
+        end
+        if io ~= nil then
+            io.popen = nil
+        end
+        collectgarbage = nil
+        cit = nil
+        __cit = nil
+        luafl = nil
+        -- cit-lua 0.1.0 exposes this reserved intrinsic namespace even under with_strict_sandbox(true).
+        boajit = nil
+        if allow_io then
+            load = safe_load
+            loadfile = safe_loadfile
+            dofile = safe_dofile
+        else
+            coroutine = nil
+            load = nil
+        end
+    end
+
+    gndli = freeze_table({
+        Action = action_enum,
+        UserOp = userop_enum,
+        Syscall = syscall_enum,
+    }, "gndli")
+
     __gndli_boot = {
         install_emu = install_emu,
         compile_slot = compile_slot,
         invoke_slot = invoke_slot,
         remove_slot = remove_slot,
+        finalize_sandbox = finalize_sandbox,
     }
-    coroutine = nil
-    load = nil
-    cit = nil
-    __cit = nil
-    luafl = nil
-    -- cit-lua 0.1.0 exposes this reserved intrinsic namespace even under with_strict_sandbox(true).
-    boajit = nil
 end
-"#;
+"##;
 
 /// GC-rooted, non-global dispatch closures created before any untrusted script runs.
 pub(crate) struct PrivateDispatch {
@@ -103,8 +360,40 @@ pub(crate) struct PrivateDispatch {
 }
 
 /// Capture pristine init-time builtins into private closures and shadow dangerous globals.
-pub(crate) fn bootstrap_sandbox_and_dispatch(lua: &mut Lua) -> Result<PrivateDispatch, LuaError> {
-    lua.exec(BOOTSTRAP_LUA).map_err(map_cit_error)?;
+pub(crate) fn bootstrap_sandbox_and_dispatch(
+    lua: &mut Lua,
+    io_mode: &LuaIoMode,
+) -> Result<PrivateDispatch, LuaError> {
+    let allow_io = !matches!(io_mode, LuaIoMode::Sandboxed);
+    if allow_io {
+        let _vm = lua
+            .register_raw_fn(CHECK_SRC_GLOBAL, |_call, args| {
+                let raw = match args.first() {
+                    Some(LuaValue::Bytes(bytes)) => bytes.as_slice(),
+                    _ => return Ok(vec![LuaValue::Bool(true)]),
+                };
+                if raw.contains(&0) {
+                    return Ok(vec![
+                        LuaValue::Bool(false),
+                        LuaValue::Bytes(b"Lua source must not contain embedded NUL bytes".to_vec()),
+                    ]);
+                }
+                let text = String::from_utf8_lossy(raw);
+                match reject_forbidden_namespaces(&text) {
+                    Ok(()) => Ok(vec![LuaValue::Bool(true)]),
+                    Err(err) => Ok(vec![
+                        LuaValue::Bool(false),
+                        LuaValue::Bytes(err.to_string().into_bytes()),
+                    ]),
+                }
+            })
+            .map_err(map_cit_error)?;
+    }
+    let exec_res = lua.exec(BOOTSTRAP_LUA).map_err(map_cit_error);
+    if allow_io {
+        let _cleared = lua.set(CHECK_SRC_GLOBAL, LuaValue::Nil);
+    }
+    exec_res?;
     let install_emu = lua
         .get_function_ref(&format!("{BOOT_GLOBAL}.install_emu"))
         .map_err(map_cit_error)?;
@@ -117,13 +406,314 @@ pub(crate) fn bootstrap_sandbox_and_dispatch(lua: &mut Lua) -> Result<PrivateDis
     let remove_slot = lua
         .get_function_ref(&format!("{BOOT_GLOBAL}.remove_slot"))
         .map_err(map_cit_error)?;
+    let finalize = lua
+        .get_function_ref(&format!("{BOOT_GLOBAL}.finalize_sandbox"))
+        .map_err(map_cit_error)?;
+    let fin_res = finalize.call::<()>(lua, allow_io).map_err(map_cit_error);
+    finalize.release(lua);
     lua.set(BOOT_GLOBAL, LuaValue::Nil).map_err(map_cit_error)?;
+    fin_res?;
     Ok(PrivateDispatch {
         install_emu,
         compile_slot,
         invoke_slot,
         remove_slot,
     })
+}
+
+/// Decoded typed sentinel table from `gndli.UserOp.*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodedUserOpSentinel {
+    /// `gndli.UserOp.Unhandled`.
+    Unhandled,
+    /// `gndli.UserOp.Halt`.
+    Halt,
+    /// `gndli.UserOp.FlushIcache`.
+    FlushIcache,
+}
+
+/// Decoded typed sentinel table from `gndli.Syscall.*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodedSyscallSentinel {
+    /// `gndli.Syscall.Continue`.
+    Continue,
+    /// `gndli.Syscall.Unhandled`.
+    Unhandled,
+    /// `gndli.Syscall.Halt`.
+    Halt,
+    /// `gndli.Syscall.exit(code)`.
+    Exit(i32),
+}
+
+fn find_table_field<'a>(map: &'a [(LuaValue, LuaValue)], key: &[u8]) -> Option<&'a LuaValue> {
+    map.iter().find_map(|(k, v)| match k {
+        LuaValue::Bytes(kb) if kb.as_slice() == key => Some(v),
+        _ => None,
+    })
+}
+
+fn has_any_sentinel_key(map: &[(LuaValue, LuaValue)]) -> bool {
+    find_table_field(map, ACTION_TAG_KEY).is_some()
+        || find_table_field(map, USEROP_TAG_KEY).is_some()
+        || find_table_field(map, SYSCALL_TAG_KEY).is_some()
+}
+
+/// Decode a `gndli.Action.*` tagged sentinel table when `value` is a table.
+pub(crate) fn decode_action_table(value: &LuaValue) -> Option<Result<HookAction, LuaError>> {
+    let LuaValue::Table { array, map } = value else {
+        return None;
+    };
+    if !array.is_empty() || map.len() != SINGLE_TAG_ENTRIES {
+        if has_any_sentinel_key(map) {
+            return Some(Err(LuaError::Runtime(
+                "malformed gndli.Action sentinel table".to_string(),
+            )));
+        }
+        return None;
+    }
+    let Some(tag_val) = find_table_field(map, ACTION_TAG_KEY) else {
+        if has_any_sentinel_key(map) {
+            return Some(Err(LuaError::Runtime(
+                "expected gndli.Action sentinel table, got mismatched sentinel".to_string(),
+            )));
+        }
+        return None;
+    };
+    match tag_val {
+        LuaValue::Int(ACTION_CONTINUE_TAG) => Some(Ok(HookAction::Continue)),
+        LuaValue::Int(ACTION_SKIP_TAG) => Some(Ok(HookAction::Skip)),
+        LuaValue::Int(ACTION_STOP_TAG) => Some(Ok(HookAction::Stop)),
+        LuaValue::Int(other) => Some(Err(LuaError::Runtime(format!(
+            "unknown gndli.Action sentinel tag {other}"
+        )))),
+        other => Some(Err(LuaError::Runtime(format!(
+            "invalid gndli.Action sentinel tag type {}",
+            other.type_name()
+        )))),
+    }
+}
+
+/// Decode a `gndli.UserOp.*` tagged sentinel table when `value` is a table.
+pub(crate) fn decode_userop_table(
+    value: &LuaValue,
+) -> Option<Result<DecodedUserOpSentinel, String>> {
+    let LuaValue::Table { array, map } = value else {
+        return None;
+    };
+    if !array.is_empty() || map.len() != SINGLE_TAG_ENTRIES {
+        if has_any_sentinel_key(map) {
+            return Some(Err("malformed gndli.UserOp sentinel table".to_string()));
+        }
+        return None;
+    }
+    let Some(tag_val) = find_table_field(map, USEROP_TAG_KEY) else {
+        if has_any_sentinel_key(map) {
+            return Some(Err(
+                "expected gndli.UserOp sentinel table, got mismatched sentinel".to_string(),
+            ));
+        }
+        return None;
+    };
+    match tag_val {
+        LuaValue::Int(USEROP_UNHANDLED_TAG) => Some(Ok(DecodedUserOpSentinel::Unhandled)),
+        LuaValue::Int(USEROP_HALT_TAG) => Some(Ok(DecodedUserOpSentinel::Halt)),
+        LuaValue::Int(USEROP_FLUSH_ICACHE_TAG) => Some(Ok(DecodedUserOpSentinel::FlushIcache)),
+        LuaValue::Int(other) => Some(Err(format!("unknown gndli.UserOp sentinel tag {other}"))),
+        other => Some(Err(format!(
+            "invalid gndli.UserOp sentinel tag type {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Decode a `gndli.Syscall.*` tagged sentinel table when `value` is a table.
+pub(crate) fn decode_syscall_table(
+    value: &LuaValue,
+) -> Option<Result<DecodedSyscallSentinel, String>> {
+    let LuaValue::Table { array, map } = value else {
+        return None;
+    };
+    let tag_val = find_table_field(map, SYSCALL_TAG_KEY);
+    let Some(tag_val) = tag_val else {
+        if has_any_sentinel_key(map) {
+            return Some(Err(
+                "expected gndli.Syscall sentinel table, got mismatched sentinel".to_string(),
+            ));
+        }
+        return None;
+    };
+    if !array.is_empty() {
+        return Some(Err("malformed gndli.Syscall sentinel table".to_string()));
+    }
+    match tag_val {
+        LuaValue::Int(SYSCALL_CONTINUE_TAG) if map.len() == SINGLE_TAG_ENTRIES => {
+            Some(Ok(DecodedSyscallSentinel::Continue))
+        }
+        LuaValue::Int(SYSCALL_UNHANDLED_TAG) if map.len() == SINGLE_TAG_ENTRIES => {
+            Some(Ok(DecodedSyscallSentinel::Unhandled))
+        }
+        LuaValue::Int(SYSCALL_HALT_TAG) if map.len() == SINGLE_TAG_ENTRIES => {
+            Some(Ok(DecodedSyscallSentinel::Halt))
+        }
+        LuaValue::Int(SYSCALL_EXIT_TAG) if map.len() == EXIT_TAG_ENTRIES => {
+            match find_table_field(map, SYSCALL_CODE_KEY) {
+                Some(LuaValue::Int(code)) => Some(Ok(DecodedSyscallSentinel::Exit(*code as i32))),
+                Some(other) => Some(Err(format!(
+                    "gndli.Syscall.exit code must be an integer, got {}",
+                    other.type_name()
+                ))),
+                None => Some(Err("gndli.Syscall.exit missing `code` field".to_string())),
+            }
+        }
+        LuaValue::Int(other) => Some(Err(format!(
+            "unknown or malformed gndli.Syscall sentinel tag {other}"
+        ))),
+        other => Some(Err(format!(
+            "invalid gndli.Syscall sentinel tag type {}",
+            other.type_name()
+        ))),
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+struct TrustedRootTarget {
+    rel: &'static str,
+    abs: &'static str,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+fn resolve_trusted_root_symlink(path: &Path) -> Option<PathBuf> {
+    let Ok(target) = std::fs::read_link(path) else {
+        return None;
+    };
+    let expected = match path.to_str()? {
+        "/tmp" => TrustedRootTarget {
+            rel: "private/tmp",
+            abs: "/private/tmp",
+        },
+        "/var" => TrustedRootTarget {
+            rel: "private/var",
+            abs: "/private/var",
+        },
+        "/etc" => TrustedRootTarget {
+            rel: "private/etc",
+            abs: "/private/etc",
+        },
+        _ => return None,
+    };
+    let Ok(priv_meta) = std::fs::symlink_metadata("/private") else {
+        return None;
+    };
+    if priv_meta.file_type().is_symlink() || !priv_meta.is_dir() {
+        return None;
+    }
+    let resolved = PathBuf::from(expected.abs);
+    if target == Path::new(expected.rel) || target == resolved {
+        let Ok(meta) = std::fs::symlink_metadata(&resolved) else {
+            return None;
+        };
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Validate that `dir` is an existing directory containing no untrusted symlinks (leaf or
+/// ancestor) and no embedded NUL bytes, returning its symlink-free resolved path.
+pub(crate) fn validate_scoped_dir(dir: &Path) -> Result<PathBuf, LuaError> {
+    if dir.as_os_str().is_empty() {
+        return Err(LuaError::InvalidConfig(
+            "Lua scoped directory path must not be empty".to_string(),
+        ));
+    }
+    if dir.to_string_lossy().as_bytes().contains(&0) {
+        return Err(LuaError::InvalidConfig(
+            "Lua scoped directory path must not contain embedded NUL bytes".to_string(),
+        ));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(LuaError::InvalidConfig(
+            "LuaIoMode::ScopedDir is not supported on wasm32".to_string(),
+        ))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::path::Component;
+
+        let anchored = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|err| {
+                    LuaError::InvalidConfig(format!(
+                        "failed to resolve current directory for Lua scoped dir: {err}"
+                    ))
+                })?
+                .join(dir)
+        };
+        let comps: Vec<Component<'_>> = anchored
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        let mut cur = PathBuf::new();
+        for (idx, comp) in comps.iter().enumerate() {
+            let has_more = idx + 1 < comps.len();
+            match *comp {
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.parent().is_some() {
+                        let _popped = cur.pop();
+                    }
+                }
+                Component::Normal(seg) => {
+                    let next = cur.join(seg);
+                    let meta = std::fs::symlink_metadata(&next).map_err(|err| {
+                        LuaError::InvalidConfig(format!(
+                            "Lua scoped directory `{}` is inaccessible: {err}",
+                            dir.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        #[cfg(target_os = "macos")]
+                        if has_more && let Some(resolved) = resolve_trusted_root_symlink(&next) {
+                            cur = resolved;
+                            continue;
+                        }
+                        return Err(LuaError::InvalidConfig(format!(
+                            "Lua scoped directory `{}` must not traverse symlink `{}`",
+                            dir.display(),
+                            next.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        let kind = if has_more { "ancestor" } else { "path" };
+                        return Err(LuaError::InvalidConfig(format!(
+                            "Lua scoped directory {kind} `{}` is not a directory",
+                            next.display()
+                        )));
+                    }
+                    cur = next;
+                }
+            }
+        }
+        let final_meta = std::fs::symlink_metadata(&cur).map_err(|err| {
+            LuaError::InvalidConfig(format!(
+                "Lua scoped directory `{}` is inaccessible: {err}",
+                dir.display()
+            ))
+        })?;
+        if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+            return Err(LuaError::InvalidConfig(format!(
+                "Lua scoped directory `{}` must be an existing non-symlink directory",
+                dir.display()
+            )));
+        }
+        Ok(cur)
+    }
 }
 
 /// Snapshot the freshly bound `gndli_emu_bridge` host module into a read-only proxy stored inside

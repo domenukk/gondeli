@@ -2,6 +2,7 @@
 //! Sandboxed `LuaEngine` runtime, configuration, error taxonomy, and execution telemetry.
 
 use core::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::bridge::{BridgeCallResult, BridgeEnterParams, SharedEmuBridge, SnapshotStore};
 use crate::runtime_sandbox::{
     PrivateDispatch, bootstrap_sandbox_and_dispatch, install_emu_into_dispatch,
-    reject_forbidden_namespaces,
+    reject_forbidden_namespaces, validate_scoped_dir,
 };
 
 /// Default deterministic instruction/backedge fuel cap per Lua invocation.
@@ -42,8 +43,24 @@ const DEFAULT_JIT_THRESHOLD: u32 = 4;
 
 static NONDET_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Filesystem and `require` isolation policy for a [`LuaEngine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LuaIoMode {
+    /// Strict hermetic sandbox: `io`, `os`, `package`, `require`, `loadfile`, `dofile`, `load`,
+    /// and `coroutine` remain absent (default).
+    #[default]
+    Sandboxed,
+    /// Pure in-memory virtual filesystem exposing `io.*`, `loadfile`, `dofile`, `os.remove`,
+    /// `os.rename`, `os.tmpname`, and `coroutine` with zero host disk access.
+    Memory,
+    /// Host filesystem and `require(...)` strictly confined inside an existing non-symlink
+    /// directory (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, and
+    /// `coroutine`). Rejected on `wasm32`.
+    ScopedDir(PathBuf),
+}
+
 /// Configuration for a sandboxed [`LuaEngine`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaConfig {
     /// Maximum instruction/backedge fuel allowed per invocation (must be `> 0`; saturated to
     /// `u32::MAX` for the underlying `cit-lua` counter).
@@ -59,6 +76,9 @@ pub struct LuaConfig {
     pub enable_jit: bool,
     /// Whether to enforce strictly deterministic execution (fixed PRNG seed, no host clocks).
     pub deterministic: bool,
+    /// Filesystem and `require` isolation policy (defaults to [`LuaIoMode::Sandboxed`]).
+    #[serde(default)]
+    pub io_mode: LuaIoMode,
 }
 
 impl Default for LuaConfig {
@@ -68,12 +88,14 @@ impl Default for LuaConfig {
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             enable_jit: true,
             deterministic: true,
+            io_mode: LuaIoMode::Sandboxed,
         }
     }
 }
 
 impl LuaConfig {
-    /// Validate that all configured limits are strictly positive.
+    /// Validate that all configured limits are strictly positive and any scoped directory exists
+    /// and is free of untrusted symlinks.
     pub fn validate(&self) -> Result<(), LuaError> {
         if self.max_fuel == 0 {
             return Err(LuaError::InvalidConfig("max_fuel must be > 0".to_string()));
@@ -83,11 +105,21 @@ impl LuaConfig {
                 "max_memory_bytes must be > 0".to_string(),
             ));
         }
+        if let LuaIoMode::ScopedDir(ref dir) = self.io_mode {
+            let _resolved = validate_scoped_dir(dir)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn to_cit_config(self) -> Result<CitLuaConfig, LuaError> {
-        self.validate()?;
+    pub(crate) fn to_cit_config(&self) -> Result<CitLuaConfig, LuaError> {
+        if self.max_fuel == 0 {
+            return Err(LuaError::InvalidConfig("max_fuel must be > 0".to_string()));
+        }
+        if self.max_memory_bytes == 0 {
+            return Err(LuaError::InvalidConfig(
+                "max_memory_bytes must be > 0".to_string(),
+            ));
+        }
         let fuel = u32::try_from(self.max_fuel).unwrap_or(u32::MAX);
         let max_string_bytes = self.max_memory_bytes.min(MAX_STRING_BYTES_CAP);
         let max_arena_items = (self.max_memory_bytes / BYTES_PER_ARENA_ITEM_ESTIMATE)
@@ -105,17 +137,30 @@ impl LuaConfig {
         } else {
             next_mixed_seed()
         };
-        Ok(CitLuaConfig::default()
+        let base = CitLuaConfig::default()
             .with_fuel(fuel)
             .with_max_total_bytes(self.max_memory_bytes)
             .with_max_string_bytes(max_string_bytes)
             .with_max_arena_items(max_arena_items)
             .with_max_output_bytes(max_output_bytes)
             .with_print_mode(LuaPrintMode::Capture)
-            .with_strict_sandbox(true)
-            .with_io_policy(LuaIoPolicy::Sandboxed)
             .with_jit_threshold(jit_threshold)
-            .with_seed(seed))
+            .with_seed(seed);
+        match &self.io_mode {
+            LuaIoMode::Sandboxed => Ok(base
+                .with_strict_sandbox(true)
+                .with_io_policy(LuaIoPolicy::Sandboxed)),
+            LuaIoMode::Memory => Ok(base
+                .with_strict_sandbox(false)
+                .with_io_policy(LuaIoPolicy::Memory)),
+            LuaIoMode::ScopedDir(dir) => {
+                let resolved = validate_scoped_dir(dir)?;
+                Ok(base
+                    .with_strict_sandbox(false)
+                    .with_io_policy(LuaIoPolicy::ScopedDir(resolved.clone()))
+                    .with_module_dir(&resolved))
+            }
+        }
     }
 }
 
@@ -246,9 +291,9 @@ pub(crate) struct EngineVm {
 }
 
 impl EngineVm {
-    fn new(cit_cfg: CitLuaConfig) -> Result<Self, LuaError> {
+    fn new(cit_cfg: CitLuaConfig, io_mode: &LuaIoMode) -> Result<Self, LuaError> {
         let mut lua = Lua::with_config(cit_cfg);
-        let dispatch = bootstrap_sandbox_and_dispatch(&mut lua)?;
+        let dispatch = bootstrap_sandbox_and_dispatch(&mut lua, io_mode)?;
         Ok(Self {
             lua,
             modules: new_fast_map(),
@@ -300,7 +345,7 @@ impl LuaEngine {
     /// Construct a new sandboxed [`LuaEngine`] with explicit [`LuaConfig`].
     pub fn new(config: LuaConfig) -> Result<Self, LuaError> {
         let cit_cfg = config.to_cit_config()?;
-        let vm = EngineVm::new(cit_cfg)?;
+        let vm = EngineVm::new(cit_cfg, &config.io_mode)?;
         Ok(Self {
             config,
             vm: Mutex::new(vm),
@@ -577,7 +622,7 @@ impl LuaEngine {
         guard.modules.clear();
         let next_gen = guard.generation.wrapping_add(1);
         guard.generation = if next_gen == 0 { 1 } else { next_gen };
-        let dispatch = bootstrap_sandbox_and_dispatch(&mut guard.lua)?;
+        let dispatch = bootstrap_sandbox_and_dispatch(&mut guard.lua, &self.config.io_mode)?;
         if self.emu_bridge.get().is_some() {
             install_emu_into_dispatch(&mut guard.lua, &dispatch)?;
         }
@@ -678,7 +723,8 @@ impl LuaEngine {
         }
         let scratch_cfg = LuaConfig {
             enable_jit: false,
-            ..self.config
+            io_mode: LuaIoMode::Sandboxed,
+            ..self.config.clone()
         };
         let scratch = Self::new(scratch_cfg)?;
         let _bridge = scratch.ensure_emu_bridge()?;

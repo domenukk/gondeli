@@ -546,9 +546,7 @@ pub(crate) fn parse_emu(
             pos.push(arg.clone());
         }
     }
-    if obs.lua_fuel.is_some() && obs.lua_script.is_none() {
-        return Err(CliError::usage("--lua-fuel requires --lua-script"));
-    }
+    obs.validate_lua_flags()?;
     let (binary, argv) = if pos.is_empty() {
         let mut it = after_dash.into_iter();
         let bin = PathBuf::from(take_positional(&mut it, "binary")?);

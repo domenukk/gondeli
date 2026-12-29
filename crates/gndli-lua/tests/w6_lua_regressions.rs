@@ -622,7 +622,8 @@ fn peripheral_restore_ordering_validation_and_non_deadlocking_irq_callback() {
             raise_irq(12)
         end
     "#;
-    let mut periph = LuaPeripheral::from_source("w6p", MMIO_BASE, 0x100, src, cfg).expect("periph");
+    let mut periph =
+        LuaPeripheral::from_source("w6p", MMIO_BASE, 0x100, src, cfg.clone()).expect("periph");
     let eng_for_cb = Arc::clone(periph.engine());
     let reentered = Arc::new(AtomicBool::new(false));
     let reentered_cb = Arc::clone(&reentered);

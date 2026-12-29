@@ -119,6 +119,8 @@ pub struct SpecArgs {
     pub manifest: Option<PathBuf>,
     /// Verify the spec archive or directory without writing to disk (for `fetch`).
     pub verify_only: bool,
+    /// Optional remote Ghidra processor family or `"all"` to fetch from the pinned BLAKE3 catalog.
+    pub remote: Option<String>,
     /// Link/copy mode for `spec install-bins` (`symlink`, `hardlink`, or `copy`).
     pub install_mode: InstallBinsMode,
     /// Overwrite existing links/files in `spec install-bins` (`--force`).
@@ -247,6 +249,7 @@ pub(crate) fn parse_spec(
     let mut expected_blake3 = None;
     let mut manifest = None;
     let mut verify_only = false;
+    let mut remote = None;
     let mut install_mode = InstallBinsMode::Symlink;
     let mut install_mode_set = false;
     let mut force = false;
@@ -273,6 +276,19 @@ pub(crate) fn parse_spec(
                 "--verify-only" => {
                     verify_only = parse_strict_bool(flag, inline).map_err(CliError::usage)?;
                 }
+                "--remote" => {
+                    let raw = take_val(flag, inline, &mut iter)?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(CliError::usage(
+                            "--remote requires a non-empty family name or `all`",
+                        ));
+                    }
+                    if remote.is_some() {
+                        return Err(CliError::usage("specify at most one --remote"));
+                    }
+                    remote = Some(trimmed.to_string());
+                }
                 "--mode" => {
                     install_mode = InstallBinsMode::parse(&take_val(flag, inline, &mut iter)?)?;
                     install_mode_set = true;
@@ -292,19 +308,20 @@ pub(crate) fn parse_spec(
         }
     }
     let mut it = pos.into_iter();
-    let model = if action == SpecAction::InstallBins {
-        reject_extra(&mut it)?;
-        PathBuf::new()
-    } else {
-        let pos_name = match action {
-            SpecAction::Install => "src-dir",
-            SpecAction::Fetch => "bundle-or-dir",
-            _ => "model.json",
+    let model =
+        if action == SpecAction::InstallBins || (action == SpecAction::Fetch && remote.is_some()) {
+            reject_extra(&mut it)?;
+            PathBuf::new()
+        } else {
+            let pos_name = match action {
+                SpecAction::Install => "src-dir",
+                SpecAction::Fetch => "bundle-or-dir",
+                _ => "model.json",
+            };
+            let m = PathBuf::from(take_positional(&mut it, pos_name)?);
+            reject_extra(&mut it)?;
+            m
         };
-        let m = PathBuf::from(take_positional(&mut it, pos_name)?);
-        reject_extra(&mut it)?;
-        m
-    };
     if action == SpecAction::CheckFrozen && base.is_none() {
         return Err(CliError::usage(
             "spec check-frozen requires --base BASE.json",
@@ -343,9 +360,14 @@ pub(crate) fn parse_spec(
             "--expected-blake3 is only valid with `spec install` or `spec fetch`",
         ));
     }
-    if action != SpecAction::Fetch && (manifest.is_some() || verify_only) {
+    if action != SpecAction::Fetch && (manifest.is_some() || verify_only || remote.is_some()) {
         return Err(CliError::usage(
-            "--manifest and --verify-only are only valid with `spec fetch`",
+            "--manifest, --verify-only, and --remote are only valid with `spec fetch`",
+        ));
+    }
+    if remote.is_some() && (expected_blake3.is_some() || manifest.is_some() || verify_only) {
+        return Err(CliError::usage(
+            "spec fetch --remote uses the compiled-in BLAKE3 catalog and cannot be combined with --expected-blake3, --manifest, or --verify-only",
         ));
     }
     if action != SpecAction::InstallBins && (install_mode_set || force || dry_run) {
@@ -363,6 +385,7 @@ pub(crate) fn parse_spec(
         expected_blake3,
         manifest,
         verify_only,
+        remote,
         install_mode,
         force,
         dry_run,
@@ -573,6 +596,9 @@ pub(crate) fn cmd_spec<W: Write>(args: &SpecArgs, out: &mut W) -> Result<(), Cli
         return crate::commands_spec::cmd_spec_install(args, out);
     }
     if args.action == SpecAction::Fetch {
+        if args.remote.is_some() {
+            return crate::commands_spec::cmd_spec_fetch_remote(args, out);
+        }
         return crate::commands_rewrite::cmd_spec_fetch(args, out);
     }
     if args.action == SpecAction::InstallBins {

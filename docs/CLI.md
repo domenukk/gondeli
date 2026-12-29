@@ -38,7 +38,7 @@ When `--secure` (or `--secure=true`) is active on any CLI subcommand or MCP serv
 - **JIT compilation** (`--jit`, MCP `use_jit` / `jit`) is rejected.
 - **External `z3` SMT solver** (`--z3`, MCP `use_z3` / `z3`) is rejected.
 - **Dynamic plugins** (`--plugin`, `plugin`, `plugins`, `dynamic_plugin`) are rejected.
-- **Lua scripting** (`--lua-script`, `--lua-path`) is rejected.
+- **Lua scripting:** `--lua-script` / `--lua-path` (and `--lua-memfs`, plus inline MCP `lua_script` / `lua_memfs`) are **allowed** on non-JIT `--features lua` builds (running strictly in `cit-lua` `Interpreter` mode with zero JIT codegen and zero host disk I/O; `--secure-os` bind-mounts the script read-only). `--features lua-jit` builds, `--lua-dir` host disk access, and MCP host-file `lua_path` are rejected.
 - **Workbench display, world control & collaboration servers:** `/workbench/ws` on `gndli web`, `--workbench-ws` on `gndli sys`, `gndli world serve`, and upgrades on `gndli collab` are rejected (`403 Forbidden` / runtime error); `--allow-non-loopback` on `gndli web` and `gndli collab`, `--kernels-dir` on `gndli web`, and `gndli collab --project` are also rejected. Under `--secure`, `gndli web` also emits `"secure": true` in `/gndli-config.json` and restricts CSP `connect-src` to `'self'`.
 - **Subprocesses** (`execve`) are rejected. On Linux `x86_64` and `aarch64`, the standalone `gndli` binary also installs a post-exec `seccomp-BPF` filter (`gndli_sandbox_launch::apply_seccomp_only`, `PR_SET_NO_NEW_PRIVS = 1`, `no_exec: true`, `no_rwx: true`, `no_new_exec: true`, and `no_net: true` except for loopback `web`/`collab`/`serve daemon` outside `--secure-os`) after any `--secure-os` re-exec (covering both `bwrap` and `gndli-sandbox-launch` children as well as direct `gndli --secure`), failing closed if filter installation fails or on unsupported Linux architectures. Embedded `gndli_cli::run_with_io` callers are not mutated in-process.
 - **GDB TCP listeners** (`--gdb`) are rejected.
@@ -162,7 +162,8 @@ gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb
           [--interactive[=BOOL]] [--display WxH] [--simplefb[=BOOL]]
           [--kasan[=BOOL]] [--kmsan[=BOOL]] [--ktsan[=BOOL]] [--kmemleak[=BOOL]]
           [--attack none|glitch|rowhammer|weakmem|spectre|dma-toctou|stale-iotlb|revizor]
-          [--lua-script PATH | --lua-path PATH] [--lua-fuel N] [--sleigh-dir DIR] [--cache DIR]
+          [--lua-script PATH | --lua-path PATH] [--lua-fuel N] [--lua-memfs[=BOOL] | --lua-dir DIR]
+          [--sleigh-dir DIR] [--cache DIR]
           [--secure[=BOOL]] [--no-decompile[=BOOL]] [--json]
 ```
 
@@ -198,8 +199,10 @@ gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb
 | `--dump-blocks[=BOOL]` | Emit executed basic-block ranges (JSON or stderr). |
 | `--jit-debug[=BOOL]` | Enable verbose JIT diagnostic counters (implies `--jit-stats`). |
 | `--attack MODE` | Execute a `G19` attack/fault engine. `gndli emu` supports `none`, `rowhammer`, `weakmem`, `glitch`, `ct` (requires `--taint-reg`), `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor` (requires `--taint-reg`); `gndli sys` supports `none`, `glitch`, `rowhammer`, `weakmem`, `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor`. All other unexecuted modes fail closed with exit `2`, and non-`none` modes cannot be combined with `--gdb`. |
-| `--lua-script PATH`, `--lua-path PATH` | Attach a sandboxed Lua 5.4 script (hooks, `CALLOTHER` user-ops, syscalls, or MMIO peripheral handlers). Requires building with `--features lua` (or `lua-jit`), cannot be combined with `--gdb`, and is **strictly forbidden under `--secure`**. |
+| `--lua-script PATH`, `--lua-path PATH` | Attach a sandboxed `cit-lua` 5.4 script (hooks, `CALLOTHER` user-ops, syscalls, or MMIO peripheral handlers). Requires building with `--features lua` (or `--features lua-jit`) and cannot be combined with `--gdb`. Allowed under `--secure` on non-JIT `--features lua` builds (rejected on `--features lua-jit`). |
 | `--lua-fuel N` | Per-invocation Lua instruction/backedge fuel cap (`N > 0`, default `1_000_000`; requires `--lua-script` or `--lua-path`). |
+| `--lua-memfs[=BOOL]` | Enable `cit-lua`'s pure in-memory virtual filesystem (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, plus `coroutine`) with zero host disk access (requires `--lua-script` or `--lua-path`; mutually exclusive with `--lua-dir`; allowed under `--secure`). |
+| `--lua-dir DIR` | Confine `cit-lua` `io.*`, `loadfile`, `dofile`, `os.{remove,rename,tmpname}`, `require(...)`, and `coroutine` inside an existing non-symlink directory `DIR` (requires `--lua-script` or `--lua-path`; mutually exclusive with `--lua-memfs`; **forbidden under `--secure`**). |
 
 ### `world`
 
@@ -471,10 +474,12 @@ gndli spec <validate|check-frozen|render> <model.json> [--probe PROBE.json]
            [--base BASE.json] [-o|--out PATH] [--secure[=BOOL]] [--json]
 gndli spec install <src-dir> [--dest DIR] [--expected-blake3 HEX] [--json]
 gndli spec fetch <bundle-or-dir> [--dest DIR] [--expected-blake3 HEX] [--manifest FILE] [--verify-only[=BOOL]] [--secure[=BOOL]] [--json]
+gndli spec fetch --remote <family|all> [--dest DIR] [--secure[=BOOL]] [--json]
 gndli spec install-bins [--dest DIR] [--mode symlink|hardlink|copy] [--force[=BOOL]] [--dry-run[=BOOL]] [--json]
 ```
 
 - `spec install` defaults `--dest` to `$XDG_DATA_HOME/gndli/specs` (or `$HOME/.local/share/gndli/specs`), rejects symlinks/non-regular files and installing into `<src-dir>` or a subdirectory of it, checks `--expected-blake3` before writing any file, and verifies each copied file's BLAKE3 digest after atomic copy.
+- `spec fetch --remote <family|all>` downloads missing files for a Ghidra `12.2` processor family (or all `38` cataloged families) using the compiled-in BLAKE3 catalog (overridable via `GONDELI_SPEC_BASE_URL`), verifying exact byte length and BLAKE3 digest in memory before atomic write into `--dest` (default `$XDG_DATA_HOME/gndli/specs` or `$HOME/.local/share/gndli/specs`). Disabled under `--secure` and `GONDELI_OFFLINE=1`; cannot be combined with a positional `<bundle-or-dir>`, `--expected-blake3`, `--manifest`, or `--verify-only`.
 - `spec install-bins` defaults `--dest` to the directory containing the running `gndli` binary, validates non-symlink ancestors, atomically replaces links via temporary sibling + `rename`, and supports `--dry-run` / `--json` reporting.
 
 ### `objdump`

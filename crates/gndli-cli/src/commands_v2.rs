@@ -325,10 +325,21 @@ fn reject_libafl_only_fuzz_flags(args: &FuzzArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn check_lua_cli_allowed(script: &Path, sandbox: SandboxMode) -> Result<(), CliError> {
-    if sandbox.is_secure() {
+pub(crate) fn check_lua_cli_allowed(
+    script: &Path,
+    has_lua_dir: bool,
+    sandbox: SandboxMode,
+) -> Result<(), CliError> {
+    if sandbox.is_secure() && has_lua_dir {
         return Err(CliError::runtime(
-            "sandbox violation: Lua scripting (--lua-script) is forbidden in --secure mode",
+            "sandbox violation: host filesystem access for Lua (--lua-dir) is forbidden in --secure mode; use --lua-memfs for an isolated in-memory filesystem",
+        ));
+    }
+    #[cfg(feature = "lua-jit")]
+    if sandbox.is_secure() {
+        let _checked = script;
+        return Err(CliError::runtime(
+            "sandbox violation: Lua JIT (--features lua-jit) is forbidden in --secure mode; rebuild with non-JIT `--features lua` to run sandboxed Lua in interpreter mode",
         ));
     }
     #[cfg(not(feature = "lua"))]
@@ -338,7 +349,12 @@ pub(crate) fn check_lua_cli_allowed(script: &Path, sandbox: SandboxMode) -> Resu
             script.display()
         )))
     }
-    #[cfg(feature = "lua")]
+    #[cfg(all(feature = "lua", not(feature = "lua-jit")))]
+    {
+        let _checked = script;
+        Ok(())
+    }
+    #[cfg(feature = "lua-jit")]
     {
         let _checked = script;
         Ok(())
@@ -347,12 +363,11 @@ pub(crate) fn check_lua_cli_allowed(script: &Path, sandbox: SandboxMode) -> Resu
 
 #[cfg(feature = "lua")]
 pub(crate) fn load_cli_lua_script(
-    script_path: Option<&Path>,
-    fuel: u64,
+    obs: &crate::obs::EmuObservabilityFlags,
     has_gdb: bool,
     sandbox: SandboxMode,
 ) -> Result<Option<LoadedLuaScript>, CliError> {
-    let Some(path) = script_path else {
+    let Some(ref path) = obs.lua_script else {
         return Ok(None);
     };
     if has_gdb {
@@ -360,8 +375,12 @@ pub(crate) fn load_cli_lua_script(
             "--lua-script cannot be combined with --gdb",
         ));
     }
-    Ok(Some(LoadedLuaScript::from_file(
-        path, fuel, sandbox, false,
+    Ok(Some(LoadedLuaScript::from_file_with_io(
+        path,
+        obs.effective_lua_fuel(),
+        obs.lua_io_mode(),
+        sandbox,
+        false,
     )?))
 }
 

@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gndli_agent::gndli_sleigh::{
+    RemoteFetchError, RemoteFetchOptions, fetch_all_remote_families_with_options,
+    fetch_remote_family_with_options, is_spec_fetch_offline, list_remote_families,
+};
 use gndli_agent::{default_xdg_specs_dir, encode_hex, parse_blake3_hex};
 
 use crate::commands_w2::SpecArgs;
@@ -402,6 +406,91 @@ fn bin_filename(applet_name: &str) -> String {
         format!("{applet_name}.exe")
     } else {
         applet_name.to_string()
+    }
+}
+
+/// Execute `gndli spec fetch --remote <family|all> [--dest DIR] [--json]`.
+pub(crate) fn cmd_spec_fetch_remote<W: Write>(
+    args: &SpecArgs,
+    out: &mut W,
+) -> Result<(), CliError> {
+    args.sandbox.check_host_write("spec fetch")?;
+    args.sandbox.check_subprocess("spec fetch --remote")?;
+    let query = args
+        .remote
+        .as_deref()
+        .ok_or_else(|| CliError::usage("spec fetch --remote requires <family|all>"))?;
+    let raw_dest = match &args.dest {
+        Some(d) => d.clone(),
+        None => default_xdg_specs_dir().ok_or_else(|| {
+            CliError::runtime(
+                "cannot determine default spec destination (set --dest, XDG_DATA_HOME, or HOME)",
+            )
+        })?,
+    };
+    let dest = strip_trailing_seps(&raw_dest);
+    if dest.as_os_str().is_empty() {
+        return Err(CliError::usage("--dest must not be empty"));
+    }
+    reject_symlink_ancestors(&dest)?;
+    let options = RemoteFetchOptions {
+        base_url: None,
+        sandbox_secure: args.sandbox.is_secure(),
+        is_auto_fetch: false,
+        offline: is_spec_fetch_offline(),
+    };
+    if query.eq_ignore_ascii_case("all") {
+        let report = fetch_all_remote_families_with_options(&dest, &options)
+            .map_err(map_remote_fetch_error)?;
+        if args.json {
+            serde_json::to_writer_pretty(&mut *out, &report)?;
+            writeln!(out)?;
+        } else {
+            writeln!(
+                out,
+                "fetched {} spec famil(ies): {} downloaded ({} bytes), {} already verified ({} bytes total) -> {}",
+                report.families.len(),
+                report.files_downloaded,
+                report.bytes_downloaded,
+                report.files_skipped,
+                report.total_bytes,
+                report.dest_dir
+            )?;
+        }
+    } else {
+        let report = fetch_remote_family_with_options(query, &dest, &options)
+            .map_err(map_remote_fetch_error)?;
+        if args.json {
+            serde_json::to_writer_pretty(&mut *out, &report)?;
+            writeln!(out)?;
+        } else {
+            writeln!(
+                out,
+                "fetched spec family `{}`: {} downloaded ({} bytes), {} already verified ({} bytes total) -> {}",
+                report.family,
+                report.files_downloaded,
+                report.bytes_downloaded,
+                report.files_skipped,
+                report.total_bytes,
+                report.dest_dir
+            )?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn map_remote_fetch_error(err: RemoteFetchError) -> CliError {
+    match err {
+        RemoteFetchError::UnknownFamily(query) => {
+            let names: Vec<&str> = list_remote_families().iter().map(|f| f.family).collect();
+            CliError::usage(format!(
+                "unknown remote processor family `{query}` (use `all` or one of {} families: {})",
+                names.len(),
+                names.join(", ")
+            ))
+        }
+        other => CliError::runtime(other.to_string()),
     }
 }
 

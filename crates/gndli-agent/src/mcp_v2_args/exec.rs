@@ -114,13 +114,15 @@ pub struct EmuArgs {
     pub is_write: Option<bool>,
     /// Clear trace after `symbiosis`.
     pub clear_trace: Option<bool>,
-    /// Inline sandboxed Lua 5.4 hook script (forbidden under `--secure`).
+    /// Inline sandboxed Lua 5.4 hook script (allowed in `--secure` under non-JIT `--features lua`).
     pub lua_script: Option<String>,
-    /// Path to sandboxed Lua 5.4 hook script (forbidden under `--secure`).
+    /// Path to sandboxed Lua 5.4 hook script (forbidden under `--secure` over MCP).
     pub lua_path: Option<String>,
     /// Lua instruction fuel cap (`>= 1`).
     #[schemars(range(min = 1))]
     pub lua_fuel: Option<u64>,
+    /// Enable pure in-memory virtual filesystem and `coroutine` for Lua (zero host disk access; allowed in `--secure`).
+    pub lua_memfs: Option<bool>,
     /// Named snapshot identifier.
     pub name: Option<String>,
     /// Target instruction count for `ttd.seek`.
@@ -227,13 +229,15 @@ pub struct SysArgs {
     pub sleigh_dir: Option<String>,
     /// `.gisa` cache directory (rejected under `--secure`).
     pub cache_dir: Option<String>,
-    /// Inline Lua 5.4 script (forbidden under `--secure`).
+    /// Inline Lua 5.4 script (allowed in `--secure` under non-JIT `--features lua`).
     pub lua_script: Option<String>,
-    /// Path to Lua 5.4 script (forbidden under `--secure`).
+    /// Path to Lua 5.4 script (forbidden under `--secure` over MCP).
     pub lua_path: Option<String>,
     /// Lua fuel cap (`>= 1`).
     #[schemars(range(min = 1))]
     pub lua_fuel: Option<u64>,
+    /// Enable pure in-memory virtual filesystem and `coroutine` for Lua (zero host disk access; allowed in `--secure`).
+    pub lua_memfs: Option<bool>,
     /// Optional Linux kernel hex bytes.
     pub kernel_hex: Option<String>,
     /// Optional initrd hex bytes.

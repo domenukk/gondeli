@@ -16,8 +16,8 @@ Optional Cargo features on `gndli-cli`:
 | Feature | Purpose |
 | --- | --- |
 | `bundled-specs` (default) | Compiles x86/x64, ARM/AArch64, RISC-V, and MIPS specs into the binary |
-| `lua` | Enables sandboxed Lua 5.4 hooks, custom instructions, MMIO peripherals, and unpack transforms |
-| `lua-jit` | Enables Lua 5.4 with the `cit-lua` W^X JIT compiler for faster hook execution |
+| `lua` | Enables sandboxed Lua 5.4 via the pure-Rust `cit-lua` interpreter (works under `--secure` with `--lua-script` and `--lua-memfs`) |
+| `lua-jit` | Enables `cit-lua` with its W^X Cranelift JIT compiler for faster hook execution (rejected under `--secure`) |
 | `pdb` | Enables Microsoft PDB debug-symbol loading for PE/COFF binaries |
 | `dynamic-plugins` | Enables native shared-library MMIO peripheral plugins (`--plugin`) on `gndli sys` |
 
@@ -51,7 +51,15 @@ Common command links:
 
 ## Adding All 137+ Ghidra Processor Specs
 
-To analyze architectures beyond the built-in set, point Gondeli at a local `Ghidra/Processors` directory once:
+To pre-fetch BLAKE3-verified Ghidra 12.2 processor families directly into your user spec store (disabled under `--secure` and `GONDELI_OFFLINE=1`), run:
+
+```bash
+gndli spec fetch --remote PowerPC
+# Or fetch all 38 cataloged families at once:
+gndli spec fetch --remote all
+```
+
+You can also point Gondeli at a local `Ghidra/Processors` directory once:
 
 ```bash
 gndli spec install /path/to/Ghidra/Processors
@@ -77,7 +85,7 @@ When `--sleigh-dir` is not passed explicitly, Gondeli looks for processor specs 
 When analyzing untrusted samples or restricting what an automated agent can do, Gondeli provides three policy flags that apply across the CLI, web server, and MCP server:
 
 - **`--no-decompile` (dynamic-only / no-source mode):** disables C11 and Rust decompilation everywhere (CLI `decompile`, GDB `monitor decomp`, `--gdb-source`, web UI, and MCP) while keeping disassembly, P-Code/SSA inspection, `GNDQL` queries, emulation, sanitizers, fuzzing, diffing, and SARIF reporting active. Useful when you want to test or audit a binary dynamically without recovering source code.
-- **`--secure` (in-process lockdown):** disables the JIT, Lua scripts, native plugins, external `z3`/`bitwuzla` subprocesses, network listeners, and host writes outside an explicit `--out` path. On Linux (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`), it also installs an in-process `seccomp-BPF` filter blocking `execve`, `RWX` memory mappings, and outbound sockets.
+- **`--secure` (in-process lockdown):** disables the JIT (including `--features lua-jit` codegen), `--lua-dir` host disk access, native plugins, external `z3`/`bitwuzla` subprocesses, network listeners, and host writes outside an explicit `--out` path. On non-JIT `--features lua` builds, `--lua-script` and `--lua-memfs` remain available in sandboxed `cit-lua` interpreter mode. On Linux (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`), it also installs an in-process `seccomp-BPF` filter blocking `execve`, `RWX` memory mappings, and outbound sockets.
 - **`--secure-os` (OS container wrapper on Linux):** implies `--secure` and re-executes `gndli` inside an unprivileged `bubblewrap` namespace (or `gndli-sandbox-launch`), mounting input binaries read-only and committing `--out` atomically only if the command exits cleanly:
 
 ```bash

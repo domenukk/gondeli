@@ -383,11 +383,6 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         args.decompile_policy.check("gdb-source")?;
         args.sandbox.check_host_write("--gdb-source")?;
     }
-    if args.obs.lua_script.is_some() && args.sandbox.is_secure() {
-        return Err(CliError::runtime(
-            "sandbox violation: Lua scripting (--lua-script) is forbidden in --secure mode",
-        ));
-    }
     if args.obs.lua_script.is_some()
         && (args.interactive
             || args.display.is_some()
@@ -401,16 +396,11 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         ));
     }
     if let Some(ref script) = args.obs.lua_script {
-        check_lua_cli_allowed(script, args.sandbox)?;
+        check_lua_cli_allowed(script, args.obs.lua_dir.is_some(), args.sandbox)?;
     }
     reject_unsupported_sys_obs(&args.obs, args.gdb.is_some())?;
     #[cfg(feature = "lua")]
-    let loaded_lua = load_cli_lua_script(
-        args.obs.lua_script.as_deref(),
-        args.obs.effective_lua_fuel(),
-        args.gdb.is_some(),
-        args.sandbox,
-    )?;
+    let loaded_lua = load_cli_lua_script(&args.obs, args.gdb.is_some(), args.sandbox)?;
 
     if let Some(ref atk) = args.obs.attack
         && atk != "none"

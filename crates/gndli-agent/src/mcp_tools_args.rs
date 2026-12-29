@@ -469,13 +469,16 @@ pub struct EmuRunArgs {
     pub attack: Option<String>,
     /// Include JIT counters in summary.
     pub jit_stats: Option<bool>,
-    /// Inline sandboxed Lua 5.4 hook script (forbidden under `--secure`).
+    /// Inline sandboxed Lua 5.4 hook script (allowed in `--secure` under non-JIT `--features lua`).
     pub lua_script: Option<String>,
-    /// Path to sandboxed Lua 5.4 hook script (forbidden under `--secure`).
+    /// Path to sandboxed Lua 5.4 hook script (forbidden under `--secure` over MCP).
     pub lua_path: Option<String>,
     /// Lua fuel limit (`>= 1`).
     #[schemars(range(min = 1))]
     pub lua_fuel: Option<u64>,
+    /// Enable pure in-memory virtual filesystem and `coroutine` for Lua (zero host disk access; allowed in `--secure`).
+    #[serde(default)]
+    pub lua_memfs: Option<bool>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,
@@ -570,16 +573,19 @@ pub struct SysBootArgs {
     /// `G19` attack simulation mode.
     #[serde(default)]
     pub attack: Option<String>,
-    /// Inline Lua 5.4 script (forbidden under `--secure`).
+    /// Inline Lua 5.4 script (allowed in `--secure` under non-JIT `--features lua`).
     #[serde(default)]
     pub lua_script: Option<String>,
-    /// Path to Lua 5.4 script (forbidden under `--secure`).
+    /// Path to Lua 5.4 script (forbidden under `--secure` over MCP).
     #[serde(default)]
     pub lua_path: Option<String>,
     /// Lua fuel limit (`>= 1`).
     #[serde(default)]
     #[schemars(range(min = 1))]
     pub lua_fuel: Option<u64>,
+    /// Enable pure in-memory virtual filesystem and `coroutine` for Lua (zero host disk access; allowed in `--secure`).
+    #[serde(default)]
+    pub lua_memfs: Option<bool>,
     /// SLEIGH processors directory (rejected under `--secure`).
     #[serde(default)]
     pub sleigh_dir: Option<String>,

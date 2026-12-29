@@ -255,6 +255,7 @@ pub(crate) struct CallSecurityProbe {
     pub plugin: Option<PresentValue>,
     pub plugins: Option<PresentValue>,
     pub dynamic_plugin: Option<PresentValue>,
+    #[cfg(feature = "lua-jit")]
     pub lua_script: Option<NonNullPresent>,
     pub lua_path: Option<NonNullPresent>,
     pub max_bytes: Option<u64>,
@@ -357,9 +358,16 @@ pub(crate) fn check_tool_args_sandbox_probe(
     if probe.plugin.is_some() || probe.plugins.is_some() || probe.dynamic_plugin.is_some() {
         sandbox.check_dynamic_plugins()?;
     }
-    if probe.lua_script.is_some_and(|v| v.0) || probe.lua_path.is_some_and(|v| v.0) {
+    if probe.lua_path.is_some_and(|v| v.0) {
         return Err(AgentError::InvalidArgument(format!(
-            "{}Lua scripting is forbidden in --secure mode over MCP",
+            "{}Lua script file paths (`lua_path`) are forbidden in --secure mode over MCP; pass inline `lua_script` instead",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
+    }
+    #[cfg(feature = "lua-jit")]
+    if probe.lua_script.is_some_and(|v| v.0) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}Lua JIT (--features lua-jit) is forbidden in --secure mode over MCP; rebuild with non-JIT `--features lua` to run sandboxed Lua in interpreter mode",
             crate::error::SANDBOX_VIOLATION_PREFIX
         )));
     }

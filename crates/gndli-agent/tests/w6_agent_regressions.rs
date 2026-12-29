@@ -842,12 +842,12 @@ fn mcp_lua_emu_hooks_and_secure_rejection_and_raii_cleanup() {
         .expect("after lua err");
     assert_eq!(after.icount, 1);
 
-    // `--secure` rejects Lua scripting over MCP.
-    let sec_srv = McpServer::with_session(make_toy_session())
+    // `--secure` allows inline Lua (and `lua_memfs`) under non-JIT `--features lua`, while
+    // rejecting `lua-jit` builds and rejecting host-file `lua_path` over MCP.
+    let mut sec_srv = McpServer::with_session(make_toy_session())
         .with_profile(McpProfile::V2Compact)
         .with_sandbox(SandboxMode::Secure);
-    let mut sec_srv = sec_srv;
-    let denied = mcp_rpc(
+    let sec_inline = mcp_rpc(
         &mut sec_srv,
         32,
         "tools/call",
@@ -856,16 +856,71 @@ fn mcp_lua_emu_hooks_and_secure_rejection_and_raii_cleanup() {
             "arguments": {
                 "action": "run",
                 "max_insns": 1,
-                "lua_script": "print('nope')"
+                "reset": true,
+                "linux_user": false,
+                "lua_memfs": true,
+                "lua_script": "local f = io.open('t.txt', 'wb'); f:write('ok-memfs'); f:close(); local r = io.open('t.txt', 'rb'); print(r:read('a')); r:close()"
             }
         }),
     );
-    assert_eq!(denied["result"]["isError"], true, "denied={denied}");
+    #[cfg(not(feature = "lua-jit"))]
+    {
+        assert!(
+            sec_inline["result"].get("isError").is_none(),
+            "sec_inline={sec_inline}"
+        );
+        let body: Value = serde_json::from_str(
+            sec_inline["result"]["content"][0]["text"]
+                .as_str()
+                .expect("t"),
+        )
+        .expect("j");
+        assert!(
+            body["lua"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ok-memfs"),
+            "body={body}"
+        );
+        assert_eq!(body["lua"]["execution_mode"], "Interpreter");
+    }
+    #[cfg(feature = "lua-jit")]
+    {
+        assert_eq!(
+            sec_inline["result"]["isError"], true,
+            "sec_inline={sec_inline}"
+        );
+        assert!(
+            sec_inline["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sandbox_violation"),
+            "sec_inline={sec_inline}"
+        );
+    }
+
+    let denied_path = mcp_rpc(
+        &mut sec_srv,
+        33,
+        "tools/call",
+        json!({
+            "name": "emu",
+            "arguments": {
+                "action": "run",
+                "max_insns": 1,
+                "lua_path": "/etc/passwd"
+            }
+        }),
+    );
+    assert_eq!(
+        denied_path["result"]["isError"], true,
+        "denied_path={denied_path}"
+    );
     assert!(
-        denied["result"]["content"][0]["text"]
+        denied_path["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")
             .contains("sandbox_violation"),
-        "denied={denied}"
+        "denied_path={denied_path}"
     );
 }

@@ -169,11 +169,7 @@ pub(crate) fn parse_sys(
             pos.push(arg.clone());
         }
     }
-    if obs.lua_fuel.is_some() && obs.lua_script.is_none() {
-        return Err(CliError::usage(
-            "--lua-fuel requires --lua-script or --lua-path",
-        ));
-    }
+    obs.validate_lua_flags()?;
     let mut it = pos.into_iter();
     let mut board = SysBoard::parse(&take_positional(&mut it, "board")?)?;
     reject_extra(&mut it)?;

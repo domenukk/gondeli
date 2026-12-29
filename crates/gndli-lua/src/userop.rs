@@ -16,6 +16,7 @@ use crate::runtime::{
     EmuCallRequest, HandlerSlot, LuaConfig, LuaEngine, LuaError, MAX_STRING_BYTES_CAP,
     lua_int_to_u64,
 };
+use crate::runtime_sandbox::{DecodedUserOpSentinel, decode_userop_table};
 
 /// Return string instructing [`LuaUserOpHandler`] to delegate to its fallback handler.
 pub const UNHANDLED_SENTINEL: &str = "unhandled";
@@ -60,9 +61,9 @@ struct DecodedUserOpEntry {
 /// - `nil`: `UserOpOutcome::Continue(None)` (or [`UserOpOutcome::BranchTo`] if `emu.set_pc` ran)
 /// - integer: `UserOpOutcome::Continue(Some(val))` truncated/zero-extended to `out_size`
 /// - boolean: `UserOpOutcome::Continue(Some(val))` via [`Value::from_bool`]
-/// - `"unhandled"`: delegate to the configured fallback handler (or [`EmuExit::UnmodeledOp`])
-/// - `"halt"`: [`UserOpOutcome::Exit`] with [`EmuExit::Halted`]
-/// - `"flush_icache"`: [`UserOpOutcome::FlushIcache`]
+/// - `gndli.UserOp.Unhandled` (or legacy `"unhandled"`): delegate to the fallback handler (or [`EmuExit::UnmodeledOp`])
+/// - `gndli.UserOp.Halt` (or legacy `"halt"`): [`UserOpOutcome::Exit`] with [`EmuExit::Halted`]
+/// - `gndli.UserOp.FlushIcache` (or legacy `"flush_icache"`): [`UserOpOutcome::FlushIcache`]
 pub struct LuaUserOpHandler {
     engine: Arc<LuaEngine>,
     handlers: BTreeMap<String, RegisteredUserOp>,
@@ -389,6 +390,26 @@ impl UserOpHandler for LuaUserOpHandler {
         self.mem_modified |= result.exit.mem_modified;
         if result.exit.mem_modified {
             ctx.mmu.bump_icache_epoch();
+        }
+        if let Some(decoded) = decode_userop_table(&result.value) {
+            return match decoded {
+                Ok(DecodedUserOpSentinel::Unhandled) => {
+                    self.delegate(user_op, name, args, out_size, ctx)
+                }
+                Ok(DecodedUserOpSentinel::Halt) => {
+                    ctx.fidelity.record(name, self.fidelity);
+                    Ok(UserOpOutcome::Exit(EmuExit::Halted))
+                }
+                Ok(DecodedUserOpSentinel::FlushIcache) => {
+                    ctx.fidelity.record(name, self.fidelity);
+                    ctx.mmu.bump_icache_epoch();
+                    Ok(UserOpOutcome::FlushIcache)
+                }
+                Err(msg) => Err(EmuExit::HostTrap(format!(
+                    "Lua userop `{name}` at {}: {msg}",
+                    ctx.addr
+                ))),
+            };
         }
         match result.value {
             LuaValue::Bytes(ref bytes) if bytes.as_slice() == UNHANDLED_SENTINEL.as_bytes() => {

@@ -4,7 +4,9 @@
 //! Available when `feature = "lua"` is enabled (`lua-jit` additionally enables `gndli-lua/jit`
 //! while keeping `--features lua` clean on `wasm32-unknown-unknown`). All script file loads
 //! reject symlinks, non-regular files, files exceeding [`MAX_LUA_SCRIPT_BYTES`], and invalid
-//! UTF-8; [`SandboxMode::Secure`] is rejected unless the caller explicitly sets `trusted = true`.
+//! UTF-8. Under [`SandboxMode::Secure`], non-JITted `cit-lua` interpreter execution (`--features
+//! lua` without `lua-jit`) is permitted with [`LuaIoMode::Sandboxed`] or [`LuaIoMode::Memory`],
+//! while `lua-jit` codegen and [`LuaIoMode::ScopedDir`] host disk access are rejected.
 
 mod periph_probe;
 
@@ -21,7 +23,7 @@ use gndli_lua::lua_int_to_u64;
 pub use gndli_lua::{
     DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_PERIPHERAL_IRQ, ExecutionMode, HookAction,
     HookId, HookKind, HookRunOutcome, LuaCodeInjector, LuaConfig, LuaEngine, LuaError,
-    LuaHookRegistry, LuaModuleId, LuaPayloadTransform, LuaPeripheral, LuaSyscallHandler,
+    LuaHookRegistry, LuaIoMode, LuaModuleId, LuaPayloadTransform, LuaPeripheral, LuaSyscallHandler,
     LuaTelemetry, LuaUserOpHandler, LuaValue, MAX_TRANSFORM_BYTES, apply_chain,
     configure_jit_for_lua_userops,
 };
@@ -52,45 +54,58 @@ const HOST_REG_MOD: &str = "__gndli_lua_host";
 const SEED_GNDLI_LUA: &str = r#"
 __gndli_reg_userops = {}
 __gndli_reg_hooks = {}
-gndli = {
-    on_userop = function(name, fn)
-        if type(name) ~= "string" or name == "" then
-            error("gndli.on_userop: name must be a non-empty string")
-        end
-        if type(fn) ~= "function" then
-            error("gndli.on_userop: handler must be a function")
-        end
-        local slot = __gndli_lua_host.reg_userop(name)
-        __gndli_reg_userops[slot] = fn
-    end,
-    hook_addr = function(addr, fn)
-        if type(addr) ~= "number" then
-            error("gndli.hook_addr: addr must be an integer")
-        end
-        if type(fn) ~= "function" then
-            error("gndli.hook_addr: handler must be a function")
-        end
-        local slot = __gndli_lua_host.reg_code_hook(addr)
-        __gndli_reg_hooks[slot] = fn
-    end,
-    hook_range = function(start_addr, end_addr, fn)
-        if type(start_addr) ~= "number" or type(end_addr) ~= "number" then
-            error("gndli.hook_range: bounds must be integers")
-        end
-        if type(fn) ~= "function" then
-            error("gndli.hook_range: handler must be a function")
-        end
-        local slot = __gndli_lua_host.reg_range_hook(start_addr, end_addr)
-        __gndli_reg_hooks[slot] = fn
-    end,
-    hook_block = function(fn)
-        if type(fn) ~= "function" then
-            error("gndli.hook_block: handler must be a function")
-        end
-        local slot = __gndli_lua_host.reg_block_hook()
-        __gndli_reg_hooks[slot] = fn
-    end,
-}
+do
+    local base_gndli = gndli
+    local impl = {
+        Action = base_gndli.Action,
+        UserOp = base_gndli.UserOp,
+        Syscall = base_gndli.Syscall,
+        on_userop = function(name, fn)
+            if type(name) ~= "string" or name == "" then
+                error("gndli.on_userop: name must be a non-empty string")
+            end
+            if type(fn) ~= "function" then
+                error("gndli.on_userop: handler must be a function")
+            end
+            local slot = __gndli_lua_host.reg_userop(name)
+            __gndli_reg_userops[slot] = fn
+        end,
+        hook_addr = function(addr, fn)
+            if type(addr) ~= "number" then
+                error("gndli.hook_addr: addr must be an integer")
+            end
+            if type(fn) ~= "function" then
+                error("gndli.hook_addr: handler must be a function")
+            end
+            local slot = __gndli_lua_host.reg_code_hook(addr)
+            __gndli_reg_hooks[slot] = fn
+        end,
+        hook_range = function(start_addr, end_addr, fn)
+            if type(start_addr) ~= "number" or type(end_addr) ~= "number" then
+                error("gndli.hook_range: bounds must be integers")
+            end
+            if type(fn) ~= "function" then
+                error("gndli.hook_range: handler must be a function")
+            end
+            local slot = __gndli_lua_host.reg_range_hook(start_addr, end_addr)
+            __gndli_reg_hooks[slot] = fn
+        end,
+        hook_block = function(fn)
+            if type(fn) ~= "function" then
+                error("gndli.hook_block: handler must be a function")
+            end
+            local slot = __gndli_lua_host.reg_block_hook()
+            __gndli_reg_hooks[slot] = fn
+        end,
+    }
+    gndli = setmetatable({}, {
+        __index = impl,
+        __newindex = function()
+            error("gndli table is read-only")
+        end,
+        __metatable = false,
+    })
+end
 "#;
 
 /// Convert a [`LuaError`] into an [`AgentError`].
@@ -107,11 +122,22 @@ pub fn map_lua_error(err: LuaError) -> AgentError {
     }
 }
 
-/// Reject Lua scripting when [`SandboxMode::Secure`] is active unless `trusted` is `true`.
-pub fn check_lua_sandbox(sandbox: SandboxMode, trusted: bool) -> Result<(), AgentError> {
-    if sandbox.is_secure() && !trusted {
+/// Verify Lua scripting is allowed under `sandbox`.
+///
+/// Under [`SandboxMode::Secure`], non-JITted `cit-lua` interpreter mode (`--features lua` without
+/// `lua-jit`) is permitted; `lua-jit` builds are rejected (even when `trusted = true`) because
+/// `--secure` forbids JIT code generation. Callers must also pair this with
+/// [`check_lua_io_sandbox`] and `ensure_secure_interpreter_only` to block `--lua-dir` and any
+/// unified `cit-lua/jit` feature.
+pub fn check_lua_sandbox(sandbox: SandboxMode, _trusted: bool) -> Result<(), AgentError> {
+    ensure_secure_no_lua_jit(sandbox)
+}
+
+/// Reject [`LuaIoMode::ScopedDir`] host filesystem access when [`SandboxMode::Secure`] is active.
+pub fn check_lua_io_sandbox(io_mode: &LuaIoMode, sandbox: SandboxMode) -> Result<(), AgentError> {
+    if sandbox.is_secure() && matches!(io_mode, LuaIoMode::ScopedDir(_)) {
         return Err(AgentError::InvalidArgument(format!(
-            "{SANDBOX_VIOLATION_PREFIX}Lua scripting (--lua-script) is forbidden in --secure mode"
+            "{SANDBOX_VIOLATION_PREFIX}host filesystem access for Lua (--lua-dir) is forbidden in --secure mode; use --lua-memfs for an isolated in-memory filesystem"
         )));
     }
     Ok(())
@@ -129,7 +155,9 @@ pub fn lua_config_with_fuel(max_fuel: u64) -> Result<LuaConfig, AgentError> {
 
 pub(crate) fn ensure_secure_no_lua_jit(sandbox: SandboxMode) -> Result<(), AgentError> {
     if sandbox.is_secure() && cfg!(feature = "lua-jit") {
-        sandbox.check_jit()?;
+        return Err(AgentError::InvalidArgument(format!(
+            "{SANDBOX_VIOLATION_PREFIX}Lua JIT (--features lua-jit) is forbidden in --secure mode; rebuild with non-JIT `--features lua` to run sandboxed Lua in interpreter mode"
+        )));
     }
     Ok(())
 }
@@ -139,10 +167,13 @@ pub(crate) fn ensure_secure_interpreter_only(
     sandbox: SandboxMode,
 ) -> Result<(), AgentError> {
     ensure_secure_no_lua_jit(sandbox)?;
+    check_lua_io_sandbox(&engine.config().io_mode, sandbox)?;
     if sandbox.is_secure()
         && engine.execution_mode().map_err(map_lua_error)? != ExecutionMode::Interpreter
     {
-        sandbox.check_jit()?;
+        return Err(AgentError::InvalidArgument(format!(
+            "{SANDBOX_VIOLATION_PREFIX}Lua JIT execution is forbidden in --secure mode; rebuild with non-JIT `--features lua` to run sandboxed Lua in interpreter mode"
+        )));
     }
     Ok(())
 }
@@ -153,8 +184,13 @@ pub(crate) fn prepare_secure_lua_config(
 ) -> Result<LuaConfig, AgentError> {
     if sandbox.is_secure() {
         ensure_secure_no_lua_jit(sandbox)?;
+        check_lua_io_sandbox(&config.io_mode, sandbox)?;
         config.enable_jit = false;
-        let probe = LuaEngine::new(config).map_err(map_lua_error)?;
+        let probe_cfg = LuaConfig {
+            io_mode: LuaIoMode::Sandboxed,
+            ..config.clone()
+        };
+        let probe = LuaEngine::new(probe_cfg).map_err(map_lua_error)?;
         ensure_secure_interpreter_only(&probe, sandbox)?;
     }
     Ok(config)
@@ -162,10 +198,10 @@ pub(crate) fn prepare_secure_lua_config(
 
 /// Construct a new sandboxed [`LuaEngine`] after verifying `sandbox` policy.
 ///
-/// Under [`SandboxMode::Secure`] (even with `trusted = true`), this also rejects any build
-/// where `cit-lua` JIT compilation is active (including `lua-jit` or Cargo feature
-/// unification) BEFORE allocating [`LuaEngine::new`], because `cit-lua` can still compile loop
-/// chunks when its `jit` feature is on.
+/// Under [`SandboxMode::Secure`], allows non-JITted `cit-lua` interpreter mode (`--features lua`
+/// without `lua-jit`) with [`LuaIoMode::Sandboxed`] or [`LuaIoMode::Memory`], forcing
+/// `enable_jit = false` and verifying [`ExecutionMode::Interpreter`] (rejecting `lua-jit` and
+/// Cargo feature unification with `cit-lua/jit`, as well as [`LuaIoMode::ScopedDir`]).
 pub fn new_lua_engine(
     mut config: LuaConfig,
     sandbox: SandboxMode,
@@ -173,6 +209,7 @@ pub fn new_lua_engine(
 ) -> Result<Arc<LuaEngine>, AgentError> {
     check_lua_sandbox(sandbox, trusted)?;
     ensure_secure_no_lua_jit(sandbox)?;
+    check_lua_io_sandbox(&config.io_mode, sandbox)?;
     if sandbox.is_secure() {
         config.enable_jit = false;
     }
@@ -185,9 +222,9 @@ pub fn new_lua_engine(
 
 /// Read a bounded, non-symlink UTF-8 Lua script from `path`.
 ///
-/// Rejects [`SandboxMode::Secure`] unless `trusted` is `true`, and always rejects symlinks
-/// (leaf or ancestor), non-regular files, files larger than [`MAX_LUA_SCRIPT_BYTES`], empty
-/// files, NUL bytes, and invalid UTF-8 (even in [`SandboxMode::Standard`]).
+/// Rejects `lua-jit` under [`SandboxMode::Secure`], and always rejects symlinks (leaf or
+/// ancestor), non-regular files, files larger than [`MAX_LUA_SCRIPT_BYTES`], empty files, NUL
+/// bytes, and invalid UTF-8 (even in [`SandboxMode::Standard`]).
 pub fn read_lua_script_file(
     path: &Path,
     sandbox: SandboxMode,
@@ -505,6 +542,18 @@ impl LoadedLuaScript {
         sandbox: SandboxMode,
         trusted: bool,
     ) -> Result<Self, AgentError> {
+        Self::from_file_with_io(path, max_fuel, LuaIoMode::Sandboxed, sandbox, trusted)
+    }
+
+    /// Read, validate, and initialize a Lua script from `path` with `max_fuel` and `io_mode`.
+    pub fn from_file_with_io(
+        path: &Path,
+        max_fuel: u64,
+        io_mode: LuaIoMode,
+        sandbox: SandboxMode,
+        trusted: bool,
+    ) -> Result<Self, AgentError> {
+        check_lua_io_sandbox(&io_mode, sandbox)?;
         let source = read_lua_script_file(path, sandbox, trusted)?;
         let default_name = path
             .file_stem()
@@ -512,10 +561,11 @@ impl LoadedLuaScript {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("lua-periph")
             .to_string();
-        let mut loaded = Self::from_source(
+        let mut loaded = Self::from_source_with_io(
             Some(path.display().to_string()),
             source,
             max_fuel,
+            io_mode,
             sandbox,
             trusted,
         )?;
@@ -531,7 +581,27 @@ impl LoadedLuaScript {
         sandbox: SandboxMode,
         trusted: bool,
     ) -> Result<Self, AgentError> {
+        Self::from_source_with_io(
+            label,
+            source,
+            max_fuel,
+            LuaIoMode::Sandboxed,
+            sandbox,
+            trusted,
+        )
+    }
+
+    /// Validate and initialize a Lua script from in-memory UTF-8 `source` with `io_mode`.
+    pub fn from_source_with_io(
+        label: Option<String>,
+        source: String,
+        max_fuel: u64,
+        io_mode: LuaIoMode,
+        sandbox: SandboxMode,
+        trusted: bool,
+    ) -> Result<Self, AgentError> {
         check_lua_sandbox(sandbox, trusted)?;
+        check_lua_io_sandbox(&io_mode, sandbox)?;
         if source.len() > MAX_LUA_SCRIPT_BYTES {
             return Err(AgentError::InvalidArgument(format!(
                 "Lua script exceeds maximum size of {MAX_LUA_SCRIPT_BYTES} bytes"
@@ -547,11 +617,16 @@ impl LoadedLuaScript {
                 "Lua script is empty".to_string(),
             ));
         }
-        let mut config = lua_config_with_fuel(max_fuel)?;
+        let mut config = LuaConfig {
+            max_fuel,
+            io_mode,
+            ..LuaConfig::default()
+        };
+        config.validate().map_err(map_lua_error)?;
         if sandbox.is_secure() {
             config.enable_jit = false;
         }
-        let engine = new_lua_engine(config, sandbox, trusted)?;
+        let engine = new_lua_engine(config.clone(), sandbox, trusted)?;
 
         // Avoid double-executing pure peripheral scripts (which may invoke `periph.*` or
         // `raise_irq` at top level): when static analysis sees `on_read` + `on_write` without
@@ -655,8 +730,8 @@ impl LoadedLuaScript {
 
     /// Return the active [`LuaConfig`].
     #[must_use]
-    pub const fn config(&self) -> LuaConfig {
-        self.config
+    pub fn config(&self) -> LuaConfig {
+        self.config.clone()
     }
 
     /// Return whether this script was explicitly marked trusted for [`SandboxMode::Secure`].

@@ -267,6 +267,33 @@ fn run_inner<W: Write, E: Write>(
         report_error(&cli_err, json_errors, err);
         return cli_err.exit_code();
     }
+    let secure_lua_obs = match &parsed {
+        CliCommand::Emu(e) if e.sandbox.is_secure() => Some(&e.obs),
+        CliCommand::Sys(s) if s.sandbox.is_secure() => Some(&s.obs),
+        _ => None,
+    };
+    if let Some(obs) = secure_lua_obs
+        && let Some(ref script) = obs.lua_script
+        && let Err(cli_err) = commands_v2::check_lua_cli_allowed(
+            script,
+            obs.lua_dir.is_some(),
+            gndli_agent::SandboxMode::Secure,
+        )
+    {
+        report_error(&cli_err, json_errors, err);
+        return cli_err.exit_code();
+    }
+    if let CliCommand::Spec(ref s) = parsed
+        && s.sandbox.is_secure()
+        && s.action == crate::args::SpecAction::Fetch
+        && s.remote.is_some()
+    {
+        let cli_err = CliError::runtime(
+            "sandbox violation: remote spec fetching (spec fetch --remote) is forbidden in --secure mode",
+        );
+        report_error(&cli_err, json_errors, err);
+        return cli_err.exit_code();
+    }
     let inside_os_sandbox = sandbox_os::is_inside_os_sandbox();
     if policy.secure_os
         && !matches!(parsed, CliCommand::Help(_) | CliCommand::Version)
