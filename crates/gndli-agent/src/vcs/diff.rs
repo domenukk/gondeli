@@ -187,6 +187,36 @@ pub(crate) fn resolve_sleigh_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn resolve_diff_autofetch_dir(
+    db_a: &gndli_core::ProgramDb,
+    db_b: Option<&gndli_core::ProgramDb>,
+    sandbox: crate::sandbox::SandboxMode,
+    detail: &mut Option<String>,
+) -> Option<PathBuf> {
+    let Ok((lang_a, _cc_a)) = crate::codec::infer_language_id(db_a.arch(), db_a.endian()) else {
+        return None;
+    };
+    if crate::session::bundled_has_language(&lang_a) {
+        return None;
+    }
+    let dir_a = match crate::session::resolve_or_autofetch_xdg_specs_for_lang(&lang_a, sandbox) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(msg) => {
+            *detail = Some(msg);
+            return None;
+        }
+    };
+    if let Some(other) = db_b
+        && let Ok((lang_b, _cc_b)) = crate::codec::infer_language_id(other.arch(), other.endian())
+        && !crate::session::bundled_has_language(&lang_b)
+        && let Err(msg) = crate::session::resolve_or_autofetch_xdg_specs_for_lang(&lang_b, sandbox)
+    {
+        *detail = Some(msg);
+    }
+    Some(dir_a)
+}
+
 fn collect_candidate_addrs(
     sem: &Layer2SemanticDelta,
     va: &ProgramView,
@@ -313,9 +343,24 @@ pub(crate) fn diff_revisions_with_sandbox(
         let sem = diff_semantic_views(&tid, &va, &vb);
 
         if opts.include_ir || opts.include_c || opts.include_rs {
-            let Some(ref sd) = resolved_sleigh else {
+            let same_isa = db_a.arch() == db_b.arch() && db_a.endian() == db_b.endian();
+            let mut fetch_detail: Option<String> = None;
+            let effective_sd = if let Some(ref sd) = resolved_sleigh {
+                Some(sd.clone())
+            } else {
+                resolve_diff_autofetch_dir(
+                    &db_a,
+                    if same_isa { None } else { Some(&db_b) },
+                    sandbox,
+                    &mut fetch_detail,
+                )
+            };
+            let Some(ref sd) = effective_sd else {
+                let extra = fetch_detail
+                    .as_deref()
+                    .map_or_else(String::new, |msg| format!("; {msg}"));
                 out.notes.push(format!(
-                    "target `{tid}`: skipped Layer 3/4 (no SLEIGH processor dir configured; \
+                    "target `{tid}`: skipped Layer 3/4 (no SLEIGH processor dir configured{extra}; \
                      pass --sleigh-dir or set GONDELI_SLEIGH_DIR / GONDELI_GHIDRA_SLA_DIR)"
                 ));
                 out.layer2.push(sem);
@@ -326,7 +371,6 @@ pub(crate) fn diff_revisions_with_sandbox(
                 out.layer2.push(sem);
                 continue;
             }
-            let same_isa = db_a.arch() == db_b.arch() && db_a.endian() == db_b.endian();
             let sa = ProjectSession::with_paths(Some(sd.clone()), None);
             let sb = ProjectSession::with_paths(Some(sd.clone()), None);
             sa.set_sandbox_mode(sandbox)?;

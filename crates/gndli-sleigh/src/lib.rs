@@ -38,6 +38,9 @@ pub mod model;
 pub mod overlay;
 pub mod registry;
 pub mod sla_v4;
+pub mod spec_autofetch;
+pub mod spec_catalog;
+mod spec_catalog_data;
 pub mod spec_fetch;
 pub mod spec_model;
 mod wazabin;
@@ -72,6 +75,17 @@ pub use model::{
 pub use overlay::{CallFixup, CallOtherFixup, ExecutionFidelity, OverlayEntry, SystemOverlaySpec};
 pub use registry::{LanguageRegistry, RegistryLoadOptions, infer_arch_id};
 pub use sla_v4::RootLutOffsets;
+pub use spec_autofetch::{
+    DEFAULT_FETCH_TIMEOUT_SECS, DEFAULT_SPEC_BASE_URL, ENV_NO_AUTO_FETCH, ENV_OFFLINE,
+    ENV_SPEC_BASE_URL, MAX_REMOTE_FILE_BYTES, RemoteAllFetchReport, RemoteFamilyFetchReport,
+    RemoteFetchError, RemoteFetchOptions, default_remote_specs_dir, fetch_all_remote_families,
+    fetch_all_remote_families_with_options, fetch_remote_family, fetch_remote_family_with_options,
+    is_spec_auto_fetch_disabled, is_spec_fetch_offline,
+};
+pub use spec_catalog::{
+    CATALOG_FAMILY_COUNT, CATALOG_FILE_COUNT, GHIDRA_CATALOG_RELEASE, RemoteProcessorFamily,
+    RemoteSpecFile, list_remote_families, resolve_family_for_lang_or_arch,
+};
 pub use spec_fetch::{
     DEFAULT_SPEC_MAX_DEPTH, DEFAULT_SPEC_MAX_FILE_BYTES, DEFAULT_SPEC_MAX_FILES,
     DEFAULT_SPEC_MAX_TOTAL_BYTES, SPEC_MANIFEST_VERSION, SPEC_TREE_HASH_DOMAIN, SpecBundleFormat,

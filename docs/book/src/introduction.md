@@ -24,7 +24,9 @@ Default builds embed 13 common processor specifications from Ghidra `12.2` (`Apa
 | RISC-V | `rv32gc`, `rv64gc` |
 | MIPS | `mips32` (LE/BE), `mips64` (LE/BE) |
 
-Installing a local `Ghidra/Processors` tree unlocks all 137+ SLEIGH processor specifications (PowerPC, LoongArch, Tricore, Xtensa, SuperH, AVR, 68k, SPARC, eBPF, and more); see [Getting Started](getting-started.md).
+The remaining 124+ Ghidra `12.2` architectures (PowerPC, LoongArch, Tricore, Xtensa, SuperH, AVR, 68k, SPARC, eBPF, MSP430, PIC, 8051, and more) auto-download on demand when you open a matching binary. Each specification file is verified in memory against a compiled-in BLAKE3 digest, saved atomically into `$XDG_DATA_HOME/gndli/specs` (or `$HOME/.local/share/gndli/specs`), and compiled in pure Rust from `.slaspec` on the fly.
+
+You can also pre-fetch specs ahead of time with `gndli spec fetch --remote <family|all>` (or point `GONDELI_SPEC_BASE_URL` at an internal HTTPS mirror, or install a local `Ghidra/Processors` tree via `gndli spec install` / `GONDELI_SLEIGH_DIR`). Automatic downloads are disabled under `--secure` / `--secure-os`, when an explicit `--sleigh-dir` or `GONDELI_SLEIGH_DIR` is supplied, and when `GONDELI_OFFLINE=1` or `GONDELI_NO_AUTO_FETCH=1` is set; see [Getting Started](getting-started.md).
 
 ## Where to Go Next
 

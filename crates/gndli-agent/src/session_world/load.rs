@@ -162,48 +162,104 @@ fn load_world_isa_by_id(
         }
     }
 
-    let resolved_dir = sleigh_dir
+    let explicit_dir = sleigh_dir
+        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .or_else(|| env::var_os("GONDELI_SLEIGH_DIR").map(PathBuf::from))
-        .or_else(|| env::var_os("GONDELI_GHIDRA_SLA_DIR").map(PathBuf::from))
-        .ok_or_else(|| {
-            AgentError::NoIsaLoaded(format!(
-                "cannot resolve world ISA `{lang_id}`: pass --isa-dir / sleigh_dir or set GONDELI_GHIDRA_SLA_DIR"
-            ))
-        })?;
-    if sandbox.is_secure() && fs::symlink_metadata(&resolved_dir).is_ok() {
-        sandbox.check_regular_dir(&resolved_dir)?;
-    }
-    if !resolved_dir.is_dir() {
-        return Err(AgentError::NoIsaLoaded(format!(
-            "ISA/SLEIGH directory does not exist: {}",
-            resolved_dir.display()
-        )));
-    }
+        .or_else(|| {
+            env::var_os("GONDELI_SLEIGH_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            env::var_os("GONDELI_GHIDRA_SLA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+    let write_target = cache_dir
+        .filter(|_| !sandbox.is_secure())
+        .map(|cdir| cdir.join(format!("{safe}.gisa")))
+        .filter(|target| !target.exists());
 
-    let compiled = {
-        let _guard = SLEIGH_COMPILE_LOCK
-            .lock()
-            .map_err(|err| AgentError::LockPoisoned(err.to_string()))?;
-        let mut reg = LanguageRegistry::new();
-        let _count = reg.scan_processors_dir(&resolved_dir)?;
-        let isa = reg
-            .load_language(lang_id, None)
-            .map_err(AgentError::Sleigh)?
-            .with_hot_isa(true);
-        if let Some(cdir) = cache_dir
-            && !sandbox.is_secure()
-        {
-            let target = cdir.join(format!("{safe}.gisa"));
-            if !target.exists()
+    if let Some(resolved_dir) = explicit_dir {
+        if sandbox.is_secure() && fs::symlink_metadata(&resolved_dir).is_ok() {
+            sandbox.check_regular_dir(&resolved_dir)?;
+        }
+        if !resolved_dir.is_dir() {
+            return Err(AgentError::NoIsaLoaded(format!(
+                "ISA/SLEIGH directory does not exist: {}",
+                resolved_dir.display()
+            )));
+        }
+        let compiled = {
+            let _guard = SLEIGH_COMPILE_LOCK
+                .lock()
+                .map_err(|err| AgentError::LockPoisoned(err.to_string()))?;
+            let mut reg = LanguageRegistry::new();
+            let _count = reg.scan_processors_dir(&resolved_dir)?;
+            let isa = reg
+                .load_language(lang_id, None)
+                .map_err(AgentError::Sleigh)?
+                .with_hot_isa(true);
+            if let Some(ref target) = write_target
                 && let Ok(encoded) = isa.to_bytes()
             {
-                let _saved = crate::session_gate::write_gisa_atomic_no_symlink(&target, &encoded);
+                let _saved = crate::session_gate::write_gisa_atomic_no_symlink(target, &encoded);
             }
+            isa
+        };
+        return Ok(Arc::new(compiled));
+    }
+
+    if !sandbox.is_secure()
+        && let Some(xdg_dir) = crate::session::discover_xdg_specs_dir()
+        && let Some(compiled) =
+            crate::session::try_load_language_from_dir(&xdg_dir, lang_id, None, None)?
+    {
+        if let Some(ref target) = write_target
+            && let Ok(encoded) = compiled.to_bytes()
+        {
+            let _saved = crate::session_gate::write_gisa_atomic_no_symlink(target, &encoded);
         }
-        isa
-    };
-    Ok(Arc::new(compiled))
+        return Ok(Arc::new(compiled));
+    }
+
+    if crate::session::bundled_has_language(lang_id) {
+        return crate::session::load_bundled_isa(lang_id, None);
+    }
+
+    match crate::session::resolve_or_autofetch_xdg_specs_for_lang(lang_id, sandbox) {
+        Ok(Some(xdg_dir)) => {
+            if let Some(compiled) =
+                crate::session::try_load_language_from_dir(&xdg_dir, lang_id, None, None)?
+            {
+                if let Some(ref target) = write_target
+                    && let Ok(encoded) = compiled.to_bytes()
+                {
+                    let _saved =
+                        crate::session_gate::write_gisa_atomic_no_symlink(target, &encoded);
+                }
+                return Ok(Arc::new(compiled));
+            }
+            Err(AgentError::Sleigh(
+                gndli_sleigh::SleighError::UnknownLanguage(lang_id.to_string()),
+            ))
+        }
+        Ok(None) => {
+            let reason = if sandbox.is_secure() {
+                "automatic spec download is disabled in --secure mode; "
+            } else if gndli_sleigh::is_spec_auto_fetch_disabled() {
+                "automatic spec download is disabled (GONDELI_OFFLINE / GONDELI_NO_AUTO_FETCH); "
+            } else {
+                ""
+            };
+            Err(AgentError::NoIsaLoaded(format!(
+                "cannot resolve world ISA `{lang_id}`: {reason}pass --isa-dir / sleigh_dir or set GONDELI_GHIDRA_SLA_DIR"
+            )))
+        }
+        Err(detail) => Err(AgentError::NoIsaLoaded(format!(
+            "cannot resolve world ISA `{lang_id}` ({detail}): pass --isa-dir / sleigh_dir or set GONDELI_GHIDRA_SLA_DIR"
+        ))),
+    }
 }
 
 pub(super) fn check_world_spec_sandbox(

@@ -42,6 +42,8 @@ pub use loader::{
 pub(crate) use loader::{
     load_isa_into_cache, load_isa_into_cache_opts, read_regular_file_bounded_checked,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use loader::{resolve_or_autofetch_xdg_specs_for_lang, try_load_language_from_dir};
 
 use crate::agents::{ClaimGuard, WavefrontScheduler};
 use crate::codec::format_hex_addr;
@@ -362,7 +364,7 @@ impl SessionInner {
         Ok(isa)
     }
 
-    pub(crate) fn resolved_sleigh_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn explicit_sleigh_dir(&self) -> Option<PathBuf> {
         self.sleigh_dir
             .clone()
             .filter(|p| !p.as_os_str().is_empty())
@@ -376,13 +378,24 @@ impl SessionInner {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })
-            .or_else(|| {
-                if self.sandbox_mode.is_secure() {
-                    None
-                } else {
-                    discover_xdg_specs_dir()
-                }
-            })
+    }
+
+    pub(crate) fn resolved_sleigh_dir(&self) -> Option<PathBuf> {
+        self.explicit_sleigh_dir().or_else(|| {
+            if self.sandbox_mode.is_secure() {
+                None
+            } else {
+                discover_xdg_specs_dir()
+            }
+        })
+    }
+
+    pub(crate) fn can_auto_fetch_language(&self, lang_id: &str) -> bool {
+        !self.sandbox_mode.is_secure()
+            && self.explicit_sleigh_dir().is_none()
+            && !gndli_sleigh::is_spec_auto_fetch_disabled()
+            && default_xdg_specs_dir().is_some()
+            && gndli_sleigh::resolve_family_for_lang_or_arch(lang_id).is_some()
     }
 
     pub(crate) fn lift_at(&mut self, entry: Address) -> Result<Arc<LiftedFunction>, AgentError> {
@@ -732,6 +745,7 @@ impl ProjectSession {
                         sel.compiler_id.as_deref().unwrap_or("default")
                     );
                     bundled_has_language(&sel.language_id)
+                        || inner.can_auto_fetch_language(&sel.language_id)
                         || inner.isa_cache.contains_key(&key)
                         || (sel.compiler_id.is_some()
                             && inner

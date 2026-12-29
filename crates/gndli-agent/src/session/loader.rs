@@ -2,9 +2,12 @@
 //! zero-I/O bundled Tier-1 SLEIGH spec fallback (feature `bundled-specs`).
 //!
 //! ISA source precedence: explicit `sleigh_dir`, then `GONDELI_SLEIGH_DIR` /
-//! `GONDELI_GHIDRA_SLA_DIR`, then (outside `--secure`) `$XDG_DATA_HOME/gndli/specs`, and finally
-//! the compiled-in `gndli-specs` Tier-1 bundle decoded straight from read-only memory (allowed
-//! even under `--secure`, since it touches no host filesystem state).
+//! `GONDELI_GHIDRA_SLA_DIR`, then (outside `--secure`) an existing match in
+//! `$XDG_DATA_HOME/gndli/specs`, then the compiled-in `gndli-specs` Tier-1 bundle decoded
+//! straight from read-only memory (allowed even under `--secure`, since it touches no host
+//! filesystem state), and finally (outside `--secure`, when no explicit `sleigh_dir` / env var
+//! is set and `GONDELI_OFFLINE` / `GONDELI_NO_AUTO_FETCH` are unset) a BLAKE3-verified on-demand
+//! download of the matching Ghidra `12.2` processor family into `$XDG_DATA_HOME/gndli/specs`.
 
 #[cfg(feature = "bundled-specs")]
 use std::collections::BTreeMap;
@@ -309,9 +312,118 @@ pub fn load_bundled_isa(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn try_load_language_from_dir(
+    dir: &Path,
+    lang_id: &str,
+    default_cc: Option<&str>,
+    write_target: Option<&Path>,
+) -> Result<Option<CompiledIsa>, AgentError> {
+    let _guard = SLEIGH_COMPILE_LOCK
+        .lock()
+        .map_err(|err| AgentError::LockPoisoned(err.to_string()))?;
+    let mut reg = LanguageRegistry::new();
+    let _count = reg.scan_processors_dir(dir)?;
+    if reg.get(lang_id).is_none() {
+        return Ok(None);
+    }
+    let isa = match reg.load_language(lang_id, default_cc) {
+        Ok(isa) => isa,
+        Err(_first) => reg.load_language(lang_id, None)?,
+    }
+    .with_hot_isa(true);
+    if let Some(target) = write_target {
+        let encoded = isa.to_bytes()?;
+        crate::session_gate::write_gisa_atomic_no_symlink(target, &encoded)?;
+    }
+    Ok(Some(isa))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_language_required_from_dir(
+    dir: &Path,
+    lang_id: &str,
+    default_cc: Option<&str>,
+    write_target: Option<&Path>,
+) -> Result<CompiledIsa, AgentError> {
+    match try_load_language_from_dir(dir, lang_id, default_cc, write_target)? {
+        Some(isa) => Ok(isa),
+        None => Err(AgentError::Sleigh(
+            gndli_sleigh::SleighError::UnknownLanguage(lang_id.to_string()),
+        )),
+    }
+}
+
+/// Check an existing XDG specs directory for `lang_id` and, if absent and permitted by `sandbox`
+/// and environment policy (`GONDELI_OFFLINE` / `GONDELI_NO_AUTO_FETCH`), download and verify the
+/// matching Ghidra `12.2` processor family into the default XDG specs directory.
+///
+/// Returns `Ok(Some(xdg_dir))` when `lang_id` is available in `xdg_dir`, `Ok(None)` when
+/// auto-fetching is disallowed or the language is not in the remote catalog, and `Err(msg)` if a
+/// permitted download or verification failed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_or_autofetch_xdg_specs_for_lang(
+    lang_id: &str,
+    sandbox: SandboxMode,
+) -> Result<Option<PathBuf>, String> {
+    if sandbox.is_secure() {
+        return Ok(None);
+    }
+    if let Some(xdg_dir) = discover_xdg_specs_dir() {
+        let mut reg = LanguageRegistry::new();
+        if reg.scan_processors_dir(&xdg_dir).is_ok() && reg.get(lang_id).is_some() {
+            return Ok(Some(xdg_dir));
+        }
+    }
+    if gndli_sleigh::is_spec_auto_fetch_disabled() {
+        return Ok(None);
+    }
+    let Some(family) = gndli_sleigh::resolve_family_for_lang_or_arch(lang_id) else {
+        return Ok(None);
+    };
+    let Some(dest_dir) = default_xdg_specs_dir() else {
+        return Ok(None);
+    };
+    let opts = gndli_sleigh::RemoteFetchOptions {
+        base_url: None,
+        sandbox_secure: sandbox.is_secure(),
+        is_auto_fetch: true,
+        offline: false,
+    };
+    match gndli_sleigh::fetch_remote_family_with_options(lang_id, &dest_dir, &opts) {
+        Ok(_report) => Ok(Some(dest_dir)),
+        Err(err) => Err(format!("auto-fetch of `{}` failed: {err}", family.family)),
+    }
+}
+
+/// Build an explanatory [`AgentError::NoIsaLoaded`] when `lang_id` could not be resolved.
+pub(crate) fn missing_unbundled_isa_error(
+    lang_id: &str,
+    sandbox: SandboxMode,
+    detail: Option<&str>,
+) -> AgentError {
+    if let Some(msg) = detail {
+        return AgentError::NoIsaLoaded(format!(
+            "cannot resolve `{lang_id}` ({msg}); set `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or supply a cached `.gisa`"
+        ));
+    }
+    if sandbox.is_secure() {
+        return AgentError::NoIsaLoaded(format!(
+            "cannot resolve `{lang_id}`: automatic spec download is disabled in --secure mode; set `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or supply a cached `.gisa`"
+        ));
+    }
+    if gndli_sleigh::is_spec_auto_fetch_disabled() {
+        return AgentError::NoIsaLoaded(format!(
+            "cannot resolve `{lang_id}`: automatic spec download is disabled (GONDELI_OFFLINE / GONDELI_NO_AUTO_FETCH); set `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or supply a cached `.gisa`"
+        ));
+    }
+    AgentError::NoIsaLoaded(format!(
+        "cannot resolve `{lang_id}`: set `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or supply a cached `.gisa`"
+    ))
+}
 /// Load a [`CompiledIsa`] for `(arch, endian)` from in-memory cache, `.gisa` cache directory,
-/// `sleigh_dir` / `$GONDELI_SLEIGH_DIR` (serialized under `SLEIGH_COMPILE_LOCK`), or the
-/// compiled-in Tier-1 bundle when no SLEIGH directory resolves.
+/// explicit `sleigh_dir` / `$GONDELI_SLEIGH_DIR`, existing `$XDG_DATA_HOME/gndli/specs`, the
+/// compiled-in Tier-1 bundle, or (when permitted) an on-demand BLAKE3-verified remote fetch.
 pub(crate) fn load_isa_into_cache(
     inner: &mut SessionInner,
     arch: ArchId,
@@ -441,56 +553,83 @@ pub(crate) fn load_isa_into_cache_opts(
         }
     }
 
-    let Some(sleigh_dir) = inner.resolved_sleigh_dir() else {
-        if !bundled_has_language(&lang_id) {
+    if let Some(sleigh_dir) = inner.explicit_sleigh_dir() {
+        if sandbox.is_secure() && fs::symlink_metadata(&sleigh_dir).is_ok() {
+            sandbox.check_regular_dir(&sleigh_dir)?;
+        }
+        if !sleigh_dir.is_dir() {
             return Err(AgentError::NoIsaLoaded(format!(
-                "cannot resolve `{lang_id}`: set `sleigh_dir`, `GONDELI_SLEIGH_DIR`, or supply a cached `.gisa`"
+                "SLEIGH directory does not exist: {}",
+                sleigh_dir.display()
             )));
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _unused = (&sleigh_dir, default_cc, write_target, &lang_id);
+            return Err(AgentError::Unsupported(
+                "on-demand SLEIGH directory scanning is unsupported on wasm32; pass a precompiled .gisa"
+                    .to_string(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let compiled = load_language_required_from_dir(
+                &sleigh_dir,
+                &lang_id,
+                default_cc.as_deref(),
+                write_target.as_deref(),
+            )?;
+            let arc = Arc::new(compiled);
+            let _prev = inner.isa_cache.insert(cache_key, Arc::clone(&arc));
+            return Ok(arc);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if !sandbox.is_secure()
+        && let Some(xdg_dir) = discover_xdg_specs_dir()
+        && let Some(compiled) = try_load_language_from_dir(
+            &xdg_dir,
+            &lang_id,
+            default_cc.as_deref(),
+            write_target.as_deref(),
+        )?
+    {
+        let arc = Arc::new(compiled);
+        let _prev = inner.isa_cache.insert(cache_key, Arc::clone(&arc));
+        return Ok(arc);
+    }
+
+    if bundled_has_language(&lang_id) {
         let arc = load_bundled_isa(&lang_id, default_cc.as_deref())?;
         let _prev = inner.isa_cache.insert(cache_key, Arc::clone(&arc));
         return Ok(arc);
-    };
-    if sandbox.is_secure() && fs::symlink_metadata(&sleigh_dir).is_ok() {
-        sandbox.check_regular_dir(&sleigh_dir)?;
-    }
-    if !sleigh_dir.is_dir() {
-        return Err(AgentError::NoIsaLoaded(format!(
-            "SLEIGH directory does not exist: {}",
-            sleigh_dir.display()
-        )));
     }
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _unused = (&sleigh_dir, default_cc, write_target, &lang_id);
-        Err(AgentError::Unsupported(
-            "on-demand SLEIGH directory scanning is unsupported on wasm32; pass a precompiled .gisa"
-                .to_string(),
-        ))
-    }
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let compiled = {
-            let _guard = SLEIGH_COMPILE_LOCK
-                .lock()
-                .map_err(|err| AgentError::LockPoisoned(err.to_string()))?;
-            let mut reg = LanguageRegistry::new();
-            let _count = reg.scan_processors_dir(&sleigh_dir)?;
-            let isa = match reg.load_language(&lang_id, default_cc.as_deref()) {
-                Ok(isa) => isa,
-                Err(_first) => reg.load_language(&lang_id, None)?,
+    if allow_cache_write {
+        match resolve_or_autofetch_xdg_specs_for_lang(&lang_id, sandbox) {
+            Ok(Some(xdg_dir)) => {
+                let compiled = load_language_required_from_dir(
+                    &xdg_dir,
+                    &lang_id,
+                    default_cc.as_deref(),
+                    write_target.as_deref(),
+                )?;
+                let arc = Arc::new(compiled);
+                let _prev = inner.isa_cache.insert(cache_key, Arc::clone(&arc));
+                return Ok(arc);
             }
-            .with_hot_isa(true);
-            if let Some(ref target) = write_target {
-                let encoded = isa.to_bytes()?;
-                crate::session_gate::write_gisa_atomic_no_symlink(target, &encoded)?;
+            Ok(None) => {}
+            Err(detail) => {
+                return Err(missing_unbundled_isa_error(
+                    &lang_id,
+                    sandbox,
+                    Some(&detail),
+                ));
             }
-            isa
-        };
-
-        let arc = Arc::new(compiled);
-        let _prev = inner.isa_cache.insert(cache_key, Arc::clone(&arc));
-        Ok(arc)
+        }
     }
+
+    Err(missing_unbundled_isa_error(&lang_id, sandbox, None))
 }
