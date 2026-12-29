@@ -787,6 +787,11 @@ impl KmsanHook {
     pub fn uninit_bytes(&self) -> usize {
         self.uninit.len()
     }
+
+    /// Clear recorded violation reports (leaving tracked uninitialized shadow bytes intact).
+    pub fn clear_reports(&mut self) {
+        self.reports.clear();
+    }
 }
 
 /// Thread-safe [`CodeInjector`] adapter for attaching [`KmsanHook`] to a [`crate::Chip`].
@@ -1035,6 +1040,11 @@ impl CrossChipTsan {
     pub fn races(&self) -> &[DataRaceReport] {
         &self.races
     }
+
+    /// Clear recorded data races (leaving vector clocks and synchronization history intact).
+    pub fn clear_races(&mut self) {
+        self.races.clear();
+    }
 }
 
 /// Thread-safe [`CodeInjector`] adapter recording reads/writes for one `chip` in [`CrossChipTsan`].
@@ -1093,3 +1103,20 @@ impl CodeInjector for SharedCrossChipTsan {
         }
     }
 }
+
+/// Canonical runtime KASAN state attached inside [`SysSanitizerSuite`].
+// PUBLIC-SDK: kernel sanitizer state alias consumed by SysSanitizerSuite and CLI callers.
+pub type KasanState = KasanShadowCheck;
+
+/// Canonical runtime KMSAN state attached inside [`SysSanitizerSuite`].
+// PUBLIC-SDK: kernel sanitizer state alias consumed by SysSanitizerSuite and CLI callers.
+pub type KmsanState = KmsanHook;
+
+/// Canonical runtime KTSAN state attached inside [`SysSanitizerSuite`].
+// PUBLIC-SDK: kernel sanitizer state alias consumed by SysSanitizerSuite and CLI callers.
+pub type KtsanState = CrossChipTsan;
+
+pub use crate::kmemleak::{
+    DomainSwitchReport, KmemleakScanner, KtsanConfig, SysSanitizerConfig, SysSanitizerInjector,
+    SysSanitizerReport, SysSanitizerSuite,
+};

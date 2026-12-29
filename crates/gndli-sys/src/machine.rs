@@ -14,7 +14,11 @@ use crate::error::{SysError, SysExit};
 use crate::fidelity::{FidelityRecorder, FidelityReport};
 use crate::iommu::{SharedSmmu, SmmuV3};
 use crate::iommu_extra::SharedIommu;
+use crate::kmemleak::{
+    DomainSwitchReport, KmemleakReport, SysSanitizerConfig, SysSanitizerReport, SysSanitizerSuite,
+};
 use crate::machine_cluster::{ChipCluster, MachineRamBinding};
+use crate::smp::{DomainSlotKey, DomainSlotTable};
 use crate::time::{
     ChipId, DEFAULT_QUANTUM_PS, DeterminismMode, EventKind, SimTime, TimeDomainSnapshot,
     VirtualTimeDomain,
@@ -123,6 +127,8 @@ pub struct Machine {
     pub(crate) paused_chips: BTreeSet<ChipId>,
     pub(crate) paused: bool,
     pub(crate) taint_tracker: Option<Arc<Mutex<WorldTaintTracker>>>,
+    pub(crate) sanitizer_suite: Option<Arc<Mutex<SysSanitizerSuite>>>,
+    pub(crate) domain_slots: BTreeMap<ChipId, DomainSlotTable>,
     pub(crate) fidelity: FidelityRecorder,
     pub(crate) poisoned: bool,
     pub(crate) poison_reason: Option<String>,
@@ -173,6 +179,8 @@ impl Machine {
             paused_chips: BTreeSet::new(),
             paused: false,
             taint_tracker: None,
+            sanitizer_suite: None,
+            domain_slots: BTreeMap::new(),
             fidelity: FidelityRecorder::new(),
             poisoned: false,
             poison_reason: None,
@@ -316,6 +324,10 @@ impl Machine {
         if let Some(ref tracker) = self.taint_tracker {
             chip.set_taint_tracker(Some(Arc::clone(tracker)));
         }
+        if let Some(ref suite) = self.sanitizer_suite {
+            chip.attach_sanitizer_suite(Some(Arc::clone(suite)));
+        }
+        let _slots = self.domain_slots.entry(id).or_default();
         let _prev = self.chips.insert(id, chip);
         Ok(())
     }
@@ -438,6 +450,114 @@ impl Machine {
     #[must_use]
     pub const fn taint_tracker(&self) -> Option<&Arc<Mutex<WorldTaintTracker>>> {
         self.taint_tracker.as_ref()
+    }
+
+    /// Attach or detach a shared [`SysSanitizerSuite`], propagating it to every registered chip.
+    pub fn set_sanitizer_suite(&mut self, suite: Option<Arc<Mutex<SysSanitizerSuite>>>) {
+        for chip in self.chips.values_mut() {
+            chip.attach_sanitizer_suite(suite.clone());
+        }
+        self.sanitizer_suite = suite;
+    }
+
+    /// Construct, attach, and return a shared [`SysSanitizerSuite`] configured by `config`.
+    pub fn enable_sanitizers(
+        &mut self,
+        config: SysSanitizerConfig,
+    ) -> Arc<Mutex<SysSanitizerSuite>> {
+        let suite = SysSanitizerSuite::new(config).into_shared();
+        self.set_sanitizer_suite(Some(Arc::clone(&suite)));
+        suite
+    }
+
+    /// Borrow the attached [`SysSanitizerSuite`], if any.
+    #[must_use]
+    pub const fn sanitizer_suite(&self) -> Option<&Arc<Mutex<SysSanitizerSuite>>> {
+        self.sanitizer_suite.as_ref()
+    }
+
+    /// Capture a deterministic [`SysSanitizerReport`] from the attached suite, or `Ok(None)` when
+    /// no suite is attached.
+    pub fn sanitizer_report(&self) -> Result<Option<SysSanitizerReport>, SysError> {
+        let Some(ref suite) = self.sanitizer_suite else {
+            return Ok(None);
+        };
+        let guard = suite.lock().map_err(|_poisoned| {
+            SysError::InvalidConfig("SysSanitizerSuite mutex poisoned".to_string())
+        })?;
+        Ok(Some(guard.report()))
+    }
+
+    /// Run `kmemleak` from the attached [`SysSanitizerSuite`] on `chip_id`, recording the report
+    /// inside the suite. Returns `Ok(None)` when no suite or `kmemleak` scanner is enabled.
+    pub fn scan_kmemleak_chip(
+        &self,
+        chip_id: ChipId,
+        reg_roots: &[u64],
+    ) -> Result<Option<KmemleakReport>, SysError> {
+        let chip = self
+            .chips
+            .get(&chip_id)
+            .ok_or(SysError::UnknownChip(chip_id))?;
+        let Some(ref suite) = self.sanitizer_suite else {
+            return Ok(None);
+        };
+        chip.scan_kmemleak_suite(suite, reg_roots)
+    }
+
+    /// Run `kmemleak` across every registered chip (in ascending [`ChipId`] order) using the
+    /// attached [`SysSanitizerSuite`].
+    pub fn scan_kmemleak_all(&self) -> Result<BTreeMap<ChipId, KmemleakReport>, SysError> {
+        let Some(ref suite) = self.sanitizer_suite else {
+            return Ok(BTreeMap::new());
+        };
+        let mut reports = BTreeMap::new();
+        for (&id, chip) in &self.chips {
+            if let Some(report) = chip.scan_kmemleak_suite(suite, &[])? {
+                let _prev = reports.insert(id, report);
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Switch `chip_id`'s active `SoftMmu` TLB bank via its per-chip [`DomainSlotTable`], avoiding
+    /// a full `SoftMmu` flush on resident hits.
+    pub fn switch_chip_domain(
+        &mut self,
+        chip_id: ChipId,
+        key: DomainSlotKey,
+    ) -> Result<DomainSwitchReport, SysError> {
+        let chip = self
+            .chips
+            .get_mut(&chip_id)
+            .ok_or(SysError::UnknownChip(chip_id))?;
+        let slots = self.domain_slots.entry(chip_id).or_default();
+        chip.switch_domain_slot(slots, key)
+    }
+
+    /// Evict all resident entries for `vmid` on `chip_id`, flushing `SoftMmu` TLBs if any matched.
+    pub fn invalidate_chip_domain_vmid(
+        &mut self,
+        chip_id: ChipId,
+        vmid: u16,
+    ) -> Result<usize, SysError> {
+        let chip = self
+            .chips
+            .get_mut(&chip_id)
+            .ok_or(SysError::UnknownChip(chip_id))?;
+        let slots = self.domain_slots.entry(chip_id).or_default();
+        chip.invalidate_domain_vmid(slots, vmid)
+    }
+
+    /// Borrow the [`DomainSlotTable`] owned for `chip_id`, if registered.
+    #[must_use]
+    pub fn domain_slots(&self, chip_id: ChipId) -> Option<&DomainSlotTable> {
+        self.domain_slots.get(&chip_id)
+    }
+
+    /// Mutably borrow the [`DomainSlotTable`] owned for `chip_id`, if registered.
+    pub fn domain_slots_mut(&mut self, chip_id: ChipId) -> Option<&mut DomainSlotTable> {
+        self.domain_slots.get_mut(&chip_id)
     }
 
     /// Pause the entire machine (without clearing per-chip pause bits).
@@ -781,6 +901,9 @@ impl Machine {
                 let _smc = chip.sync_shared_ram_smc()?;
                 let _guarded_wps = chip.sync_guarded_ext_watchpoints()?;
             }
+            for slots in self.domain_slots.values_mut() {
+                slots.flush_all();
+            }
             let _carveouts = self.sync_firewall_ram_carveouts()?;
             self.paused = snap.paused;
             self.paused_chips = snap.paused_chips.clone();
@@ -808,6 +931,9 @@ impl Machine {
         self.time = fresh;
         for chip in self.chips.values_mut() {
             chip.reset()?;
+        }
+        for slots in self.domain_slots.values_mut() {
+            slots.flush_all();
         }
         for smmu in self.smmus.values_mut() {
             Peripheral::reset(smmu)?;

@@ -1,4 +1,6 @@
-//! Clean-room `KMEMLEAK` conservative pointer scanner and kernel symbol 4-byte magic detector.
+//! Clean-room `KMEMLEAK` conservative pointer scanner, kernel symbol 4-byte magic detector,
+//! attachable [`SysSanitizerSuite`] runtime observability, and [`crate::DomainSlotTable`] fast
+//! domain-switching helpers on [`Chip`].
 //!
 //! Strictly `#![forbid(unsafe_code)]`, `wasm32`-clean, deterministic (`BTreeMap` at boundaries,
 //! `FastSet` on internal scan worklists), and bounded against oversized scans.
@@ -6,12 +8,25 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
-use gndli_core::{Address, AddressSpaceId, Endianness, FastMap, FastSet};
-use gndli_emu::SoftMmu;
+use gndli_core::{Address, AddressSpaceId, Endianness, FastMap, FastSet, MmuMode, NB_MMU_MODES};
+use gndli_emu::{CodeInjector, CpuState, SoftMmu};
+use gndli_sleigh::DecodedInst;
 use serde::{Deserialize, Serialize};
 
+use crate::chip::Chip;
+use crate::error::SysError;
+use crate::smp::{DomainSlotKey, DomainSlotTable, DomainSwitchOutcome};
+use crate::sys_sanitizers::{
+    DEFAULT_MAX_SANITIZER_REPORTS, DataRaceReport, KasanConfig, KasanState, KasanViolation,
+    KmsanState, KmsanViolation, KtsanState,
+};
+use crate::time::ChipId;
+
 const DEFAULT_PTR_BYTES: u8 = 8;
+const KTSAN_EVENT_MULTIPLIER: usize = 8;
+const MIN_KTSAN_ACCESS_SIZE: u32 = 1;
 const SCAN_PAGE_SIZE: u64 = 4096;
 const SCAN_PAGE_MASK: u64 = SCAN_PAGE_SIZE - 1;
 
@@ -418,4 +433,454 @@ pub fn lookup_kernel_symbol(syms: &[KernelSymbol], addr: u64) -> Option<(&Kernel
     let idx = syms.partition_point(|s| s.addr <= addr).checked_sub(1)?;
     let sym = &syms[idx];
     Some((sym, addr.saturating_sub(sym.addr)))
+}
+
+/// Canonical conservative `kmemleak` scanner attached inside [`SysSanitizerSuite`].
+// PUBLIC-SDK: kmemleak scanner alias consumed by SysSanitizerSuite and CLI callers.
+pub type KmemleakScanner = KmemleakTracker;
+
+/// Watch-range and buffer configuration for runtime KTSAN tracking inside [`SysSanitizerSuite`].
+// PUBLIC-SDK: KTSAN configuration struct for SysSanitizerConfig.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtsanConfig {
+    /// Inclusive start address monitored for cross-chip data races.
+    pub watch_start: u64,
+    /// Exclusive end address monitored for cross-chip data races.
+    pub watch_end: u64,
+    /// Maximum raw access events retained by [`KtsanState`].
+    pub max_events: usize,
+    /// Maximum detected race reports retained by [`KtsanState`].
+    pub max_races: usize,
+}
+
+impl Default for KtsanConfig {
+    fn default() -> Self {
+        Self {
+            watch_start: 0,
+            watch_end: u64::MAX,
+            max_events: DEFAULT_MAX_SANITIZER_REPORTS * KTSAN_EVENT_MULTIPLIER,
+            max_races: DEFAULT_MAX_SANITIZER_REPORTS,
+        }
+    }
+}
+
+/// Feature toggles and parameters for constructing a [`SysSanitizerSuite`].
+// PUBLIC-SDK: typed runtime sanitizer configuration for Chip, Machine, and `gndli sys`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysSanitizerConfig {
+    /// Optional KASAN shadow-byte checker configuration.
+    pub kasan: Option<KasanConfig>,
+    /// Optional KMSAN uninitialized-read report cap (enables KMSAN when `Some`).
+    pub kmsan_max_reports: Option<usize>,
+    /// Optional KTSAN cross-chip data-race detector configuration.
+    pub ktsan: Option<KtsanConfig>,
+    /// Optional `kmemleak` pointer width in bytes (`4` or `8`; enables scanner when `Some`).
+    pub kmemleak_ptr_bytes: Option<u8>,
+}
+
+impl SysSanitizerConfig {
+    /// Construct a configuration from boolean CLI toggles using default detector parameters.
+    #[must_use]
+    pub fn from_flags(kasan: bool, kmsan: bool, ktsan: bool, kmemleak: bool) -> Self {
+        Self {
+            kasan: kasan.then(KasanConfig::default),
+            kmsan_max_reports: kmsan.then_some(DEFAULT_MAX_SANITIZER_REPORTS),
+            ktsan: ktsan.then(KtsanConfig::default),
+            kmemleak_ptr_bytes: kmemleak.then_some(DEFAULT_PTR_BYTES),
+        }
+    }
+
+    /// Return `true` when at least one runtime detector or `kmemleak` scanner is enabled.
+    #[must_use]
+    pub const fn any_enabled(&self) -> bool {
+        self.kasan.is_some()
+            || self.kmsan_max_reports.is_some()
+            || self.ktsan.is_some()
+            || self.kmemleak_ptr_bytes.is_some()
+    }
+}
+
+/// Deterministic summary snapshot of findings recorded by [`SysSanitizerSuite`].
+// PUBLIC-SDK: typed sanitizer report returned by Machine::sanitizer_report and SysSanitizerSuite.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysSanitizerReport {
+    /// Whether `KASAN` is enabled.
+    pub kasan_enabled: bool,
+    /// Whether `KMSAN` is enabled.
+    pub kmsan_enabled: bool,
+    /// Whether `KTSAN` is enabled.
+    pub ktsan_enabled: bool,
+    /// Whether `kmemleak` is enabled.
+    pub kmemleak_enabled: bool,
+    /// Recorded `KASAN` violations.
+    pub kasan_violations: Vec<KasanViolation>,
+    /// Recorded `KMSAN` uninitialized-read violations.
+    pub kmsan_violations: Vec<KmsanViolation>,
+    /// Recorded `KTSAN` cross-chip data races.
+    pub ktsan_races: Vec<DataRaceReport>,
+    /// Most recent `kmemleak` scan reports keyed by [`ChipId`].
+    pub kmemleak_reports: BTreeMap<ChipId, KmemleakReport>,
+    /// Total guest RAM reads observed through attached [`SysSanitizerInjector`] hooks.
+    pub observed_reads: u64,
+    /// Total guest RAM writes observed through attached [`SysSanitizerInjector`] hooks.
+    pub observed_writes: u64,
+}
+
+impl SysSanitizerReport {
+    /// Return the total count of findings across KASAN, KMSAN, KTSAN, and `kmemleak`.
+    #[must_use]
+    pub fn total_findings(&self) -> usize {
+        let leaks: usize = self
+            .kmemleak_reports
+            .values()
+            .map(|report| report.leaks.len())
+            .sum();
+        self.kasan_violations
+            .len()
+            .saturating_add(self.kmsan_violations.len())
+            .saturating_add(self.ktsan_races.len())
+            .saturating_add(leaks)
+    }
+}
+
+/// Unified optional runtime kernel sanitizer suite attachable to [`Chip`] or [`crate::Machine`].
+// PUBLIC-SDK: attachable kernel sanitizer suite unifying KASAN, KMSAN, KTSAN, and kmemleak.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysSanitizerSuite {
+    /// Optional KASAN shadow-byte checker.
+    pub kasan: Option<KasanState>,
+    /// Optional KMSAN byte-level uninitialized-memory tracker.
+    pub kmsan: Option<KmsanState>,
+    /// Optional cross-chip KTSAN vector-clock race detector.
+    pub ktsan: Option<KtsanState>,
+    /// Optional conservative `kmemleak` pointer scanner.
+    pub kmemleak: Option<KmemleakScanner>,
+    ktsan_watch_start: u64,
+    ktsan_watch_end: u64,
+    kmemleak_reports: BTreeMap<ChipId, KmemleakReport>,
+    observed_reads: u64,
+    observed_writes: u64,
+}
+
+impl SysSanitizerSuite {
+    /// Build a [`SysSanitizerSuite`] from `config`.
+    #[must_use]
+    pub fn new(config: SysSanitizerConfig) -> Self {
+        let ktsan_cfg = config.ktsan;
+        Self {
+            kasan: config.kasan.map(KasanState::new),
+            kmsan: config.kmsan_max_reports.map(KmsanState::new),
+            ktsan: ktsan_cfg.map(|cfg| KtsanState::new(cfg.max_events, cfg.max_races)),
+            kmemleak: config.kmemleak_ptr_bytes.map(KmemleakScanner::new),
+            ktsan_watch_start: ktsan_cfg.map_or(0, |cfg| cfg.watch_start),
+            ktsan_watch_end: ktsan_cfg.map_or(u64::MAX, |cfg| cfg.watch_end),
+            kmemleak_reports: BTreeMap::new(),
+            observed_reads: 0,
+            observed_writes: 0,
+        }
+    }
+
+    /// Build a [`SysSanitizerSuite`] directly from boolean CLI flags using default settings.
+    #[must_use]
+    pub fn from_flags(kasan: bool, kmsan: bool, ktsan: bool, kmemleak: bool) -> Self {
+        Self::new(SysSanitizerConfig::from_flags(
+            kasan, kmsan, ktsan, kmemleak,
+        ))
+    }
+
+    /// Wrap this suite in an `Arc<Mutex<...>>` ready for sharing across chips and [`crate::Machine`].
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(self))
+    }
+
+    /// Return `true` when at least one per-access detector (`KASAN`, `KMSAN`, or `KTSAN`) is active.
+    #[must_use]
+    pub const fn has_active_hooks(&self) -> bool {
+        self.kasan.is_some() || self.kmsan.is_some() || self.ktsan.is_some()
+    }
+
+    /// Restrict live KTSAN access recording to `[start, end)`.
+    pub const fn set_ktsan_watch_range(&mut self, start: u64, end: u64) {
+        self.ktsan_watch_start = start;
+        self.ktsan_watch_end = end;
+    }
+
+    const fn ktsan_covers(&self, addr: u64, size: u32) -> bool {
+        if self.ktsan_watch_start >= self.ktsan_watch_end {
+            return false;
+        }
+        let span = if size < MIN_KTSAN_ACCESS_SIZE {
+            MIN_KTSAN_ACCESS_SIZE
+        } else {
+            size
+        };
+        let end_incl = addr.saturating_add((span - 1) as u64);
+        addr < self.ktsan_watch_end && end_incl >= self.ktsan_watch_start
+    }
+
+    /// Feed a guest memory read at `(chip, pc, addr, size)` into all enabled detectors.
+    pub fn record_read(&mut self, chip: ChipId, pc: u64, addr: u64, size: u32, is_atomic: bool) {
+        self.observed_reads = self.observed_reads.saturating_add(1);
+        if let Some(kasan) = self.kasan.as_mut() {
+            let _violation = kasan.check_local(pc, addr, size, false);
+        }
+        if let Some(kmsan) = self.kmsan.as_mut() {
+            let _violation = kmsan.check_read(pc, addr, size);
+        }
+        if self.ktsan_covers(addr, size)
+            && let Some(ktsan) = self.ktsan.as_mut()
+        {
+            let _race = ktsan.record_access(chip, pc, addr, size, false, is_atomic);
+        }
+    }
+
+    /// Feed a guest memory write at `(chip, pc, addr, size)` into all enabled detectors.
+    pub fn record_write(&mut self, chip: ChipId, pc: u64, addr: u64, size: u32, is_atomic: bool) {
+        self.observed_writes = self.observed_writes.saturating_add(1);
+        if let Some(kasan) = self.kasan.as_mut() {
+            let _violation = kasan.check_local(pc, addr, size, true);
+        }
+        if let Some(kmsan) = self.kmsan.as_mut() {
+            kmsan.mark_init(addr, u64::from(size));
+        }
+        if self.ktsan_covers(addr, size)
+            && let Some(ktsan) = self.ktsan.as_mut()
+        {
+            let _race = ktsan.record_access(chip, pc, addr, size, true, is_atomic);
+        }
+    }
+
+    /// Run `kmemleak` against `chip` (translating through `chip`'s live MMU when paging is active),
+    /// cache the resulting [`KmemleakReport`] under `chip.id()`, and return it.
+    ///
+    /// Returns `None` if `self.kmemleak` is disabled.
+    pub fn scan_chip(&mut self, chip: &Chip, reg_roots: &[u64]) -> Option<KmemleakReport> {
+        let scanner = self.kmemleak.as_ref()?;
+        let report = chip.scan_kmemleak_virtual(scanner, reg_roots);
+        let _prev = self.kmemleak_reports.insert(chip.id(), report.clone());
+        Some(report)
+    }
+
+    /// Store an externally computed [`KmemleakReport`] for `chip_id`.
+    pub fn record_kmemleak_report(&mut self, chip_id: ChipId, report: KmemleakReport) {
+        let _prev = self.kmemleak_reports.insert(chip_id, report);
+    }
+
+    /// Produce a deterministic [`SysSanitizerReport`] snapshot of all recorded findings.
+    #[must_use]
+    pub fn report(&self) -> SysSanitizerReport {
+        SysSanitizerReport {
+            kasan_enabled: self.kasan.is_some(),
+            kmsan_enabled: self.kmsan.is_some(),
+            ktsan_enabled: self.ktsan.is_some(),
+            kmemleak_enabled: self.kmemleak.is_some(),
+            kasan_violations: self
+                .kasan
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.reports().to_vec()),
+            kmsan_violations: self
+                .kmsan
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.reports().to_vec()),
+            ktsan_races: self
+                .ktsan
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.races().to_vec()),
+            kmemleak_reports: self.kmemleak_reports.clone(),
+            observed_reads: self.observed_reads,
+            observed_writes: self.observed_writes,
+        }
+    }
+
+    /// Clear recorded violation/race/leak reports while keeping shadow memory and tracked allocations.
+    pub fn clear_reports(&mut self) {
+        if let Some(kasan) = self.kasan.as_mut() {
+            kasan.clear_reports();
+        }
+        if let Some(kmsan) = self.kmsan.as_mut() {
+            kmsan.clear_reports();
+        }
+        if let Some(ktsan) = self.ktsan.as_mut() {
+            ktsan.clear_races();
+        }
+        self.kmemleak_reports.clear();
+        self.observed_reads = 0;
+        self.observed_writes = 0;
+    }
+}
+
+/// [`CodeInjector`] adapter forwarding live guest RAM accesses on one [`Chip`] into a shared
+/// [`SysSanitizerSuite`].
+// PUBLIC-SDK: CodeInjector bridge forwarding live Chip memory accesses to SysSanitizerSuite.
+#[derive(Clone, Debug)]
+pub struct SysSanitizerInjector {
+    chip: ChipId,
+    ram_space: AddressSpaceId,
+    suite: Arc<Mutex<SysSanitizerSuite>>,
+    last_pc: u64,
+}
+
+impl SysSanitizerInjector {
+    /// Construct an injector monitoring `ram_space` accesses executed by `chip`.
+    #[must_use]
+    pub fn new(
+        chip: ChipId,
+        ram_space: AddressSpaceId,
+        suite: Arc<Mutex<SysSanitizerSuite>>,
+    ) -> Self {
+        Self {
+            chip,
+            ram_space,
+            suite,
+            last_pc: 0,
+        }
+    }
+}
+
+impl CodeInjector for SysSanitizerInjector {
+    fn is_active(&self) -> bool {
+        match self.suite.lock() {
+            Ok(guard) => guard.has_active_hooks(),
+            Err(_poisoned) => false,
+        }
+    }
+
+    fn on_insn_start(&mut self, addr: Address, _decoded: &DecodedInst, _cpu: &CpuState) {
+        self.last_pc = addr.offset;
+    }
+
+    fn on_mem_read(&mut self, addr: Address, size: u32) {
+        self.on_mem_read_atomic(addr, size, false);
+    }
+
+    fn on_mem_read_atomic(&mut self, addr: Address, size: u32, is_atomic: bool) {
+        if addr.space == self.ram_space
+            && let Ok(mut guard) = self.suite.lock()
+        {
+            guard.record_read(self.chip, self.last_pc, addr.offset, size, is_atomic);
+        }
+    }
+
+    fn on_mem_write(&mut self, addr: Address, size: u32) {
+        self.on_mem_write_atomic(addr, size, false);
+    }
+
+    fn on_mem_write_atomic(&mut self, addr: Address, size: u32, is_atomic: bool) {
+        if addr.space == self.ram_space
+            && let Ok(mut guard) = self.suite.lock()
+        {
+            guard.record_write(self.chip, self.last_pc, addr.offset, size, is_atomic);
+        }
+    }
+}
+
+/// Outcome returned by [`Chip::switch_domain_slot`] and [`crate::Machine::switch_chip_domain`].
+// PUBLIC-SDK: typed domain-switch summary indicating TLB bank assignment and flush status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainSwitchReport {
+    /// Residency result returned by [`DomainSlotTable::switch_to`].
+    pub outcome: DomainSwitchOutcome,
+    /// `SoftMmu` [`MmuMode`] bank activated for this domain (`0..NB_MMU_MODES`).
+    pub tlb_bank: MmuMode,
+    /// `true` when `SoftMmu` TLBs had to be flushed (slot miss/eviction), `false` on hit.
+    pub flushed_tlb: bool,
+}
+
+impl Chip {
+    /// Attach (or detach with `None`) a shared [`SysSanitizerSuite`] to this chip.
+    ///
+    /// Installs a [`SysSanitizerInjector`] through [`Self::set_code_injector`] so guest RAM reads
+    /// and writes feed enabled `KASAN`, `KMSAN`, and `KTSAN` detectors. When at least one
+    /// per-access detector is active, disables any attached [`gndli_jit::JitEngine`] so execution
+    /// runs through the Tier-0 interpreter where `CodeInjector` callbacks fire.
+    pub fn attach_sanitizer_suite(&mut self, suite: Option<Arc<Mutex<SysSanitizerSuite>>>) {
+        match suite {
+            Some(shared) => {
+                let needs_hooks = match shared.lock() {
+                    Ok(guard) => guard.has_active_hooks(),
+                    Err(_poisoned) => false,
+                };
+                if needs_hooks {
+                    self.jit = None;
+                }
+                let injector = SysSanitizerInjector::new(self.id, self.default_space(), shared);
+                self.set_code_injector(Some(Box::new(injector)));
+            }
+            None => {
+                self.set_code_injector(None);
+            }
+        }
+    }
+
+    /// Run `kmemleak` from `suite` over this chip's memory (using live VA translation when paging
+    /// is enabled) and cache the report inside `suite`.
+    pub fn scan_kmemleak_suite(
+        &self,
+        suite: &Arc<Mutex<SysSanitizerSuite>>,
+        reg_roots: &[u64],
+    ) -> Result<Option<KmemleakReport>, SysError> {
+        let mut guard = suite.lock().map_err(|_poisoned| {
+            SysError::InvalidConfig("SysSanitizerSuite mutex poisoned".to_string())
+        })?;
+        Ok(guard.scan_chip(self, reg_roots))
+    }
+
+    /// Switch this chip's active `SoftMmu` TLB bank via `slots` without issuing a full `SoftMmu`
+    /// flush on resident domain hits.
+    ///
+    /// Each slot index `0..slots.capacity()` (`<= NB_MMU_MODES`) maps to its own dedicated
+    /// [`MmuMode`] bank. On [`DomainSwitchOutcome::Hit`], only `SoftMmu` (and optional JIT)
+    /// active mode is switched, preserving sibling banks and [`SoftMmu::data_tlb_epoch`]. On
+    /// [`DomainSwitchOutcome::Installed`], [`Self::flush_all_tlbs`] runs fail-closed before
+    /// activating the newly assigned or evicted bank.
+    pub fn switch_domain_slot(
+        &mut self,
+        slots: &mut DomainSlotTable,
+        key: DomainSlotKey,
+    ) -> Result<DomainSwitchReport, SysError> {
+        let _valid_mode = key
+            .mode
+            .validate()
+            .map_err(|err| SysError::InvalidConfig(err.to_string()))?;
+        if slots.capacity() > NB_MMU_MODES {
+            return Err(SysError::InvalidConfig(format!(
+                "DomainSlotTable capacity {} exceeds SoftMmu NB_MMU_MODES ({NB_MMU_MODES})",
+                slots.capacity()
+            )));
+        }
+        let outcome = slots.switch_to(key);
+        let (slot, flushed_tlb) = match outcome {
+            DomainSwitchOutcome::Hit { slot } => (slot, false),
+            DomainSwitchOutcome::Installed { slot, .. } => {
+                self.flush_all_tlbs()?;
+                (slot, true)
+            }
+        };
+        let tlb_bank =
+            MmuMode::new(slot as u8).map_err(|err| SysError::InvalidConfig(err.to_string()))?;
+        self.emu.set_mmu_mode(tlb_bank);
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_mmu_mode(tlb_bank);
+        }
+        Ok(DomainSwitchReport {
+            outcome,
+            tlb_bank,
+            flushed_tlb,
+        })
+    }
+
+    /// Evict all resident entries for `vmid` from `slots`, flushing `SoftMmu` TLBs when at least
+    /// one slot was removed.
+    pub fn invalidate_domain_vmid(
+        &mut self,
+        slots: &mut DomainSlotTable,
+        vmid: u16,
+    ) -> Result<usize, SysError> {
+        let removed = slots.invalidate_vmid(vmid);
+        if removed > 0 {
+            self.flush_all_tlbs()?;
+        }
+        Ok(removed)
+    }
 }

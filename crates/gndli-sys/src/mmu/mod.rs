@@ -20,9 +20,12 @@ pub mod armv7_lpae;
 pub mod armv7_vmsa;
 pub mod armv8m_sau;
 pub mod live;
+pub mod riscv_hext;
 pub mod riscv_sv;
+pub mod two_stage;
 pub mod x86_paging;
 pub mod x86_smm;
+pub mod x86_svm;
 
 pub use a64_guarded::{
     Aarch64GuardedExt, GuardedLevel, GuardedPerm, GuardedReturnFrame, RoPhysRange,
@@ -39,10 +42,27 @@ pub use live::{
     Aarch64VaTranslator, Armv7LpaeVaTranslator, Armv7VaTranslator, ChipTranslator, MmuExecCtx,
     RiscvVaTranslator, X86VaTranslator,
 };
+pub use riscv_hext::{
+    HSTATUS_GVA, HSTATUS_HU, HSTATUS_SPV, HSTATUS_SPVP, HSTATUS_VSBE, HSTATUS_VSXL_64,
+    HSTATUS_VTSR, HSTATUS_VTVM, HSTATUS_VTW, HgAtpMode, RiscvGStage, RiscvHExtMmu,
+};
 pub use riscv_sv::{PMP_ENTRIES, Pmp, PmpMatch, RiscvPriv, RiscvSv, SvMode};
+pub use two_stage::{
+    PageWalkMemory, Stage2FaultPhase, Stage2WalkFault, Stage2WalkMem, TwoStageFault,
+    TwoStageTranslator, combine_two_stage_perms,
+};
 pub use x86_paging::X86Paging;
 pub use x86_smm::{
     SMRAMC_D_CLS, SMRAMC_D_LCK, SMRAMC_D_OPEN, SMRAMC_G_SMRAME, SmmSaveState, X86Smm,
+};
+pub use x86_svm::{
+    EFER_SVME, INTERCEPT_CPUID, INTERCEPT_HLT, INTERCEPT_INVLPG, INTERCEPT_IOIO_PROT,
+    INTERCEPT_MSR_PROT, INTERCEPT_SHUTDOWN, INTERCEPT_VMMCALL, INTERCEPT_VMRUN, MsrpmBit,
+    NPF_ERR_FETCH, NPF_ERR_FINAL_GPA, NPF_ERR_PRESENT, NPF_ERR_RESERVED, NPF_ERR_S1_WALK,
+    NPF_ERR_USER, NPF_ERR_WRITE, RFLAGS_AC, SVM_IOPM_SIZE, SVM_MSRPM_SIZE, SvmInterceptEvent,
+    SvmNestedMmu, VMCB_NP_ENABLE, VMCB_SIZE, VMEXIT_CPUID, VMEXIT_EXCP_BASE, VMEXIT_HLT,
+    VMEXIT_INVALID, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NPF, VMEXIT_VMMCALL, VMEXIT_VMRUN, VmExitInfo,
+    Vmcb, VmcbControlArea, VmcbSaveArea,
 };
 
 bitflags! {
