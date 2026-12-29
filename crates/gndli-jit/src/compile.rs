@@ -253,6 +253,11 @@ pub(crate) fn compile_and_install(
                 cc.stats,
                 |dst, rx| finalize_tier2_relocs(dst, rx, &artifact),
             )?;
+            let ctx_deltas: Vec<(usize, u32)> = resolved_exits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| (e.target_ctx_w0_xor != 0).then_some((i, e.target_ctx_w0_xor)))
+                .collect();
             let chain_exits = crate::l1::tier2_into_chain_exits(resolved_exits);
             let covered_ranges = artifact.covered_ranges;
             let spec = InsertBlockSpec {
@@ -282,6 +287,9 @@ pub(crate) fn compile_and_install(
                         "mark_code_range failed: {err:?}"
                     )));
                 }
+            }
+            for (exit_idx, delta) in ctx_deltas {
+                cc.cache.register_exit_ctx_delta(key, exit_idx, delta);
             }
             cc.cache.link_outgoing(key, cc.stats);
             cc.stats.tier2_compiles = cc.stats.tier2_compiles.saturating_add(1);

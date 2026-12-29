@@ -1062,6 +1062,13 @@ impl Chip {
             return false;
         }
         let lvl = self.priv_level();
+        // Cortex-M33 has only two privilege levels (0 = unprivileged Thread, 1 = privileged
+        // Thread/Handler) with no EL2/EL3; `enable_cortex_m` sets `priv_level_override = Some(1)`,
+        // so without this check privileged code would single-step every instruction and bypass
+        // both `emu.run()` and `jit.run()`.
+        if self.cortex_m_rt.is_some() && !self.priv_guard.strict_all_levels && lvl >= 1 {
+            return false;
+        }
         lvl == 0
             || (self.priv_guard.strict_all_levels && lvl < 3)
             || ((self.el3.is_some() || self.priv_level_override.is_some()) && lvl < 3)

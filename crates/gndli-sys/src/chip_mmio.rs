@@ -151,6 +151,10 @@ impl Chip {
             Some(self.emu.snapshot())
         };
         let mut cleared: Vec<(u64, u64)> = Vec::new();
+        let fast_mmio_wp = cannot_straddle
+            && self.user_watchpoints.is_empty()
+            && self.bus.stub_overrides().is_empty()
+            && self.guarded_ext.is_none();
         let mut preloaded: FastSet<(u64, usize)> = FastSet::default();
         let mut load_idx = 0usize;
         let mut store_idx = 0usize;
@@ -226,24 +230,28 @@ impl Chip {
                                     })?;
                             }
                         }
-                        let _clr = self.emu.mmu_mut().set_watchpoint(
+                        set_mmio_watchpoint(
+                            self.emu.mmu_mut(),
                             Address::new(space, cur_addr),
                             sz as u64,
                             true,
                             true,
                             false,
+                            fast_mmio_wp,
                         );
                         let _wr = self
                             .emu
                             .mmu_mut()
                             .write_phys_raw(Address::new(space, cur_addr), &buf[..sz]);
                         // Keep WRITE_WATCH active so RMW instructions still trap on their write.
-                        let _rew = self.emu.mmu_mut().set_watchpoint(
+                        set_mmio_watchpoint(
+                            self.emu.mmu_mut(),
                             Address::new(space, cur_addr),
                             sz as u64,
                             false,
                             true,
                             true,
+                            fast_mmio_wp,
                         );
                         cleared.push((cur_addr, sz as u64));
                         let _ins = preloaded.insert((cur_addr, sz));
@@ -280,12 +288,14 @@ impl Chip {
                     self.bus
                         .check_access(&txn)
                         .map_err(|e| map_bus_err(self.id, txn, e))?;
-                    let _clr = self.emu.mmu_mut().set_watchpoint(
+                    set_mmio_watchpoint(
+                        self.emu.mmu_mut(),
                         Address::new(space, cur_addr),
                         sz as u64,
                         false,
                         true,
                         false,
+                        fast_mmio_wp,
                     );
                     cleared.push((cur_addr, sz as u64));
                     store_idx += 1;
@@ -400,8 +410,23 @@ impl Chip {
         })();
 
         if !restored_pre_snap {
-            for (base, len) in cleared {
-                let _re = self.reapply_watchpoints_in_range(base, len);
+            if fast_mmio_wp {
+                let mmu = self.emu.mmu_mut();
+                for (base, len) in cleared {
+                    set_mmio_watchpoint(
+                        mmu,
+                        Address::new(space, base),
+                        len,
+                        true,
+                        true,
+                        true,
+                        true,
+                    );
+                }
+            } else {
+                for (base, len) in cleared {
+                    let _re = self.reapply_watchpoints_in_range(base, len);
+                }
             }
         }
         result
@@ -412,13 +437,13 @@ impl Chip {
         addr: u64,
         space: gndli_core::AddressSpaceId,
     ) -> Result<(), BusError> {
-        let base = self
-            .bus
-            .mappings_info()
-            .into_iter()
-            .find(|m| addr >= m.base && addr < m.base.saturating_add(m.size))
-            .map(|m| m.base);
-        let Some(base) = base else {
+        let mut found: Option<u64> = None;
+        self.bus.for_each_mapping_range(|base, size| {
+            if found.is_none() && addr >= base && addr < base.saturating_add(size) {
+                found = Some(base);
+            }
+        });
+        let Some(base) = found else {
             return Ok(());
         };
         let has_pending = self
@@ -503,6 +528,123 @@ impl Chip {
         }
         self.reapply_firewall_carveouts_in_range(start, end)?;
         Ok(())
+    }
+}
+
+#[inline]
+fn set_mmio_watchpoint(
+    mmu: &mut gndli_emu::SoftMmu,
+    addr: Address,
+    len: u64,
+    read: bool,
+    write: bool,
+    enabled: bool,
+    transient: bool,
+) {
+    if transient
+        && matches!(
+            mmu.set_watchpoint_transient(addr, len, read, write, enabled),
+            Ok(true)
+        )
+    {
+        return;
+    }
+    let _res = mmu.set_watchpoint(addr, len, read, write, enabled);
+}
+
+/// Fast synchronous MMIO hook bypassing full JIT exit / watchpoint toggling for simple
+/// single-scalar reads and writes on non-VirtIO, non-PPB peripherals.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+pub(crate) struct ChipFastMmio<'a> {
+    pub(crate) chip_id: crate::ChipId,
+    pub(crate) bus: &'a mut crate::bus::BusRouter,
+    pub(crate) security: crate::SecurityState,
+    pub(crate) priv_lvl: u8,
+    pub(crate) is_cortex_m: bool,
+    pub(crate) has_virtio: bool,
+}
+
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
+    fn try_read(&mut self, addr: u64, size: u32) -> Option<u64> {
+        if self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
+            return None;
+        }
+        if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
+            return None;
+        }
+        let txn = BusTxn::cpu(
+            self.chip_id,
+            addr,
+            size,
+            AccessKind::Read,
+            self.security,
+            self.priv_lvl,
+        );
+        let mut buf = [0u8; 8];
+        match self.bus.read(&txn, &mut buf[..size as usize]) {
+            Ok(()) => Some(u64::from_le_bytes(buf)),
+            Err(_err) => None,
+        }
+    }
+
+    fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool {
+        if self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
+            return false;
+        }
+        if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
+            return false;
+        }
+        let txn = BusTxn::cpu(
+            self.chip_id,
+            addr,
+            size,
+            AccessKind::Write,
+            self.security,
+            self.priv_lvl,
+        );
+        let bytes = value.to_le_bytes();
+        self.bus.write(&txn, &bytes[..size as usize]).is_ok()
+    }
+}
+
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+pub(crate) fn bus_has_virtio(bus: &crate::bus::BusRouter) -> bool {
+    let mut found = false;
+    bus.for_each_mapping_range(|base, _size| {
+        if !found && bus.device_as::<VirtioMmio>(base).is_some() {
+            found = true;
+        }
+    });
+    found
+}
+
+impl Chip {
+    /// Execute one JIT slice on `self`, enabling the direct single-scalar MMIO hook when paging,
+    /// user watchpoints, stub overrides, and guarded extensions are inactive.
+    pub(crate) fn run_jit_slice(&mut self, max_insns: u64) -> Result<EmuExit, SysError> {
+        let Some(jit) = self.jit.as_mut() else {
+            return Ok(self.emu.run(max_insns));
+        };
+        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        if self.user_watchpoints.is_empty()
+            && self.guarded_ext.is_none()
+            && self.bus.stub_overrides().is_empty()
+            && !self.emu.mmu().paging_enabled()
+        {
+            let mut hook = ChipFastMmio {
+                chip_id: self.id,
+                has_virtio: bus_has_virtio(&self.bus),
+                bus: &mut self.bus,
+                security: self.security,
+                priv_lvl: self.priv_level_override.unwrap_or(1),
+                is_cortex_m: self.cortex_m_rt.is_some(),
+            };
+            return jit
+                .run_with_mmio(&mut self.emu, max_insns, &mut hook)
+                .map_err(SysError::from);
+        }
+        jit.run(&mut self.emu, max_insns).map_err(SysError::from)
     }
 }
 

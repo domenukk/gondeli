@@ -33,10 +33,18 @@ pub(crate) struct InternalReloc {
     pub(crate) addend: i64,
 }
 
+/// Target `(pc, ctx_w0_xor)` for one Tier-2 appended direct-chain exit stub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tier2StubTarget {
+    pub(crate) pc: u64,
+    pub(crate) ctx_w0_xor: u32,
+}
+
 /// Resolved direct-chain exit descriptor emitted by Tier-2 tail-call stubs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tier2ChainExit {
     pub(crate) target_pc: u64,
+    pub(crate) target_ctx_w0_xor: u32,
     pub(crate) patch_offset: usize,
     pub(crate) kind: BranchPatchKind,
     pub(crate) fallback_offset: usize,
@@ -160,7 +168,7 @@ fn emit_exit_stubs(
         .finish()
         .map_err(|reason| JitError::Reloc(reason.to_string()))?;
 
-    for (i, &target_pc) in artifact.stub_targets.iter().enumerate() {
+    for (i, &target) in artifact.stub_targets.iter().enumerate() {
         let stub_off = artifact.stubs_base + i * EXIT_STUB_BYTES;
         let fallback_off = stub_off + 8;
         let site = cit::emit_patchable_x86_jmp_rel32(
@@ -171,7 +179,8 @@ fn emit_exit_stubs(
         .map_err(|err| JitError::Chain(err.to_string()))?;
         dst[fallback_off..fallback_off + fb_bytes.len()].copy_from_slice(&fb_bytes);
         resolved.push(Tier2ChainExit {
-            target_pc,
+            target_pc: target.pc,
+            target_ctx_w0_xor: target.ctx_w0_xor,
             patch_offset: stub_off + site.patch_offset,
             kind: site.kind,
             fallback_offset: fallback_off,
@@ -190,7 +199,7 @@ fn emit_exit_stubs(
 
     let fb_bytes = encode_aarch64_exit_fallback(ctx_off::EXIT_REASON);
     let mut resolved = Vec::with_capacity(artifact.stub_targets.len());
-    for (i, &target_pc) in artifact.stub_targets.iter().enumerate() {
+    for (i, &target) in artifact.stub_targets.iter().enumerate() {
         let stub_off = artifact.stubs_base + i * EXIT_STUB_BYTES;
         let fallback_off = stub_off + 4;
         let site = cit::emit_patchable_aarch64_b(
@@ -201,7 +210,8 @@ fn emit_exit_stubs(
         .map_err(|err| JitError::Chain(err.to_string()))?;
         dst[fallback_off..fallback_off + fb_bytes.len()].copy_from_slice(&fb_bytes);
         resolved.push(Tier2ChainExit {
-            target_pc,
+            target_pc: target.pc,
+            target_ctx_w0_xor: target.ctx_w0_xor,
             patch_offset: stub_off + site.patch_offset,
             kind: site.kind,
             fallback_offset: fallback_off,

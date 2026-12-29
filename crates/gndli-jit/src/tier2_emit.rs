@@ -486,11 +486,11 @@ impl RegCache {
     }
 }
 
-/// Optional tail-call chaining registry for `target_pc -> (stub_index, FuncRef)`.
+/// Optional tail-call chaining registry for `(target_pc, ctx_w0_xor) -> (stub_index, FuncRef)`.
 pub(crate) struct ChainStubs {
     pub(crate) tail_sig: SigRef,
-    pub(crate) by_target: FastMap<u64, (u32, FuncRef)>,
-    pub(crate) ordered_targets: Vec<u64>,
+    pub(crate) by_target: FastMap<crate::tier2_stubs::Tier2StubTarget, (u32, FuncRef)>,
+    pub(crate) ordered_targets: Vec<crate::tier2_stubs::Tier2StubTarget>,
 }
 
 /// Descriptor for an internal superblock jump target.
@@ -850,14 +850,19 @@ impl LowerEnv {
     }
 
     /// Registers (or retrieves) the tail-call `FuncRef` for an appended patchable exit stub
-    /// targeting `target_pc`.
+    /// targeting `(target_pc, ctx_w0_xor)`.
     pub(crate) fn get_or_add_chain_stub(
         &mut self,
         b: &mut FunctionBuilder<'_>,
         target_pc: u64,
+        ctx_w0_xor: u32,
     ) -> Option<FuncRef> {
         let stubs = self.chain_stubs.as_mut()?;
-        if let Some(&(_idx, fref)) = stubs.by_target.get(&target_pc) {
+        let key = crate::tier2_stubs::Tier2StubTarget {
+            pc: target_pc,
+            ctx_w0_xor,
+        };
+        if let Some(&(_idx, fref)) = stubs.by_target.get(&key) {
             return Some(fref);
         }
         let idx = stubs.ordered_targets.len() as u32;
@@ -873,8 +878,8 @@ impl LowerEnv {
             colocated: true,
             patchable: false,
         });
-        stubs.by_target.insert(target_pc, (idx, fref));
-        stubs.ordered_targets.push(target_pc);
+        stubs.by_target.insert(key, (idx, fref));
+        stubs.ordered_targets.push(key);
         Some(fref)
     }
 }
@@ -1138,9 +1143,7 @@ pub(crate) fn emit_direct_transfer(
         ctx_off::NEXT_CTX_W0 as i32,
     );
 
-    if next_ctx_w0 == env.entry_ctx_w0
-        && let Some(stub_ref) = env.get_or_add_chain_stub(b, next_pc)
-    {
+    if let Some(stub_ref) = env.get_or_add_chain_stub(b, next_pc, next_ctx_w0 ^ env.entry_ctx_w0) {
         let zero_b = b.ins().icmp_imm_s(IntCC::Equal, new_budget, 0);
         let bud_blk = b.create_block();
         b.set_cold_block(bud_blk);

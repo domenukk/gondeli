@@ -928,8 +928,8 @@ impl Chip {
                 }
             } else if let Some(session) = ttd.as_deref_mut() {
                 session.record_run(&mut self.emu, remaining)
-            } else if let Some(jit) = self.jit.as_mut() {
-                jit.run(&mut self.emu, remaining)?
+            } else if self.jit.is_some() {
+                self.run_jit_slice(remaining)?
             } else {
                 self.emu.run(remaining)
             };

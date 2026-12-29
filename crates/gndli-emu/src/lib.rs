@@ -86,8 +86,9 @@ pub use mem::{
     DEFAULT_TLB_ENTRIES, DirtyLog, DirtyRestoreReport, FastReadPage, L1_ENTRIES, L1_SHIFT,
     MTE_GRANULE_SHIFT, MTE_GRANULE_SIZE, MemSnapshot, MemUndoChunk, PAGE_MASK, PAGE_SHIFT,
     PAGE_SIZE, PageData, PagePerm, PhysReadCallback, PhysWriteCallback, SharedCasResult,
-    SharedRamAttachment, SharedRamEpochs, SharedRamRegion, SharedRamSnapshot, SoftMmu, VaAccess,
-    VaTranslation, VaTranslator, WasmTlbPage, mte_ptr_tag, mte_strip_tag, mte_tag_ptr,
+    SharedDirectPage, SharedRamAttachment, SharedRamDirectGuard, SharedRamEpochs, SharedRamRegion,
+    SharedRamSnapshot, SoftMmu, VaAccess, VaTranslation, VaTranslator, WasmTlbPage, mte_ptr_tag,
+    mte_strip_tag, mte_tag_ptr,
 };
 pub use overlay_handlers::{
     DefaultUserOpHandler, FidelityTracker, NondetSource, SyscallHandler, SyscallKind,

@@ -453,6 +453,170 @@ pub(super) fn repeat_lane_mask(elem_bytes: usize, lane_mask: u64) -> u64 {
 /// Lowers pure SIMD `CALLOTHER` userops (`psll{w,d,q}`, `psrl{w,d,q}`, `NEON_ushl`, `NEON_sshl`,
 /// `NEON_umaxp`, `NEON_uminp`) into scalar [`OptOp`] sequences matching `gndli-emu`'s
 /// `overlay_simd.rs` bit-for-bit.
+/// Lower hot ARM/VFP scalar float `CALLOTHER`s (`VectorSignedToFloat`, `VectorUnsignedToFloat`,
+/// `FPMaxNum`, `FPMinNum`) into native Tier-2 [`OptOp`] sequences (NaN inputs on `FPMaxNum`/
+/// `FPMinNum` bail cleanly to Tier-0 for exact IEEE-754 propagation).
+pub(crate) fn try_lower_arm_fp_callother(
+    name: &str,
+    pinst: &PcodeInst,
+    isa: &IsaInfo,
+    comps: &[UniqueComponent],
+    min_regs: &mut usize,
+    uniq_end: &mut usize,
+) -> Option<Result<Vec<OptOp>, &'static str>> {
+    if isa.endian != Endianness::Little {
+        return None;
+    }
+    let dst_vn = pinst.output?;
+    let dst_sz = dst_vn.size;
+    if !matches!(dst_sz, 4 | 8) {
+        return None;
+    }
+    match name {
+        "VectorSignedToFloat" | "VectorUnsignedToFloat" => {
+            if pinst.inputs.len() < 2 {
+                return None;
+            }
+            let src_vn = pinst.inputs[1];
+            if !matches!(src_vn.size, 1 | 2 | 4) {
+                return None;
+            }
+            let is_signed = name == "VectorSignedToFloat";
+            Some((|| {
+                let dst = map_dest(dst_vn, isa, comps, min_regs)?;
+                let src = map_operand(src_vn, isa, comps, min_regs)?;
+                if is_signed {
+                    Ok(vec![OptOp::Float {
+                        op: PcodeOp::FloatInt2Float,
+                        dst,
+                        lhs: src,
+                        rhs: None,
+                    }])
+                } else {
+                    let wide = alloc_u64(uniq_end)?;
+                    Ok(vec![
+                        alu1(PcodeOp::IntZExt, wide, src),
+                        OptOp::Float {
+                            op: PcodeOp::FloatInt2Float,
+                            dst,
+                            lhs: wide.as_operand(),
+                            rhs: None,
+                        },
+                    ])
+                }
+            })())
+        }
+        "FPMaxNum" | "FPMinNum" => {
+            if pinst.inputs.len() < 3 {
+                return None;
+            }
+            let a_vn = pinst.inputs[1];
+            let b_vn = pinst.inputs[2];
+            if a_vn.size != dst_sz || b_vn.size != dst_sz {
+                return None;
+            }
+            let is_max = name == "FPMaxNum";
+            let sz = dst_sz as u8;
+            Some((|| {
+                let dst = map_dest(dst_vn, isa, comps, min_regs)?;
+                let a = map_operand(a_vn, isa, comps, min_regs)?;
+                let b = map_operand(b_vn, isa, comps, min_regs)?;
+                let nan_a = alloc_u(uniq_end, 1)?;
+                let nan_b = alloc_u(uniq_end, 1)?;
+                let any_nan = alloc_u(uniq_end, 1)?;
+                let pick_a = alloc_u(uniq_end, 1)?;
+                let eq = alloc_u(uniq_end, 1)?;
+                let pick_ext = alloc_u(uniq_end, sz)?;
+                let eq_ext = alloc_u(uniq_end, sz)?;
+                let mask_a = alloc_u(uniq_end, sz)?;
+                let not_mask_a = alloc_u(uniq_end, sz)?;
+                let mask_eq = alloc_u(uniq_end, sz)?;
+                let not_mask_eq = alloc_u(uniq_end, sz)?;
+                let a_part = alloc_u(uniq_end, sz)?;
+                let b_part = alloc_u(uniq_end, sz)?;
+                let sel_ab = alloc_u(uniq_end, sz)?;
+                let tie = alloc_u(uniq_end, sz)?;
+                let tie_part = alloc_u(uniq_end, sz)?;
+                let rest_part = alloc_u(uniq_end, sz)?;
+                let (cmp_lhs, cmp_rhs, tie_op) = if is_max {
+                    (b, a, PcodeOp::IntAnd)
+                } else {
+                    (a, b, PcodeOp::IntOr)
+                };
+                Ok(vec![
+                    OptOp::Float {
+                        op: PcodeOp::FloatNaN,
+                        dst: nan_a,
+                        lhs: a,
+                        rhs: None,
+                    },
+                    OptOp::Float {
+                        op: PcodeOp::FloatNaN,
+                        dst: nan_b,
+                        lhs: b,
+                        rhs: None,
+                    },
+                    alu2(
+                        PcodeOp::IntOr,
+                        any_nan,
+                        nan_a.as_operand(),
+                        nan_b.as_operand(),
+                    ),
+                    OptOp::BailIfNonZero {
+                        cond: any_nan.as_operand(),
+                    },
+                    OptOp::Float {
+                        op: PcodeOp::FloatLess,
+                        dst: pick_a,
+                        lhs: cmp_lhs,
+                        rhs: Some(cmp_rhs),
+                    },
+                    OptOp::Float {
+                        op: PcodeOp::FloatEqual,
+                        dst: eq,
+                        lhs: a,
+                        rhs: Some(b),
+                    },
+                    alu1(PcodeOp::IntZExt, pick_ext, pick_a.as_operand()),
+                    alu1(PcodeOp::Int2Comp, mask_a, pick_ext.as_operand()),
+                    alu1(PcodeOp::IntNegate, not_mask_a, mask_a.as_operand()),
+                    alu2(PcodeOp::IntAnd, a_part, a, mask_a.as_operand()),
+                    alu2(PcodeOp::IntAnd, b_part, b, not_mask_a.as_operand()),
+                    alu2(
+                        PcodeOp::IntOr,
+                        sel_ab,
+                        a_part.as_operand(),
+                        b_part.as_operand(),
+                    ),
+                    alu2(tie_op, tie, a, b),
+                    alu1(PcodeOp::IntZExt, eq_ext, eq.as_operand()),
+                    alu1(PcodeOp::Int2Comp, mask_eq, eq_ext.as_operand()),
+                    alu1(PcodeOp::IntNegate, not_mask_eq, mask_eq.as_operand()),
+                    alu2(
+                        PcodeOp::IntAnd,
+                        tie_part,
+                        tie.as_operand(),
+                        mask_eq.as_operand(),
+                    ),
+                    alu2(
+                        PcodeOp::IntAnd,
+                        rest_part,
+                        sel_ab.as_operand(),
+                        not_mask_eq.as_operand(),
+                    ),
+                    alu2(
+                        PcodeOp::IntOr,
+                        dst,
+                        tie_part.as_operand(),
+                        rest_part.as_operand(),
+                    ),
+                ])
+            })())
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn try_lower_simd_callother(
     name: &str,
     pinst: &PcodeInst,

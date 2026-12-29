@@ -691,7 +691,7 @@ fn lower_inst(
     }
     let tmode_bit = if is_arm
         && policy.inline_safe_callothers
-        && !policy.allow_tier2_ext
+        && policy.allow_wide_store
         && dec.next_context == entry_ctx
         && entry_ctx.apply_noflow_clear(isa.noflow_mask, isa.default_context) == entry_ctx
     {
@@ -815,9 +815,32 @@ fn lower_inst(
                 &mut min_regs,
                 &mut uniq_end,
             )
+            .or_else(|| {
+                (policy.allow_float && policy.allow_tier2_ext)
+                    .then(|| {
+                        crate::direct_ram::simd_callother::try_lower_arm_fp_callother(
+                            name,
+                            pinst,
+                            isa,
+                            comps,
+                            &mut min_regs,
+                            &mut uniq_end,
+                        )
+                    })
+                    .flatten()
+            })
         {
             match res {
                 Ok(emitted) => {
+                    for &op in &emitted {
+                        has_float_any |= matches!(op, OptOp::Float { .. });
+                        if matches!(op, OptOp::BailIfNonZero { .. })
+                            || matches!(op, OptOp::Float { op: fop, .. } if float_may_bail(fop))
+                        {
+                            has_mem_after_store |= store_count > 0;
+                            may_fault_any = true;
+                        }
+                    }
                     ops.extend(emitted);
                     last_const_copy = None;
                     continue;
@@ -1055,7 +1078,7 @@ fn lower_inst(
             break;
         }
     }
-    let allow_span = policy.allow_wide_store && (addr_mask == u64::MAX || !policy.allow_tier2_ext);
+    let allow_span = policy.allow_wide_store;
     let span_changed = crate::direct_ram::simd_callother::coalesce_contiguous_store_spans(
         &mut ops,
         addr_mask,

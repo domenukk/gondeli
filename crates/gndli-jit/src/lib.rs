@@ -16,6 +16,8 @@ mod engine_ctrl;
 pub mod error;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod helpers;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod helpers_direct;
 #[cfg(all(
     feature = "cit-runtime",
     target_arch = "x86_64",
@@ -112,6 +114,8 @@ pub use abi::{
 };
 pub use engine::JitEngine;
 pub use error::JitError;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub use helpers_direct::JitMmioHook;
 pub use pcode_opt::{
     BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand,
     OptOptions, UndoSlot, eval_const_alu, is_scalar_size, optimize_block, sext_to_i64, width_mask,

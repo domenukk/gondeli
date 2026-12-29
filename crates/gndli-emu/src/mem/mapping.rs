@@ -571,6 +571,77 @@ impl SoftMmu {
         Ok(())
     }
 
+    /// Toggle watchpoint bits in place on already-watchpointed private pages without recomputing
+    /// `uniform_or` or flushing the TLB.
+    ///
+    /// Intended strictly for short-lived single-instruction MMIO watchpoint bypasses where the
+    /// caller restores the watchpoint bits before returning. Because `uniform_or` retains both
+    /// `READ_WATCH` and `WRITE_WATCH`, the touched pages remain ineligible for `SoftMmu` and JIT
+    /// TLB caching during the bypass. Returns `Ok(false)` when any touched page is shared, absent,
+    /// dirty-logged, or lacks `READ_WATCH | WRITE_WATCH` in `uniform_or`.
+    pub fn set_watchpoint_transient(
+        &mut self,
+        addr: Address,
+        len: u64,
+        read: bool,
+        write: bool,
+        enabled: bool,
+    ) -> Result<bool, MemAccessFault> {
+        if len == 0 || (!read && !write) {
+            return Ok(true);
+        }
+        let end = checked_end(addr, len)?;
+        if self.dirty_log.active
+            || (!self.shared_ram.is_empty()
+                && self.span_overlaps_shared_ram(addr.space, addr.offset, len))
+        {
+            return Ok(false);
+        }
+        let required_or = (PagePerm::READ_WATCH | PagePerm::WRITE_WATCH).bits();
+        let Some(sm) = self.spaces.get(&addr.space) else {
+            return Ok(false);
+        };
+        let mut cursor = addr.offset;
+        while cursor < end {
+            let pfn = cursor >> PAGE_SHIFT;
+            let l1 = pfn >> L1_SHIFT;
+            let l2 = (pfn & L1_MASK) as usize;
+            let Some(chunk) = sm.chunks.get(&l1) else {
+                return Ok(false);
+            };
+            if chunk.pages[l2].is_none() || (chunk.uniform_or[l2] & required_or) != required_or {
+                return Ok(false);
+            }
+            let off = (cursor & PAGE_MASK) as usize;
+            let count = ((end - cursor) as usize).min(PAGE_SIZE - off);
+            cursor += count as u64;
+        }
+        let mut bits = 0u8;
+        if read {
+            bits |= PagePerm::READ_WATCH.bits();
+        }
+        if write {
+            bits |= PagePerm::WRITE_WATCH.bits();
+        }
+        let mut cursor = addr.offset;
+        while cursor < end {
+            let pfn = cursor >> PAGE_SHIFT;
+            let off = (cursor & PAGE_MASK) as usize;
+            let count = ((end - cursor) as usize).min(PAGE_SIZE - off);
+            self.mutate_page(addr.space, pfn, false, |page, _and, _or| {
+                for slot in &mut page.perm[off..off + count] {
+                    if enabled {
+                        *slot |= bits;
+                    } else {
+                        *slot &= !bits;
+                    }
+                }
+            });
+            cursor += count as u64;
+        }
+        Ok(true)
+    }
+
     /// Load all segments from a [`gndli_core::ProgramView`] into this `SoftMmu`.
     ///
     /// Rounds previously unmapped head/tail segment boundaries to `4 KiB` pages (matching OS

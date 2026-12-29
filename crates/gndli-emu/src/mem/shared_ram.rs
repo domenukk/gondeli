@@ -29,7 +29,7 @@ pub(super) use super::shared_ram_dir::{
 use super::shared_ram_gate::{
     AllGatesGuard, CACHE_LINE_BYTES, CacheLineGate, GateBacking, GateCache, GateDataEntry,
     NUM_GATES, PaddedAtomicU64, fits_single_line, fits_single_word, gate_index, lock_mutex,
-    read_lock, write_lock,
+    read_lock, summary_is_fast_writable, write_lock,
 };
 use super::{PAGE_MASK, PAGE_SHIFT, PagePerm};
 use crate::error::{EmuError, MemAccessFault};
@@ -160,6 +160,60 @@ pub(super) struct ConsistentReadGuard<'a> {
     _structural: MutexGuard<'a, ()>,
 }
 
+/// Direct raw-page metadata yielded by [`SharedRamDirectGuard::page_ptr`] on little-endian hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedDirectPage {
+    /// Pointer to the `4 KiB` backing data buffer (valid only while the guard is held).
+    pub host_data: *mut u8,
+    /// `true` when every byte on the page has `MAP | READ` and no `READ_WATCH`.
+    pub readable: bool,
+    /// `true` when every byte on the page is exclusively materialized (`mutable_gen == write_gen`),
+    /// `MAP | WRITE | INIT`, not dirty-logged, and free of `WRITE_WATCH | IN_CODE_CACHE`.
+    pub writable: bool,
+}
+
+/// Non-blocking exclusive access guard allowing a single-threaded cooperative JIT execution slice
+/// to dereference materialized `4 KiB` backing pages of a [`SharedRamRegion`] without per-access
+/// gate locking or data races.
+///
+/// Drop order matches [`ConsistentReadGuard`] (`dir` -> `gates` -> `structural`).
+pub struct SharedRamDirectGuard<'a> {
+    dir: RwLockReadGuard<'a, SharedRamDir>,
+    _gates: AllGatesGuard<'a>,
+    _structural: MutexGuard<'a, ()>,
+}
+
+impl SharedRamDirectGuard<'_> {
+    /// Resolve a materialized `4 KiB` page at byte `offset` for direct JIT TLB installation.
+    #[inline]
+    #[must_use]
+    pub fn page_ptr(&self, offset: u64, check_uninit: bool) -> Option<SharedDirectPage> {
+        let pfn = offset >> PAGE_SHIFT;
+        let Some(SharedPageEntry::Data(slot)) = self.dir.pages.get(&pfn) else {
+            return None;
+        };
+        let mut read_req = (PagePerm::MAP | PagePerm::READ).bits();
+        if check_uninit {
+            read_req |= PagePerm::INIT.bits();
+        }
+        let readable = (slot.summary.and & read_req) == read_req
+            && (slot.summary.or & PagePerm::READ_WATCH.bits()) == 0;
+        let writable = !check_uninit
+            && !self.dir.dirty_active
+            && slot.mutable_gen != 0
+            && slot.mutable_gen == self.dir.write_gen
+            && summary_is_fast_writable(slot.summary);
+        if !readable && !writable {
+            return None;
+        }
+        Some(SharedDirectPage {
+            host_data: slot.page.data_mut_ptr(),
+            readable,
+            writable,
+        })
+    }
+}
+
 /// Coherent, thread-safe, sparse 4 KiB-paged shared RAM region for SMP and multi-chip clusters.
 ///
 /// Cloning yields a second handle referencing the same backing memory and coherence epochs.
@@ -224,6 +278,33 @@ impl SharedRamRegion {
             gates,
             _structural: structural,
         }
+    }
+
+    /// Attempt to acquire a non-blocking exclusive direct-access guard on little-endian hosts.
+    ///
+    /// Returns `None` immediately when any peer thread holds a gate or structural lock so
+    /// concurrent multi-threaded callers fall back to the striped-gate path without blocking.
+    #[must_use]
+    pub fn try_lock_direct(&self) -> Option<SharedRamDirectGuard<'_>> {
+        if !cfg!(target_endian = "little") {
+            return None;
+        }
+        let structural = match self.state.structural.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let gates = AllGatesGuard::try_lock_all(&self.state.gates)?;
+        let dir = match self.state.dir.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(SharedRamDirectGuard {
+            dir,
+            _gates: gates,
+            _structural: structural,
+        })
     }
 
     pub(super) fn lock_consistent_read(&self) -> ConsistentReadGuard<'_> {

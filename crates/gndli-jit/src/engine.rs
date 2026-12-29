@@ -26,10 +26,10 @@ use crate::code_paging::{CodePageTracker, VerifyCtx};
 use crate::error::JitError;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::helpers::{
-    JIT_HELPERS, JitHostState, NativeShadowTlb, NativeTlb, helper_breakpoint_hook,
-    helper_mem_load_pair, helper_mem_store_pair, helper_mem_store_quad, helper_mem_store_span,
-    helper_sdiv128, helper_shadow_load, helper_shadow_store, helper_udiv128,
-    helper_zero_cache_line, pa_helpers_ptr,
+    JIT_HELPERS, JitHostState, JitMmioHook, NativeShadowTlb, NativeTlb, SharedDirectState,
+    collect_shared_slots, helper_breakpoint_hook, helper_mem_load_pair, helper_mem_store_pair,
+    helper_mem_store_quad, helper_mem_store_span, helper_sdiv128, helper_shadow_load,
+    helper_shadow_store, helper_udiv128, helper_zero_cache_line, pa_helpers_ptr,
 };
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::l1::{
@@ -63,7 +63,7 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     mmu_mode_explicit: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    last_emu_mmu_mode: Option<MmuMode>,
+    pub(crate) last_emu_mmu_mode: Option<MmuMode>,
     intercept_mask: u16,
     callother_epoch: u32,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -72,7 +72,7 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     shadow_mode_explicit: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    last_emu_shadow_mode: Option<ShadowTagMode>,
+    pub(crate) last_emu_shadow_mode: Option<ShadowTagMode>,
     shadow_nonzero_mask: u64,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) cache: Option<JitCodeCache>,
@@ -85,7 +85,7 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) any_float_compiled: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    last_fp_fast: bool,
+    pub(crate) last_fp_fast: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) tlb: NativeTlb,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -99,9 +99,9 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) last_shared_epochs: Option<SharedRamEpochs>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    synced_emu_bps: FastSet<u64>,
+    pub(crate) synced_emu_bps: FastSet<u64>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    last_bp_epoch: Option<u64>,
+    pub(crate) last_bp_epoch: Option<u64>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) unsupported_keys: FastSet<(CompactBlockKey, ExecTier)>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -374,6 +374,37 @@ impl JitEngine {
     /// # Errors
     /// Returns [`JitError`] on unrecoverable JIT runtime/chaining/panic failures.
     pub fn run(&mut self, emu: &mut Emulator, max_insns: u64) -> Result<EmuExit, JitError> {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            self.run_inner(emu, max_insns, None)
+        }
+        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        {
+            self.run_inner(emu, max_insns, None)
+        }
+    }
+
+    /// Variant of [`Self::run`] supplying an optional [`JitMmioHook`] for direct single-scalar
+    /// MMIO servicing from inside JIT memory helpers.
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub fn run_with_mmio<'m>(
+        &mut self,
+        emu: &mut Emulator,
+        max_insns: u64,
+        mmio: &mut (dyn JitMmioHook + 'm),
+    ) -> Result<EmuExit, JitError> {
+        self.run_inner(emu, max_insns, Some(mmio))
+    }
+
+    fn run_inner<'m>(
+        &mut self,
+        emu: &mut Emulator,
+        max_insns: u64,
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))] mmio: Option<
+            &mut (dyn JitMmioHook + 'm),
+        >,
+        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))] _mmio: Option<&'m ()>,
+    ) -> Result<EmuExit, JitError> {
         if max_insns == 0 {
             return Ok(EmuExit::StepLimit);
         }
@@ -384,10 +415,8 @@ impl JitEngine {
             return self.run_tier0_only(emu, max_insns);
         }
         #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-        {
-            if self.cache.is_some() {
-                return self.run_native(emu, max_insns);
-            }
+        if self.cache.is_some() {
+            return self.run_native(emu, max_insns, mmio);
         }
         self.run_tier0_only(emu, max_insns)
     }
@@ -395,26 +424,30 @@ impl JitEngine {
 
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 impl JitEngine {
-    fn step_tier0_bounded(
+    fn run_native<'m>(
         &mut self,
         emu: &mut Emulator,
-        remaining: &mut u64,
-        cold_block: bool,
-    ) -> Result<Option<EmuExit>, JitError> {
-        let before = emu.icount();
-        let exit = if cold_block {
-            emu.step_cold_block_bounded(*remaining)
-        } else {
-            emu.step_insn_with_budget(*remaining)
-        };
-        let delta = emu.icount().saturating_sub(before);
-        self.stats.tier0_insns = self.stats.tier0_insns.saturating_add(delta);
-        self.drain_emu_smc(emu)?;
-        *remaining = remaining.saturating_sub(delta.max(1));
-        Ok((!matches!(exit, EmuExit::StepLimit)).then_some(exit))
+        max_insns: u64,
+        mmio: Option<&mut (dyn JitMmioHook + 'm)>,
+    ) -> Result<EmuExit, JitError> {
+        let shared_slots = collect_shared_slots(emu.mmu(), self.config.single_vcpu);
+        let mut shared_direct = SharedDirectState::new_lazy(&shared_slots);
+        let res = self.run_native_loop(emu, max_insns, mmio, &mut shared_direct);
+        let had_tlb = shared_direct.tlb_populated;
+        drop(shared_direct);
+        if had_tlb {
+            self.tlb.invalidate_all();
+        }
+        res
     }
 
-    fn run_native(&mut self, emu: &mut Emulator, max_insns: u64) -> Result<EmuExit, JitError> {
+    fn run_native_loop<'m>(
+        &mut self,
+        emu: &mut Emulator,
+        max_insns: u64,
+        mut mmio: Option<&mut (dyn JitMmioHook + 'm)>,
+        shared_direct: &mut SharedDirectState<'_>,
+    ) -> Result<EmuExit, JitError> {
         let default_space = emu.isa_info().default_space;
         let spec_digest = emu.spec_digest();
         self.cached_space_wordsizes
@@ -425,32 +458,7 @@ impl JitEngine {
         // never leaks stale host pointers or compiled code bytes.
         let mmu_id = emu.mmu().instance_id();
         if self.last_mmu_id != Some(mmu_id) || self.pending_epoch_wrap_flush {
-            self.controller.reset();
-            self.l1.clear();
-            self.ibtc.clear();
-            self.t1_ibtc.clear();
-            self.any_float_compiled = false;
-            self.tlb.invalidate_all();
-            self.code_pages.clear();
-            self.shadow_tlb.clear();
-            self.synced_emu_bps.clear();
-            self.last_bp_epoch = None;
-            self.unsupported_keys.clear();
-            self.smc_pc_churn.clear();
-            self.shadow_spec.clear();
-            self.pending_epoch_wrap_flush = false;
-            self.last_emu_mmu_mode = None;
-            self.last_emu_shadow_mode = None;
-            if let Some(cache) = &mut self.cache
-                && !cache.is_empty()
-            {
-                let _flushed = cache.flush_all(&mut self.stats)?;
-            }
-            self.last_mmu_id = Some(mmu_id);
-            self.last_shared_epochs = emu
-                .mmu()
-                .has_shared_ram()
-                .then(|| emu.mmu().shared_ram_epochs());
+            self.reset_for_new_mmu(emu, mmu_id)?;
         } else if emu.mmu().has_shared_ram() || self.last_shared_epochs.is_some() {
             self.sync_shared_ram_epochs(emu)?;
         }
@@ -464,7 +472,9 @@ impl JitEngine {
         let mut remaining = max_insns;
 
         while remaining > 0 {
-            if emu.mmu().has_shared_ram() || self.last_shared_epochs.is_some() {
+            if !shared_direct.is_active()
+                && (emu.mmu().has_shared_ram() || self.last_shared_epochs.is_some())
+            {
                 self.sync_shared_ram_epochs(emu)?;
             }
             let pc_addr = emu.pc();
@@ -476,6 +486,9 @@ impl JitEngine {
                 &mut self.mmu_mode_explicit,
             );
             if let Some(cache) = &mut self.cache {
+                if emu.mmu().paging_enabled() {
+                    shared_direct.release();
+                }
                 let mut vctx = VerifyCtx {
                     cache,
                     unsupported: &mut self.unsupported_keys,
@@ -489,21 +502,7 @@ impl JitEngine {
                 )?;
             }
             let fp_cfg = emu.cpu().fp;
-            let fp_fast = fp_config_allows_jit(fp_cfg);
-            if fp_fast != self.last_fp_fast {
-                self.last_fp_fast = fp_fast;
-                self.unsupported_keys.clear();
-                if !fp_fast && self.any_float_compiled {
-                    self.l1.clear();
-                    self.ibtc.clear();
-                    self.t1_ibtc.clear();
-                    self.code_pages.clear_after_cache_flush();
-                    self.any_float_compiled = false;
-                    if let Some(cache) = &mut self.cache {
-                        let _removed = cache.flush_all(&mut self.stats)?;
-                    }
-                }
-            }
+            self.sync_fp_fast(fp_config_allows_jit(fp_cfg))?;
 
             let cur_emu_shadow = emu.shadow_mode();
             sync_emu_mode(
@@ -535,6 +534,7 @@ impl JitEngine {
                 // Delegate to Tier-0 so shadow propagation, `Emulator`'s `ignore_bp_once`,
                 // exclusive monitor invalidation on overlapping stores, and non-default code
                 // spaces stay exact.
+                shared_direct.release();
                 if let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, false)? {
                     return Ok(exit);
                 }
@@ -579,6 +579,7 @@ impl JitEngine {
 
             let (current_tier, pcode_ops, hits, mut cached_l1) = {
                 let Some(cache) = &mut self.cache else {
+                    shared_direct.release();
                     return self.run_tier0_only(emu, remaining);
                 };
                 let epoch = cache.inv_epoch();
@@ -674,6 +675,7 @@ impl JitEngine {
                 desired_tier > current_tier && self.unsupported_keys.contains(&(key, desired_tier));
             let mut just_failed_unsupported = is_unsupported;
             if desired_tier > current_tier && !is_unsupported {
+                shared_direct.release();
                 let shared_smc_before = emu.mmu().has_shared_ram().then(|| {
                     self.last_shared_epochs
                         .map_or_else(|| emu.mmu().shared_ram_epochs().smc_epoch, |e| e.smc_epoch)
@@ -711,6 +713,7 @@ impl JitEngine {
             // Fetch entry function pointer (if cached and enough budget for the block).
             let dispatch = {
                 let Some(cache) = &self.cache else {
+                    shared_direct.release();
                     return self.run_tier0_only(emu, remaining);
                 };
                 let inv_epoch = cache.inv_epoch();
@@ -755,6 +758,7 @@ impl JitEngine {
                     && desired_tier == ExecTier::Tier0
                     && !just_failed_unsupported
                     && !self.shadow_mode.is_enabled();
+                shared_direct.release();
                 if let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, cold_block)? {
                     return Ok(exit);
                 }
@@ -860,6 +864,13 @@ impl JitEngine {
                 tlb_parts.mask,
             );
             debug_assert_eq!(tlb_mask, (crate::abi::DEFAULT_TLB_ENTRIES - 1) as u64);
+            if !shadow_inline {
+                if !shared_direct.ensure_acquired() {
+                    self.tlb.invalidate_all();
+                }
+            } else {
+                shared_direct.release();
+            }
             let (
                 raw_reason,
                 retired,
@@ -906,6 +917,8 @@ impl JitEngine {
                     tlb_occ: tlb_parts.occ,
                     tlb_len,
                     allow_tlb: true,
+                    shared_direct: &mut *shared_direct,
+                    mmio: mmio.as_deref_mut(),
                     pending_exit: None,
                 };
                 let mut frame = ShadowJitFrame {
@@ -1023,13 +1036,16 @@ impl JitEngine {
                         // Finish tiny residual quantum tails directly in Tier-0 so a grouped
                         // loop-budget exit does not compile throwaway interior blocks.
                         if slice_was_full && tier == ExecTier::Tier2 && remaining < 64 {
+                            shared_direct.release();
                             return self.run_tier0_only(emu, remaining);
                         }
-                        if retired == 0
-                            && let Some(exit) =
+                        if retired == 0 {
+                            shared_direct.release();
+                            if let Some(exit) =
                                 self.step_tier0_bounded(emu, &mut remaining, false)?
-                        {
-                            return Ok(exit);
+                            {
+                                return Ok(exit);
+                            }
                         }
                     }
                 }
@@ -1052,10 +1068,11 @@ impl JitEngine {
                         }
                     }
                     self.stats.bailouts = self.stats.bailouts.saturating_add(1);
-                    if remaining > 0
-                        && let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, false)?
-                    {
-                        return Ok(exit);
+                    if remaining > 0 {
+                        shared_direct.release();
+                        if let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, false)? {
+                            return Ok(exit);
+                        }
                     }
                 }
                 JitExitReason::Breakpoint => {
@@ -1067,6 +1084,7 @@ impl JitEngine {
                         offset: next_pc,
                     };
                     if emu.has_breakpoint(bp_addr) {
+                        shared_direct.release();
                         if let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, false)? {
                             return Ok(exit);
                         }
@@ -1082,6 +1100,7 @@ impl JitEngine {
                     {
                         // Re-execute the rolled-back faulting instruction on Tier-0 so MSan/ASan
                         // report their exact `SanitizerTrap` payload.
+                        shared_direct.release();
                         return self.step_tier0(emu);
                     }
                     let is_addr_overflow = matches!(
@@ -1095,6 +1114,7 @@ impl JitEngine {
                         // Replay rolled-back wide/coalesced faults on Tier-0 so 64-bit post-inc
                         // pointer wraparound (`u64::MAX -> 0`), byte-0 fault precedence, MTE
                         // granule-crossing fault addresses, and TBI tag-carry match Tier-0.
+                        shared_direct.release();
                         if let Some(exit) = self.step_tier0_bounded(emu, &mut remaining, false)? {
                             return Ok(exit);
                         }

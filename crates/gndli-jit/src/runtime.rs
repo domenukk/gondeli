@@ -649,11 +649,10 @@ impl JitCodeCache {
             if old.tier == ExecTier::Tier1 && spec.tier == ExecTier::Tier2 {
                 promoted = true;
             }
-            // Reject cross-context `T1 -> T2` retargeting (upholding the `T1 -> T1`-only
-            // cross-context invariant of `link_outgoing`/`link_incoming`): unchain incoming
-            // edges and re-queue only same-context callers for immediate relinking.
-            let has_cross_ctx =
-                spec.tier != ExecTier::Tier1 && self.cross_ctx_targets.remove(&spec.key);
+            // Reject mixed-tier cross-context retargeting (`T1 -> T2` or `T2 -> T1`): when a block
+            // changes tier, unchain cross-context edges and re-queue only same-context or
+            // matching-tier callers so `T1 -> T1` and `T2 -> T2` IBTC guards stay exact.
+            let has_cross_ctx = old.tier != spec.tier && self.cross_ctx_targets.remove(&spec.key);
             if has_cross_ctx {
                 let (_report, sources) = self
                     .chains
@@ -666,7 +665,7 @@ impl JitCodeCache {
                         for (exit_idx, exit) in pred.chain_exits.iter_mut().enumerate() {
                             if exit.linked_target == Some(spec.key) {
                                 exit.linked_target = None;
-                                if pred_key.ctx_lo == spec.key.ctx_lo {
+                                if pred_key.ctx_lo == spec.key.ctx_lo || pred.tier == spec.tier {
                                     let list = self.pending_incoming.entry(spec.key).or_default();
                                     if !list.contains(&(pred_key, exit_idx)) {
                                         list.push((pred_key, exit_idx));
@@ -793,11 +792,14 @@ impl JitCodeCache {
             let cross_ctx = dst_key.ctx_lo != src_key.ctx_lo;
             // Never direct-chain Tier-2 into a lower-tier (Tier-1) block: doing so starves the
             // callee's hit counter so it never promotes to Tier-2 and traps execution on Tier-1
-            // bailouts. Restrict cross-context direct chaining strictly to Tier-1 -> Tier-1 so
-            // Tier-2 `ibtc` domains remain invariant.
+            // bailouts. Allow cross-context direct chaining between matching native tiers
+            // (`T1 -> T1` and `T2 -> T2`), both of which guard their inline IBTC on
+            // `IBTC_CTX_W0 == entry_ctx_w0`.
             if let Some(dst) = self.blocks.get(&dst_key)
                 && dst.tier >= src_tier
-                && (!cross_ctx || (src_tier == ExecTier::Tier1 && dst.tier == ExecTier::Tier1))
+                && (!cross_ctx
+                    || (src_tier == dst.tier
+                        && matches!(src_tier, ExecTier::Tier1 | ExecTier::Tier2)))
             {
                 let dst_ck = ChainKey {
                     block: dst_key,
@@ -878,7 +880,9 @@ impl JitCodeCache {
             {
                 continue;
             }
-            if cross_ctx && (src.tier != ExecTier::Tier1 || dst_tier != ExecTier::Tier1) {
+            if cross_ctx
+                && (src.tier != dst_tier || !matches!(src.tier, ExecTier::Tier1 | ExecTier::Tier2))
+            {
                 continue;
             }
             if dst_tier < src.tier {

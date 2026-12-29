@@ -207,6 +207,80 @@ impl JitEngine {
         compile_block_to_wasm(block, isa)
     }
 
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) fn step_tier0_bounded(
+        &mut self,
+        emu: &mut Emulator,
+        remaining: &mut u64,
+        cold_block: bool,
+    ) -> Result<Option<EmuExit>, JitError> {
+        let before = emu.icount();
+        let exit = if cold_block {
+            emu.step_cold_block_bounded(*remaining)
+        } else {
+            emu.step_insn_with_budget(*remaining)
+        };
+        let delta = emu.icount().saturating_sub(before);
+        self.stats.tier0_insns = self.stats.tier0_insns.saturating_add(delta);
+        self.drain_emu_smc(emu)?;
+        *remaining = remaining.saturating_sub(delta.max(1));
+        Ok((!matches!(exit, EmuExit::StepLimit)).then_some(exit))
+    }
+
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) fn reset_for_new_mmu(
+        &mut self,
+        emu: &Emulator,
+        mmu_id: u64,
+    ) -> Result<(), JitError> {
+        self.controller.reset();
+        self.l1.clear();
+        self.ibtc.clear();
+        self.t1_ibtc.clear();
+        self.any_float_compiled = false;
+        self.tlb.invalidate_all();
+        self.code_pages.clear();
+        self.shadow_tlb.clear();
+        self.synced_emu_bps.clear();
+        self.last_bp_epoch = None;
+        self.unsupported_keys.clear();
+        self.smc_pc_churn.clear();
+        self.shadow_spec.clear();
+        self.pending_epoch_wrap_flush = false;
+        self.last_emu_mmu_mode = None;
+        self.last_emu_shadow_mode = None;
+        if let Some(cache) = &mut self.cache
+            && !cache.is_empty()
+        {
+            let _flushed = cache.flush_all(&mut self.stats)?;
+        }
+        self.last_mmu_id = Some(mmu_id);
+        self.last_shared_epochs = emu
+            .mmu()
+            .has_shared_ram()
+            .then(|| emu.mmu().shared_ram_epochs());
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) fn sync_fp_fast(&mut self, fp_fast: bool) -> Result<(), JitError> {
+        if fp_fast != self.last_fp_fast {
+            self.last_fp_fast = fp_fast;
+            self.unsupported_keys.clear();
+            if !fp_fast && self.any_float_compiled {
+                self.l1.clear();
+                self.ibtc.clear();
+                self.t1_ibtc.clear();
+                self.code_pages.clear_after_cache_flush();
+                self.any_float_compiled = false;
+                if let Some(cache) = &mut self.cache {
+                    let _removed = cache.flush_all(&mut self.stats)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Synchronize cached TLB, L1 block table, and compiled code cache with any attached
     /// `SharedRamRegion` structural (`data_version`) or cross-core SMC (`smc_epoch`) updates.
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]

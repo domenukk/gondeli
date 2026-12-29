@@ -34,7 +34,8 @@ mod translate;
 pub use dirty::{DirtyLog, DirtyRestoreReport};
 use mapping::{checked_end, classify_read_fault};
 pub use shared_ram::{
-    SharedCasResult, SharedRamAttachment, SharedRamEpochs, SharedRamRegion, SharedRamSnapshot,
+    SharedCasResult, SharedDirectPage, SharedRamAttachment, SharedRamDirectGuard, SharedRamEpochs,
+    SharedRamRegion, SharedRamSnapshot,
 };
 pub use tlb::WasmTlbPage;
 use tlb::{ReadTlbEntry, TlbMeta, WriteTlbEntry};

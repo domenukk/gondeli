@@ -111,7 +111,7 @@ pub(super) struct WordCasOutcome {
 /// accesses compile to a single atomic load/store on 64-bit hosts while staying deterministic on
 /// big-endian hosts. Permission bytes are only mutated while holding `all_gates` write locks (and
 /// after clearing cached gate `Arc`s for this PFN) via `Arc::make_mut`.
-#[repr(align(64))]
+#[repr(C, align(64))]
 #[derive(Debug)]
 pub(super) struct AtomicPageData {
     data: [AtomicU64; PAGE_WORDS],
@@ -137,6 +137,15 @@ impl AtomicPageData {
             data: [const { AtomicU64::new(0) }; PAGE_WORDS],
             perm: [perm.bits(); PAGE_SIZE],
         }
+    }
+
+    /// Return a mutable raw byte pointer covering the full `4 KiB` atomic payload array.
+    ///
+    /// Safe because `AtomicU64` wraps `UnsafeCell<u64>` (`#[repr(transparent)]`) and the caller
+    /// enforces exclusive access via [`AllGatesGuard`] before dereferencing.
+    #[inline]
+    pub(super) fn data_mut_ptr(&self) -> *mut u8 {
+        (&raw const self.data).cast::<u8>().cast_mut()
     }
 
     /// Compute the exact `(and, or)` permission summary across all `4096` bytes.
@@ -451,24 +460,40 @@ impl CacheLineGate {
 
 /// Write guards for all [`NUM_GATES`] gates acquired in strictly ascending index order.
 pub(super) struct AllGatesGuard<'a> {
-    guards: [RwLockWriteGuard<'a, GateCache>; NUM_GATES],
+    guards: [Option<RwLockWriteGuard<'a, GateCache>>; NUM_GATES],
 }
 
 impl<'a> AllGatesGuard<'a> {
     pub(super) fn lock_all(gates: &'a [CacheLineGate; NUM_GATES]) -> Self {
         Self {
-            guards: core::array::from_fn(|i| write_lock(&gates[i].lock)),
+            guards: core::array::from_fn(|i| Some(write_lock(&gates[i].lock))),
         }
     }
 
+    /// Attempt to acquire write locks on all [`NUM_GATES`] gates without blocking or heap alloc.
+    pub(super) fn try_lock_all(gates: &'a [CacheLineGate; NUM_GATES]) -> Option<Self> {
+        let mut guards: [Option<RwLockWriteGuard<'a, GateCache>>; NUM_GATES] =
+            [const { None }; NUM_GATES];
+        for (slot, gate) in guards.iter_mut().zip(gates.iter()) {
+            match gate.lock.try_write() {
+                Ok(guard) => *slot = Some(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    *slot = Some(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        }
+        Some(Self { guards })
+    }
+
     pub(super) fn invalidate_pfn(&mut self, pfn: u64) {
-        for g in &mut self.guards {
+        for g in self.guards.iter_mut().flatten() {
             g.invalidate_pfn(pfn);
         }
     }
 
     pub(super) fn clear_all(&mut self) {
-        for g in &mut self.guards {
+        for g in self.guards.iter_mut().flatten() {
             g.clear();
         }
     }

@@ -47,7 +47,7 @@ use crate::tier2_stubs::{EXIT_STUB_BYTES, HAS_TAIL_CHAIN, InternalReloc};
 pub(crate) struct Tier2Artifact {
     pub(crate) code: Vec<u8>,
     pub(crate) stubs_base: usize,
-    pub(crate) stub_targets: Vec<u64>,
+    pub(crate) stub_targets: Vec<crate::tier2_stubs::Tier2StubTarget>,
     pub(crate) relocs: Vec<InternalReloc>,
     pub(crate) insn_count: u16,
     pub(crate) opt_op_count: usize,
@@ -488,7 +488,11 @@ fn build_superblock_function(
     abi: BuildSbAbi,
     shadow_mode: u8,
     entry_reg_shadow: Option<&[u8]>,
-) -> (usize, Vec<u64>, Vec<(u64, u16)>) {
+) -> (
+    usize,
+    Vec<crate::tier2_stubs::Tier2StubTarget>,
+    Vec<(u64, u16)>,
+) {
     let BuildSbAbi {
         ptr_ty,
         entry_cc,
