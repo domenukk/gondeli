@@ -4,12 +4,191 @@
 
 #![cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 
-use cit::{BatchPcEntry, TrapSiteRecord, disable_hook_site, enable_hook_site};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use cit::{
+    AllocError, BatchPcEntry, ChainError, RelocError, TrapSiteRecord, disable_hook_site,
+    enable_hook_site,
+};
 use gndli_core::{FastSet, new_fast_set};
 
 use crate::abi::{BlockKey, GUEST_PAGE_SIZE, JitStats};
 use crate::error::JitError;
 use crate::runtime::{ChainKey, CompiledBlock, InvalidatedBlocks, JitCodeCache};
+
+/// Whether direct `Tier1 -> Tier2` tail chaining and promotion retargeting are ABI-compatible.
+///
+/// On `aarch64` Unix, Tier-1 exports standard AAPCS64 (`x0` arg / `w0` return) while Cranelift
+/// `0.138` Tier-2 uses `CallConv::Tail` (`x2` arg / `w2` return), so `T1 -> T1` and `T2 -> T2`
+/// chain directly while `T1 -> T2` returns cleanly to the dispatcher.
+pub(crate) const ALLOW_MIXED_TIER_CHAIN: bool =
+    !cfg!(all(target_arch = "aarch64", not(target_os = "windows")));
+
+/// Returns the runtime host OS virtual-memory page size queried via `cit` (`sysconf(_SC_PAGESIZE)`
+/// on Unix/macOS and `GetSystemInfo` on Windows; e.g. `4 KiB` on x86-64, `16 KiB` on Apple Silicon).
+#[inline]
+#[must_use]
+pub(crate) fn host_page_size() -> usize {
+    cit::ffi::page_size()
+}
+
+/// Computes a host-page-aligned slab payload capacity that avoids doubling `cit::slab_va_stride`
+/// when `slab_bytes` is a power of two.
+///
+/// `cit` flanks every slab with two OS guard pages (`2 * host_page_bytes`) and rounds
+/// `slab_capacity + 2 * host_page_bytes` up to a power of two. Trimming `2 * host_page_bytes`
+/// off power-of-two `slab_bytes` (e.g. `256 KiB -> 248 KiB` on `4 KiB` pages, `224 KiB` on
+/// `16 KiB` Apple Silicon pages, `128 KiB` on `64 KiB` pages) keeps `slab_stride == slab_bytes`
+/// instead of wasting 50% of `arena_bytes`.
+#[inline]
+#[must_use]
+pub(crate) const fn aligned_slab_capacity(
+    arena_bytes: usize,
+    slab_bytes: usize,
+    host_page_bytes: usize,
+) -> usize {
+    if slab_bytes >= 64 * 1024
+        && slab_bytes.is_power_of_two()
+        && arena_bytes >= slab_bytes.saturating_mul(2)
+        && host_page_bytes > 0
+        && host_page_bytes.is_power_of_two()
+    {
+        let guards = host_page_bytes.saturating_mul(2);
+        if guards <= slab_bytes / 2 {
+            let trimmed = slab_bytes - guards;
+            if trimmed >= host_page_bytes && trimmed.is_multiple_of(host_page_bytes) {
+                return trimmed;
+            }
+        }
+    }
+    slab_bytes
+}
+
+#[derive(Clone, Debug)]
+struct FallbackPcSlot {
+    end: usize,
+    sites: Vec<TrapSiteRecord>,
+}
+
+/// Portable host-PC -> [`TrapSiteRecord`] index used when `cit::JitPageArena::create_pc_map()`
+/// returns `None` on targets without a contiguous `MAP_FIXED` VA reservation (Apple Silicon
+/// `MAP_JIT` and Windows standalone slab pools).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FallbackPcMap {
+    slots: Arc<Mutex<BTreeMap<usize, FallbackPcSlot>>>,
+}
+
+impl FallbackPcMap {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates and inserts a whole batch atomically (all-or-nothing) while draining `entries`.
+    pub(crate) fn insert_batch_drain(
+        &self,
+        entries: &mut Vec<PendingPcEntry>,
+    ) -> Result<(), JitError> {
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            if entry.len == 0 {
+                entries.clear();
+                return Err(JitError::PcMap("slot length must be non-zero".to_string()));
+            }
+            let Some(end) = entry.rx.checked_add(entry.len) else {
+                entries.clear();
+                return Err(JitError::PcMap("slot address range overflow".to_string()));
+            };
+            if let Err(err) = validate_trap_sites(&entry.sites, entry.len) {
+                entries.clear();
+                return Err(err);
+            }
+            ranges.push((entry.rx, end));
+        }
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                entries.clear();
+                return Err(JitError::PcMap(
+                    "overlapping slot ranges in fallback PC-map batch".to_string(),
+                ));
+            }
+        }
+        let mut map = match self.slots.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for &(start, end) in &ranges {
+            if let Some((&_prev_start, prev)) = map.range(..=start).next_back()
+                && prev.end > start
+            {
+                entries.clear();
+                return Err(JitError::PcMap(
+                    "slot overlaps an existing fallback PC-map entry".to_string(),
+                ));
+            }
+            if let Some((&next_start, _next)) = map.range(start..).next()
+                && next_start < end
+            {
+                entries.clear();
+                return Err(JitError::PcMap(
+                    "slot overlaps a following fallback PC-map entry".to_string(),
+                ));
+            }
+        }
+        for entry in entries.drain(..) {
+            map.insert(
+                entry.rx,
+                FallbackPcSlot {
+                    end: entry.rx + entry.len,
+                    sites: entry.sites,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolves `host_rx_addr` using the same `[start, end)` + `native_end_off` rule as
+    /// `cit::HostPcMap::lookup`.
+    #[must_use]
+    pub(crate) fn lookup(&self, host_rx_addr: usize) -> Option<TrapSiteRecord> {
+        let map = match self.slots.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (&start, slot) = map.range(..=host_rx_addr).next_back()?;
+        if host_rx_addr >= slot.end {
+            return None;
+        }
+        let Ok(rel_off) = u32::try_from(host_rx_addr - start) else {
+            return None;
+        };
+        let idx = slot
+            .sites
+            .partition_point(|site| site.native_end_off <= rel_off);
+        slot.sites.get(idx).copied()
+    }
+
+    /// Removes the slot starting at `slot_rx_addr`; returns `true` if present.
+    pub(crate) fn remove_slot(&self, slot_rx_addr: usize) -> bool {
+        let mut map = match self.slots.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(&slot_rx_addr).is_some()
+    }
+
+    /// Clears all published slot entries (used after a QSBR-synchronized cache flush).
+    pub(crate) fn clear(&self) {
+        let mut map = match self.slots.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.clear();
+    }
+}
 
 /// Half-open virtual byte span `[start, end)` passed to [`JitCodeCache::invalidate_ranges_in_mode`].
 #[derive(Clone, Copy)]
@@ -51,12 +230,71 @@ pub(crate) fn validate_trap_sites(
 }
 
 impl JitCodeCache {
-    /// Flushes all buffered trap-site entries into `HostPcMap` via a single
-    /// `insert_batch_with_recovery` call (at most one CoW snapshot copy per touched slab).
+    /// Returns `true` when the host W^X staging model (`DualVa`: Linux, Android, FreeBSD, Windows)
+    /// supports live atomic direct-branch and hook-site patching without revoking `PROT_EXEC`.
+    ///
+    /// Returns `false` on single-VA targets (including Apple Silicon `MAP_JIT` and Intel macOS
+    /// `mprotect` W^X) where `cit` rejects live direct patching and the runtime falls back cleanly
+    /// to dispatcher/IBTC execution and invalidation-based breakpoints.
+    #[inline]
+    #[must_use]
+    pub const fn supports_live_patching() -> bool {
+        cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "windows"
+        ))
+    }
+
+    /// Returns `true` when `Tier1 -> Tier2` direct tail-chaining and promotion retargeting are
+    /// ABI-compatible on this target (`false` on `aarch64` Unix where Tier-1 uses AAPCS64 `x0`
+    /// while Cranelift Tier-2 uses `CallConv::Tail` `x2`).
+    #[inline]
+    #[must_use]
+    pub const fn allows_mixed_tier_chaining() -> bool {
+        ALLOW_MIXED_TIER_CHAIN
+    }
+
+    /// Returns `true` when host-PC trap-site indexing is active (either via lock-free
+    /// `cit::HostPcMap` on contiguous VA windows or the portable fallback index on standalone slab
+    /// pools such as Apple Silicon `MAP_JIT` and Windows).
+    #[inline]
+    #[must_use]
+    pub const fn has_host_pc_map(&self) -> bool {
+        self.pc_map.is_some() || self.fallback_pc_map.is_some()
+    }
+
+    /// Switches an empty cache into the portable fallback PC-map mode (matching Apple Silicon
+    /// `MAP_JIT` / Windows standalone slab pools) for cross-platform unit testing.
+    #[cfg(test)]
+    pub(crate) fn enable_fallback_pc_map_for_test(&mut self) {
+        self.pc_map = None;
+        self.fallback_pc_map = Some(FallbackPcMap::new());
+    }
+
+    /// Clears the breakpoint hook trampoline to simulate targets without live hook-site patching
+    /// (such as Apple Silicon `MAP_JIT`) during unit tests.
+    #[cfg(test)]
+    pub(crate) fn disable_bp_trampoline_for_test(&mut self) {
+        drop(self.bp_trampoline.take());
+    }
+
+    /// Removes `rx` immediately from whichever host PC-map backend is active (rollback path).
+    pub(crate) fn remove_pc_map_slot_now(&self, rx: usize) {
+        if let Some(map) = &self.pc_map {
+            let _removed = map.remove_slots(&[rx]);
+        } else if let Some(fallback) = &self.fallback_pc_map {
+            let _removed = fallback.remove_slot(rx);
+        }
+    }
+
+    /// Flushes all buffered trap-site entries into `HostPcMap` (or the portable fallback index) in
+    /// one batch (at most one CoW snapshot copy per touched slab on `HostPcMap`).
     pub(crate) fn flush_pending_pc_map(&self) -> Result<(), JitError> {
-        let Some(map) = &self.pc_map else {
+        if !self.has_host_pc_map() {
             return Ok(());
-        };
+        }
         let mut guard = match self.pending_pc_map.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -64,18 +302,25 @@ impl JitCodeCache {
         if guard.is_empty() {
             return Ok(());
         }
-        let batch: Vec<BatchPcEntry<'_>> = guard
-            .iter()
-            .map(|e| BatchPcEntry {
-                slot_rx_addr: e.rx,
-                slot_len: e.len,
-                sites: &e.sites,
-                recovery_sites: &[],
-            })
-            .collect();
-        let res = map.insert_batch_with_recovery(&batch);
-        guard.clear();
-        res.map_err(|err| JitError::PcMap(err.to_string()))
+        if let Some(map) = &self.pc_map {
+            let batch: Vec<BatchPcEntry<'_>> = guard
+                .iter()
+                .map(|e| BatchPcEntry {
+                    slot_rx_addr: e.rx,
+                    slot_len: e.len,
+                    sites: &e.sites,
+                    recovery_sites: &[],
+                })
+                .collect();
+            let res = map.insert_batch_with_recovery(&batch);
+            guard.clear();
+            res.map_err(|err| JitError::PcMap(err.to_string()))
+        } else if let Some(fallback) = &self.fallback_pc_map {
+            fallback.insert_batch_drain(&mut guard)
+        } else {
+            guard.clear();
+            Ok(())
+        }
     }
 
     /// Removes `rx` from the pending `HostPcMap` buffer if it has not yet been flushed; returns
@@ -113,17 +358,33 @@ impl JitCodeCache {
             };
             if block.key.pc == pc {
                 if let (Some(site), Some(tramp)) = (block.hook_site, &self.bp_trampoline) {
-                    let _out = enable_hook_site(
+                    match enable_hook_site(
                         &block.slot,
                         site,
                         tramp.as_ptr().addr(),
                         Some(&self.qsbr),
-                    )
-                    .map_err(|err| JitError::Chain(err.to_string()))?;
-                    armed += 1;
+                    ) {
+                        Ok(_out) => {
+                            if let Some(block_mut) = self.blocks.get_mut(&key) {
+                                block_mut.hook_armed = true;
+                            }
+                            armed += 1;
+                        }
+                        Err(
+                            ChainError::Alloc(AllocError::Unsupported(_))
+                            | ChainError::Reloc(RelocError::RangeOverflow { .. }),
+                        ) => {
+                            // Live hook-site patching is unavailable (e.g. single-VA `MAP_JIT` or
+                            // out-of-range trampoline): invalidate and unchain like Tier-2 so the
+                            // dispatcher's `emu.has_breakpoint(pc)` check fires reliably.
+                            interior.push(key);
+                        }
+                        Err(err) => return Err(JitError::Chain(err.to_string())),
+                    }
                 } else {
-                    // Block lacks an inline hook site (e.g. Tier-2); unchain and invalidate so
-                    // chained predecessors cannot bypass the breakpoint.
+                    // Block lacks an inline hook site (e.g. Tier-2) or live hook patching is
+                    // unavailable on this host; unchain and invalidate so chained predecessors
+                    // cannot bypass the breakpoint.
                     interior.push(key);
                 }
             } else if block.covers_pc(pc) {
@@ -151,12 +412,19 @@ impl JitCodeCache {
         };
         let mut disarmed = 0usize;
         for key in keys {
-            if let Some(block) = self.blocks.get(&key)
-                && block.key.pc == pc
-                && let Some(site) = block.hook_site
-            {
-                let _out = disable_hook_site(&block.slot, site, Some(&self.qsbr))
+            let disarm_target = self.blocks.get(&key).and_then(|block| {
+                if block.key.pc == pc && block.hook_armed {
+                    block.hook_site.map(|site| (block.slot.clone(), site))
+                } else {
+                    None
+                }
+            });
+            if let Some((slot, site)) = disarm_target {
+                let _out = disable_hook_site(&slot, site, Some(&self.qsbr))
                     .map_err(|err| JitError::Chain(err.to_string()))?;
+                if let Some(block_mut) = self.blocks.get_mut(&key) {
+                    block_mut.hook_armed = false;
+                }
                 disarmed += 1;
             }
         }

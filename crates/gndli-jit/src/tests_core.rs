@@ -488,11 +488,17 @@ fn cache_slab_stride_alignment_and_batched_pc_map_lookup() {
         ..JitConfig::default()
     };
     let mut cache = crate::JitCodeCache::new(&cfg, None).expect("new cache");
+    assert!(cache.has_host_pc_map());
     if let Some(info) = cache.arena().window_info() {
-        // On 4 KiB host pages, 256 KiB trims to 248 KiB (256 KiB stride -> 128 slabs in 32 MiB)
-        // instead of wasting 50% in a 512 KiB stride (64 slabs).
-        if info.slab_capacity == 248 * 1024 {
-            assert_eq!(info.max_slabs, 128);
+        let expected_cap = crate::runtime_inv::aligned_slab_capacity(
+            cfg.arena_bytes,
+            cfg.slab_bytes,
+            info.guard_len,
+        );
+        assert_eq!(info.slab_capacity, expected_cap);
+        if expected_cap < cfg.slab_bytes {
+            assert_eq!(info.slab_stride, cfg.slab_bytes);
+            assert_eq!(info.max_slabs, cfg.arena_bytes / cfg.slab_bytes);
         }
     }
     let mut stats = crate::JitStats::default();
@@ -539,4 +545,301 @@ fn cache_slab_stride_alignment_and_batched_pc_map_lookup() {
         .expect("invalidate");
     assert_eq!(inv, 1);
     assert!(cache.lookup_host_pc(rx).is_none());
+}
+
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[test]
+fn aligned_slab_capacity_supports_4k_16k_and_64k_pages() {
+    use crate::runtime_inv::aligned_slab_capacity;
+    let arena = 32 * 1024 * 1024;
+    let slab = 256 * 1024;
+    for (page, expected_cap) in [
+        (4 * 1024, 248 * 1024),
+        (16 * 1024, 224 * 1024),
+        (64 * 1024, 128 * 1024),
+    ] {
+        let cap = aligned_slab_capacity(arena, slab, page);
+        assert_eq!(cap, expected_cap, "page={page}");
+        assert!(cap.is_multiple_of(page));
+        assert_eq!(cit::slab_va_stride(cap, page), Some(slab));
+        assert_eq!(arena / slab, 128);
+    }
+    // 64 KiB slabs trim on 4 KiB and 16 KiB hosts, but remain untrimmed on 64 KiB hosts.
+    assert_eq!(
+        aligned_slab_capacity(8 * 1024 * 1024, 64 * 1024, 4 * 1024),
+        56 * 1024
+    );
+    assert_eq!(
+        aligned_slab_capacity(8 * 1024 * 1024, 64 * 1024, 16 * 1024),
+        32 * 1024
+    );
+    assert_eq!(
+        aligned_slab_capacity(8 * 1024 * 1024, 64 * 1024, 64 * 1024),
+        64 * 1024
+    );
+    // Non-power-of-two, tiny-arena, or invalid page size inputs preserve `slab_bytes`.
+    assert_eq!(aligned_slab_capacity(arena, 96 * 1024, 4 * 1024), 96 * 1024);
+    assert_eq!(aligned_slab_capacity(slab, slab, 16 * 1024), slab);
+    assert_eq!(aligned_slab_capacity(arena, slab, 0), slab);
+}
+
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[test]
+fn fallback_pc_map_matches_host_pc_map_semantics() {
+    use crate::runtime_inv::{FallbackPcMap, PendingPcEntry};
+    use cit::TrapSiteRecord;
+
+    let map = FallbackPcMap::new();
+    let s1 = TrapSiteRecord {
+        native_end_off: 8,
+        guest_pc: 0x1000,
+        pcode_sub_idx: 0,
+        insns_retired_in_passage: 0,
+        live_reg_flush_id: 0,
+    };
+    let s2 = TrapSiteRecord {
+        native_end_off: 16,
+        guest_pc: 0x1004,
+        pcode_sub_idx: 1,
+        insns_retired_in_passage: 1,
+        live_reg_flush_id: 0,
+    };
+    let s3 = TrapSiteRecord {
+        native_end_off: 12,
+        guest_pc: 0x2000,
+        pcode_sub_idx: 0,
+        insns_retired_in_passage: 0,
+        live_reg_flush_id: 0,
+    };
+    let mut batch = vec![
+        PendingPcEntry {
+            rx: 0x1000_0000,
+            len: 16,
+            sites: vec![s1, s2],
+        },
+        PendingPcEntry {
+            rx: 0x1000_0040,
+            len: 12,
+            sites: vec![s3],
+        },
+    ];
+    map.insert_batch_drain(&mut batch).expect("insert batch");
+    assert!(batch.is_empty());
+
+    assert!(map.lookup(0x0FFF_FFFF).is_none());
+    assert_eq!(map.lookup(0x1000_0000), Some(s1));
+    assert_eq!(map.lookup(0x1000_0007), Some(s1));
+    assert_eq!(map.lookup(0x1000_0008), Some(s2));
+    assert_eq!(map.lookup(0x1000_000F), Some(s2));
+    assert!(map.lookup(0x1000_0010).is_none());
+    assert!(map.lookup(0x1000_003F).is_none());
+    assert_eq!(map.lookup(0x1000_0040), Some(s3));
+    assert_eq!(map.lookup(0x1000_004B), Some(s3));
+    assert!(map.lookup(0x1000_004C).is_none());
+
+    // Overlapping batch must fail atomically without mutating existing entries or inserting partial items.
+    let mut bad_overlap = vec![
+        PendingPcEntry {
+            rx: 0x1000_0100,
+            len: 16,
+            sites: vec![s1],
+        },
+        PendingPcEntry {
+            rx: 0x1000_0008,
+            len: 16,
+            sites: vec![s1],
+        },
+    ];
+    assert!(map.insert_batch_drain(&mut bad_overlap).is_err());
+    assert!(map.lookup(0x1000_0100).is_none());
+    assert_eq!(map.lookup(0x1000_0000), Some(s1));
+
+    // Intra-batch overlap and out-of-bounds trap site must also be rejected atomically.
+    let mut bad_intra = vec![
+        PendingPcEntry {
+            rx: 0x1000_0200,
+            len: 16,
+            sites: vec![s1],
+        },
+        PendingPcEntry {
+            rx: 0x1000_0208,
+            len: 16,
+            sites: vec![s1],
+        },
+    ];
+    assert!(map.insert_batch_drain(&mut bad_intra).is_err());
+    assert!(map.lookup(0x1000_0200).is_none());
+
+    let mut bad_site = vec![PendingPcEntry {
+        rx: 0x1000_0300,
+        len: 4,
+        sites: vec![s1],
+    }];
+    assert!(map.insert_batch_drain(&mut bad_site).is_err());
+    assert!(map.lookup(0x1000_0300).is_none());
+
+    assert!(map.remove_slot(0x1000_0000));
+    assert!(!map.remove_slot(0x1000_0000));
+    assert!(map.lookup(0x1000_0000).is_none());
+    assert_eq!(map.lookup(0x1000_0040), Some(s3));
+
+    map.clear();
+    assert!(map.lookup(0x1000_0040).is_none());
+}
+
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[test]
+fn cache_fallback_pc_map_mode_and_unpatchable_breakpoint_fallback() {
+    use cit::{HookSiteKind, PatchableHookSite, SlabPoolClass, TrapSiteRecord};
+    let cfg = JitConfig {
+        enable_host_pc_map: true,
+        ..JitConfig::default()
+    };
+    let mut cache = crate::JitCodeCache::new(&cfg, None).expect("new cache");
+    // Exercise the exact Apple Silicon `MAP_JIT` / Windows standalone-slab path on every host.
+    cache.enable_fallback_pc_map_for_test();
+    cache.disable_bp_trampoline_for_test();
+    assert!(cache.has_host_pc_map());
+    assert!(cache.pc_map().is_none());
+
+    let mut stats = crate::JitStats::default();
+    let alloc_dummy = |c: &mut crate::JitCodeCache, s: &mut crate::JitStats, tier: ExecTier| {
+        c.alloc_slot(32, tier, SlabPoolClass::Cold, s, |dst, _| {
+            dst.fill(0x90);
+            Ok(())
+        })
+        .expect("alloc")
+        .0
+    };
+    let slot1 = alloc_dummy(&mut cache, &mut stats, ExecTier::Tier1);
+    let rx1 = slot1.as_ptr().addr();
+    let key1 = crate::BlockKey::new(0x3000, ContextState::default(), &[9u8; 32]);
+    let hook_kind = if cfg!(target_arch = "aarch64") {
+        HookSiteKind::Aarch64BlImm26
+    } else {
+        HookSiteKind::X86CallRel32Qword
+    };
+    let hook = PatchableHookSite {
+        patch_offset: 0,
+        len: hook_kind.word_bytes(),
+        kind: hook_kind,
+    };
+    let promoted = cache
+        .insert_block(
+            crate::InsertBlockSpec {
+                key: key1,
+                tier: ExecTier::Tier1,
+                byte_len: 8,
+                insn_count: 2,
+                pcode_ops: 2,
+                min_regs_bytes: 0,
+                min_unique_bytes: 0,
+                slot: slot1,
+                trap_sites: vec![
+                    TrapSiteRecord {
+                        native_end_off: 16,
+                        guest_pc: 0x3000,
+                        pcode_sub_idx: 0,
+                        insns_retired_in_passage: 0,
+                        live_reg_flush_id: 0,
+                    },
+                    TrapSiteRecord {
+                        native_end_off: 32,
+                        guest_pc: 0x3004,
+                        pcode_sub_idx: 0,
+                        insns_retired_in_passage: 1,
+                        live_reg_flush_id: 0,
+                    },
+                ],
+                hook_site: Some(hook),
+                chain_exits: Vec::new(),
+                extra_ranges: Vec::new(),
+            },
+            &mut stats,
+        )
+        .expect("insert t1");
+    assert!(!promoted);
+    assert_eq!(cache.lookup_host_pc(rx1).expect("site0").guest_pc, 0x3000);
+    assert_eq!(
+        cache.lookup_host_pc(rx1 + 16).expect("site1").guest_pc,
+        0x3004
+    );
+    assert!(cache.lookup_host_pc(rx1 + 32).is_none());
+
+    // Without a live breakpoint trampoline (Apple Silicon `MAP_JIT`), `enable_breakpoint` must
+    // invalidate the Tier-1 block cleanly instead of failing with `Unsupported`, and
+    // `disable_breakpoint` must succeed cleanly.
+    let armed = cache.enable_breakpoint(0x3000, &mut stats).expect("bp on");
+    assert_eq!(armed, 0);
+    assert!(cache.get(&key1).is_none());
+    assert!(cache.lookup_host_pc(rx1).is_none());
+    assert_eq!(cache.disable_breakpoint(0x3000).expect("bp off"), 0);
+
+    // Re-insert, promote T1 -> T2, verify old RX retires and new RX resolves, then flush_all.
+    let slot_a = alloc_dummy(&mut cache, &mut stats, ExecTier::Tier1);
+    let rx_a = slot_a.as_ptr().addr();
+    let _p1 = cache
+        .insert_block(
+            crate::InsertBlockSpec {
+                key: key1,
+                tier: ExecTier::Tier1,
+                byte_len: 4,
+                insn_count: 1,
+                pcode_ops: 1,
+                min_regs_bytes: 0,
+                min_unique_bytes: 0,
+                slot: slot_a,
+                trap_sites: vec![TrapSiteRecord {
+                    native_end_off: 32,
+                    guest_pc: 0x3000,
+                    pcode_sub_idx: 0,
+                    insns_retired_in_passage: 0,
+                    live_reg_flush_id: 0,
+                }],
+                hook_site: None,
+                chain_exits: Vec::new(),
+                extra_ranges: Vec::new(),
+            },
+            &mut stats,
+        )
+        .expect("reinsert t1");
+    assert_eq!(cache.lookup_host_pc(rx_a).expect("rx_a").guest_pc, 0x3000);
+
+    let slot_b = alloc_dummy(&mut cache, &mut stats, ExecTier::Tier2);
+    let rx_b = slot_b.as_ptr().addr();
+    let promoted2 = cache
+        .insert_block(
+            crate::InsertBlockSpec {
+                key: key1,
+                tier: ExecTier::Tier2,
+                byte_len: 4,
+                insn_count: 1,
+                pcode_ops: 1,
+                min_regs_bytes: 0,
+                min_unique_bytes: 0,
+                slot: slot_b,
+                trap_sites: vec![TrapSiteRecord {
+                    native_end_off: 32,
+                    guest_pc: 0x3000,
+                    pcode_sub_idx: 0,
+                    insns_retired_in_passage: 0,
+                    live_reg_flush_id: 0,
+                }],
+                hook_site: None,
+                chain_exits: Vec::new(),
+                extra_ranges: Vec::new(),
+            },
+            &mut stats,
+        )
+        .expect("promote t2");
+    assert!(promoted2);
+    let _reclaimed = cache.qsbr().try_reclaim();
+    if rx_a != rx_b {
+        assert!(cache.lookup_host_pc(rx_a).is_none());
+    }
+    assert_eq!(cache.lookup_host_pc(rx_b).expect("rx_b").guest_pc, 0x3000);
+
+    let flushed = cache.flush_all(&mut stats).expect("flush");
+    assert_eq!(flushed, 1);
+    assert!(cache.lookup_host_pc(rx_b).is_none());
 }

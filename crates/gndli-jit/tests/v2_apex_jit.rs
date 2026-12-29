@@ -20,8 +20,8 @@ use gndli_emu::{
     VaAccess, VaTranslation, VaTranslator,
 };
 use gndli_jit::{
-    BlockKey, CompactBlockKey, JitConfig, JitContext, JitEngine, JitExitReason, JitHelpers,
-    STORE_STATUS_ABORT, ShadowJitFrame, TierPolicy, host_simd_tier_name,
+    BlockKey, CompactBlockKey, JitCodeCache, JitConfig, JitContext, JitEngine, JitExitReason,
+    JitHelpers, STORE_STATUS_ABORT, ShadowJitFrame, TierPolicy, host_simd_tier_name,
 };
 use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef, RegisterMap,
@@ -777,10 +777,8 @@ fn cross_domain_chaining_is_refused() {
         .get(&key_caller)
         .expect("caller");
     if !caller_after.chain_exits.is_empty() {
-        assert_eq!(
-            caller_after.chain_exits[0].linked_target,
-            Some(key_callee_user)
-        );
+        let expected = JitCodeCache::supports_live_patching().then_some(key_callee_user);
+        assert_eq!(caller_after.chain_exits[0].linked_target, expected);
     }
 }
 

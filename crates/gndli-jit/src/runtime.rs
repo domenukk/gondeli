@@ -23,23 +23,14 @@ use gndli_sleigh::ContextState;
 use crate::abi::{BlockKey, JitEntryFn, JitStats};
 use crate::error::JitError;
 use crate::l1::{build_bp_trampoline, register_perf_symbol, tier_function_kind};
-use crate::runtime_inv::{PC_MAP_BATCH_FLUSH, PendingPcEntry, validate_trap_sites};
+use crate::runtime_inv::{
+    ALLOW_MIXED_TIER_CHAIN, FallbackPcMap, PC_MAP_BATCH_FLUSH, PendingPcEntry,
+    aligned_slab_capacity, host_page_size, validate_trap_sites,
+};
 use crate::tiering::{ExecTier, JitConfig};
 
 /// Default capacity of the out-of-heap 64-bit forward-edge CFI [`CodePointerTable64`].
 const DEFAULT_CPT_CAPACITY: usize = 65_536;
-
-/// Assumed default host page size (`4 KiB`) used to align power-of-two slab capacities cleanly
-/// inside `cit::slab_va_stride` (falls back to the caller's exact `slab_bytes` on larger pages).
-const DEFAULT_HOST_PAGE_BYTES: usize = 4_096;
-
-/// Whether direct `Tier1 -> Tier2` tail chaining and promotion retargeting are ABI-compatible.
-///
-/// On `aarch64` Unix, Tier-1 exports standard AAPCS64 (`x0` arg / `w0` return) while Cranelift
-/// `0.138` Tier-2 uses `CallConv::Tail` (`x2` arg / `w2` return), so `T1 -> T1` and `T2 -> T2`
-/// chain directly while `T1 -> T2` returns cleanly to the dispatcher.
-const ALLOW_MIXED_TIER_CHAIN: bool =
-    !cfg!(all(target_arch = "aarch64", not(target_os = "windows")));
 
 /// One patchable direct-branch exit embedded inside a compiled [`CompiledBlock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +70,8 @@ pub struct CompiledBlock {
     pub cpt_handle: CodePointerHandle64,
     /// Optional zero-overhead patchable breakpoint hook site at block entry.
     pub hook_site: Option<PatchableHookSite>,
+    /// `true` when `hook_site` is currently patched live to the breakpoint trampoline.
+    pub(crate) hook_armed: bool,
     /// Patchable direct-branch exits emitted at block tails.
     pub chain_exits: Vec<ChainExit>,
     /// Monotonic version counter bumped when promoting `T1 -> T2` so reverse edges migrate cleanly.
@@ -157,6 +150,7 @@ pub struct JitCodeCache {
     arena: JitPageArena,
     pub(crate) qsbr: QsbrDomain,
     pub(crate) pc_map: Option<HostPcMap>,
+    pub(crate) fallback_pc_map: Option<FallbackPcMap>,
     pub(crate) pending_pc_map: Mutex<Vec<PendingPcEntry>>,
     pub(crate) cpt: CodePointerTable64,
     pub(crate) chains: ReverseChainList<ChainKey>,
@@ -188,7 +182,7 @@ impl core::fmt::Debug for JitCodeCache {
             .field("epoch", &self.epoch)
             .field("max_regs_bytes", &self.max_regs_bytes)
             .field("max_unique_bytes", &self.max_unique_bytes)
-            .field("has_pc_map", &self.pc_map.is_some())
+            .field("has_pc_map", &self.has_host_pc_map())
             .finish_non_exhaustive()
     }
 }
@@ -205,16 +199,17 @@ impl JitCodeCache {
         } else {
             WxPatchMode::PersistentRw
         };
-        // Trim two guard pages off power-of-two `slab_bytes` (e.g. 256 KiB -> 248 KiB on 4 KiB
-        // pages) so `cit::slab_va_stride(cap + 2*page)` does not double the VA stride and waste
-        // 50% of `arena_bytes`; fall back to exact `slab_bytes` on larger host page sizes.
-        let arena = if config.slab_bytes >= 64 * 1024
-            && config.slab_bytes.is_power_of_two()
-            && config.arena_bytes >= config.slab_bytes.saturating_mul(2)
-        {
-            let trimmed = config.slab_bytes - 2 * DEFAULT_HOST_PAGE_BYTES;
-            match JitPageArena::with_va_window_slab_size_and_mode(config.arena_bytes, trimmed, mode)
-            {
+        // Trim two runtime OS guard pages off power-of-two `slab_bytes` so `cit::slab_va_stride`
+        // stays equal to `slab_bytes` on 4 KiB, 16 KiB (Apple Silicon), and 64 KiB hosts instead
+        // of doubling the stride and wasting 50% of `arena_bytes`.
+        let aligned_cap =
+            aligned_slab_capacity(config.arena_bytes, config.slab_bytes, host_page_size());
+        let arena = if aligned_cap != config.slab_bytes {
+            match JitPageArena::with_va_window_slab_size_and_mode(
+                config.arena_bytes,
+                aligned_cap,
+                mode,
+            ) {
                 Ok(a) => a,
                 Err(_err) => JitPageArena::with_va_window_slab_size_and_mode(
                     config.arena_bytes,
@@ -238,17 +233,19 @@ impl JitCodeCache {
         let qsbr = QsbrDomain::new();
         arena.attach_qsbr(&qsbr);
 
-        let pc_map = if config.enable_host_pc_map {
+        let (pc_map, fallback_pc_map) = if config.enable_host_pc_map {
             match arena.create_pc_map() {
                 Some(Ok(map)) => {
                     map.attach_qsbr(qsbr.clone());
-                    Some(map)
+                    (Some(map), None)
                 }
                 Some(Err(err)) => return Err(JitError::PcMap(err.to_string())),
-                None => None,
+                // Standalone slab pools (Apple Silicon `MAP_JIT`, Windows) have no contiguous VA
+                // window for `cit::HostPcMap`; maintain an equivalent portable index instead.
+                None => (None, Some(FallbackPcMap::new())),
             }
         } else {
-            None
+            (None, None)
         };
 
         let single_exec_certified = AtomicBool::new(false);
@@ -262,20 +259,26 @@ impl JitCodeCache {
             single_exec_certified.store(true, Ordering::Release);
         }
 
-        let bp_trampoline = match bp_hook_fn {
-            Some(addr) => build_bp_trampoline(&arena, addr)?,
-            None => None,
+        let bp_trampoline = if Self::supports_live_patching() {
+            match bp_hook_fn {
+                Some(addr) => build_bp_trampoline(&arena, addr)?,
+                None => None,
+            }
+        } else {
+            None
         };
+        let has_pc_map = pc_map.is_some() || fallback_pc_map.is_some();
 
         Ok(Self {
             arena,
             qsbr,
-            pending_pc_map: Mutex::new(if pc_map.is_some() {
+            pending_pc_map: Mutex::new(if has_pc_map {
                 Vec::with_capacity(PC_MAP_BATCH_FLUSH)
             } else {
                 Vec::new()
             }),
             pc_map,
+            fallback_pc_map,
             cpt: CodePointerTable64::new(DEFAULT_CPT_CAPACITY),
             chains: ReverseChainList::new(),
             // Direct-only chaining leaves the indirect table empty; reserve 0 slots until wired.
@@ -465,11 +468,19 @@ impl JitCodeCache {
     #[inline]
     #[must_use]
     pub fn lookup_host_pc(&self, host_rx_addr: usize) -> Option<TrapSiteRecord> {
-        let map = self.pc_map.as_ref()?;
+        if !self.has_host_pc_map() {
+            return None;
+        }
         if let Err(_err) = self.flush_pending_pc_map() {
             return None;
         }
-        map.lookup(host_rx_addr)
+        if let Some(map) = &self.pc_map {
+            map.lookup(host_rx_addr)
+        } else if let Some(fallback) = &self.fallback_pc_map {
+            fallback.lookup(host_rx_addr)
+        } else {
+            None
+        }
     }
 
     /// Checks whether the arena is at or above `flush_high_water_bps` (or full) and runs
@@ -595,7 +606,7 @@ impl JitCodeCache {
             }
         };
 
-        let has_pc_map_entry = self.pc_map.is_some() && !spec.trap_sites.is_empty();
+        let has_pc_map_entry = self.has_host_pc_map() && !spec.trap_sites.is_empty();
         if has_pc_map_entry {
             if let Err(err) = validate_trap_sites(&spec.trap_sites, new_len) {
                 let _revoked = self.cpt.revoke_handle(new_handle);
@@ -617,20 +628,24 @@ impl JitCodeCache {
             }
         }
 
-        // Arm entry hook site immediately if a breakpoint is already set on `spec.key.pc`.
+        // Arm entry hook site immediately if a breakpoint is already set on `spec.key.pc` and
+        // the host supports live W^X hook-site patching.
+        let mut hook_armed = false;
         if self.breakpoints.contains(&spec.key.pc)
             && let (Some(site), Some(tramp)) = (spec.hook_site, &self.bp_trampoline)
-            && let Err(err) =
-                enable_hook_site(&spec.slot, site, tramp.as_ptr().addr(), Some(&self.qsbr))
         {
-            if has_pc_map_entry
-                && !self.take_pending_pc_map(new_rx)
-                && let Some(map) = &self.pc_map
-            {
-                let _removed = map.remove_slots(&[new_rx]);
+            match enable_hook_site(&spec.slot, site, tramp.as_ptr().addr(), Some(&self.qsbr)) {
+                Ok(_out) => {
+                    hook_armed = true;
+                }
+                Err(err) => {
+                    if has_pc_map_entry && !self.take_pending_pc_map(new_rx) {
+                        self.remove_pc_map_slot_now(new_rx);
+                    }
+                    let _revoked = self.cpt.revoke_handle(new_handle);
+                    return Err(JitError::Chain(err.to_string()));
+                }
             }
-            let _revoked = self.cpt.revoke_handle(new_handle);
-            return Err(JitError::Chain(err.to_string()));
         }
 
         let prev = self.blocks.remove(&spec.key);
@@ -742,6 +757,7 @@ impl JitCodeCache {
             slot: spec.slot,
             cpt_handle: new_handle,
             hook_site: spec.hook_site,
+            hook_armed,
             chain_exits: spec.chain_exits,
             chain_version: next_version,
             extra_ranges: spec.extra_ranges,
@@ -785,7 +801,7 @@ impl JitCodeCache {
     /// Attempts to link every unchained direct exit of `src_key` to matching compiled successors
     /// (including self-loops) when `enable_chaining` is `true`.
     pub fn link_outgoing(&mut self, src_key: BlockKey, stats: &mut JitStats) {
-        if !self.enable_chaining {
+        if !self.enable_chaining || !Self::supports_live_patching() {
             return;
         }
         self.bind_current_thread();
@@ -860,7 +876,7 @@ impl JitCodeCache {
 
     /// Patches every pending incoming exit targeting the newly inserted `dst_key`.
     pub fn link_incoming(&mut self, dst_key: BlockKey, stats: &mut JitStats) {
-        if !self.enable_chaining {
+        if !self.enable_chaining || !Self::supports_live_patching() {
             return;
         }
         self.bind_current_thread();
@@ -926,7 +942,7 @@ impl JitCodeCache {
     }
 
     fn apply_edges(&mut self, edges: Vec<PendingEdge>, stats: &mut JitStats) {
-        if edges.is_empty() {
+        if edges.is_empty() || !Self::supports_live_patching() {
             return;
         }
         if edges.len() >= 2 {
@@ -1042,6 +1058,9 @@ impl JitCodeCache {
             .arena
             .code_cache_flush_chained(&self.chains, slots, &self.qsbr, self.pc_map.as_ref())
             .map_err(|err| JitError::Chain(err.to_string()))?;
+        if let Some(fallback) = &self.fallback_pc_map {
+            fallback.clear();
+        }
         let _reclaimed = self.qsbr.try_reclaim();
         stats.flushes = stats.flushes.saturating_add(1);
         stats.active_slots = 0;
@@ -1051,17 +1070,23 @@ impl JitCodeCache {
     pub(crate) fn retire_slot_and_pc_map(&self, slot: ExecutableSlabSlot, has_pc_map_entry: bool) {
         let rx = slot.as_ptr().addr();
         slot.revoke_handle_only();
-        if has_pc_map_entry
-            && !self.take_pending_pc_map(rx)
-            && let Some(map) = self.pc_map.clone()
-        {
-            let _ep = self.qsbr.retire(move || {
-                let _removed = map.remove_slots(&[rx]);
-                drop(slot);
-            });
-        } else {
-            let _ep = self.qsbr.retire_slot(slot);
+        if has_pc_map_entry && !self.take_pending_pc_map(rx) {
+            if let Some(map) = self.pc_map.clone() {
+                let _ep = self.qsbr.retire(move || {
+                    let _removed = map.remove_slots(&[rx]);
+                    drop(slot);
+                });
+                return;
+            }
+            if let Some(fallback) = self.fallback_pc_map.clone() {
+                let _ep = self.qsbr.retire(move || {
+                    let _removed = fallback.remove_slot(rx);
+                    drop(slot);
+                });
+                return;
+            }
         }
+        let _ep = self.qsbr.retire_slot(slot);
     }
 
     /// Re-links all unchained exits of `src_key` if a successor was compiled at `target_pc` under
@@ -1117,6 +1142,9 @@ impl Drop for JitCodeCache {
             drop(err);
         }
         let _reclaimed = self.qsbr.try_reclaim();
+        if let Some(fallback) = &self.fallback_pc_map {
+            fallback.clear();
+        }
         drop(self.bp_trampoline.take());
     }
 }

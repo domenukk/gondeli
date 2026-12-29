@@ -496,7 +496,7 @@ fn j0_multihop_call_chain_links_exit_block_on_insert() {
         any(target_arch = "x86_64", target_arch = "aarch64"),
         not(target_os = "windows")
     ))]
-    {
+    if gndli_jit::JitCodeCache::supports_live_patching() {
         assert_eq!(eng.stats().chain_links, 4, "all 4 Call edges must chain");
         assert!(
             eng.stats().tier2_entries <= 5,

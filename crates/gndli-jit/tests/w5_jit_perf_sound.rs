@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use gndli_core::{Address, AddressSpaceId, AddressSpaceKind, ArchId, Endianness, Varnode};
 use gndli_emu::{EmuExit, Emulator, EmulatorConfig, PagePerm};
-use gndli_jit::{CompactBlockKey, JitConfig, JitEngine, TierPolicy};
+use gndli_jit::{CompactBlockKey, JitCodeCache, JitConfig, JitEngine, TierPolicy};
 use gndli_sleigh::{
     ContextFieldDef, ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef,
     RegisterMap, SleighError, SpaceDef, UserOpId,
@@ -908,10 +908,12 @@ fn arm_store_span_interworking_and_cross_ctx_chain() {
     };
     let mut jit_i = JitEngine::new(cfg).expect("jit");
     let _exj = jit_i.run(&mut ei, 300).expect("run");
-    assert!(
-        jit_i.stats().chain_links >= 2,
-        "expected cross-ctx_w0 Tier-1 chain links"
-    );
+    if JitCodeCache::supports_live_patching() {
+        assert!(
+            jit_i.stats().chain_links >= 2,
+            "expected cross-ctx_w0 Tier-1 chain links"
+        );
+    }
     assert_eq!(read_u64(&ei, R_B) as u32, 0x11);
     assert_eq!(read_u64(&ei, R_C) as u32, 0x22);
 

@@ -280,6 +280,7 @@ fn enable_host_pc_map_defaults_false_and_opts_in() {
     assert!(def.single_vcpu);
     let c_off = JitCodeCache::new(&def, None).expect("cache off");
     assert!(c_off.pc_map().is_none());
+    assert!(!c_off.has_host_pc_map());
     let c_on = JitCodeCache::new(
         &JitConfig {
             enable_host_pc_map: true,
@@ -288,7 +289,10 @@ fn enable_host_pc_map_defaults_false_and_opts_in() {
         None,
     )
     .expect("cache on");
-    assert!(c_on.pc_map().is_some());
+    assert!(c_on.has_host_pc_map());
+    if c_on.arena().window_info().is_some_and(|w| w.base_addr != 0) {
+        assert!(c_on.pc_map().is_some());
+    }
 }
 
 #[test]
@@ -409,16 +413,18 @@ fn cross_thread_code_cache_mutations_and_cross_ctx_promotion_unchain() {
             .expect("insert same");
         cache.link_outgoing(k_same, &mut stats);
 
+        let expected_linked = JitCodeCache::supports_live_patching().then_some(k_target);
         assert_eq!(
             cache.get(&k_cross).expect("cross").chain_exits[0].linked_target,
-            Some(k_target)
+            expected_linked
         );
         assert_eq!(
             cache.get(&k_same).expect("same").chain_exits[0].linked_target,
-            Some(k_target)
+            expected_linked
         );
 
-        // Promote target T1 -> T2: cross-ctx caller MUST be unchained; same-ctx caller relinks.
+        // Promote target T1 -> T2: cross-ctx caller MUST be unchained; same-ctx caller relinks
+        // when both live patching and mixed-tier ABI chaining are supported on the host.
         let s_target_t2 = alloc_nop(&mut cache, &mut stats, ExecTier::Tier2);
         let promoted = cache
             .insert_block(
@@ -445,10 +451,13 @@ fn cross_thread_code_cache_mutations_and_cross_ctx_promotion_unchain() {
             None,
             "cross-ctx T1 -> T2 edge must not be retargeted"
         );
+        let expected_relinked = (JitCodeCache::supports_live_patching()
+            && JitCodeCache::allows_mixed_tier_chaining())
+        .then_some(k_target);
         assert_eq!(
             cache.get(&k_same).expect("same").chain_exits[0].linked_target,
-            Some(k_target),
-            "same-ctx T1 -> T2 edge must be relinked"
+            expected_relinked,
+            "same-ctx T1 -> T2 edge must match host live-patching and mixed-tier ABI support"
         );
 
         let _bp = cache.enable_breakpoint(0x2000, &mut stats).expect("bp on");

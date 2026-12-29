@@ -841,9 +841,11 @@ fn tier2_self_loop_and_two_block_tail_chaining() {
         any(target_arch = "x86_64", target_arch = "aarch64"),
         not(target_os = "windows")
     ))]
-    assert!(
-        eng3.stats().chain_links >= 2,
-        "expected Tier-2 direct tail-call chaining (got {})",
-        eng3.stats().chain_links
-    );
+    if gndli_jit::JitCodeCache::supports_live_patching() {
+        assert!(
+            eng3.stats().chain_links >= 2,
+            "expected Tier-2 direct tail-call chaining (got {})",
+            eng3.stats().chain_links
+        );
+    }
 }

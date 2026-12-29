@@ -660,9 +660,9 @@ fn tier1_chaining_breakpoints_cpt64_pcmap_smc_and_flush() {
     let trap = cache.lookup_host_pc(rx_addr).expect("trap site");
     assert_eq!(trap.guest_pc, 0x6000);
 
-    // Link self-loop and run 100 instructions (50 iterations) in ONE JIT call!
+    // Link self-loop and run: chained targets execute 50 iterations in ONE call; single-VA targets
+    // without live patching execute one unchained iteration cleanly and return `NextBlock`.
     cache.link_outgoing(loop_key, &mut stats);
-    assert_eq!(stats.chain_links, 1);
     let mut env = RunEnv {
         regs: &mut regs,
         uniq: &mut uniq,
@@ -671,42 +671,54 @@ fn tier1_chaining_breakpoints_cpt64_pcmap_smc_and_flush() {
         tlb_w: &[],
     };
     let (r, npc, insns) = run_key(&cache, loop_key, &mut env, 100);
-    assert_eq!(
-        (r, npc, insns),
-        (JitExitReason::BudgetExhausted, 0x6000, 100)
-    );
-    assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 50);
+    if JitCodeCache::supports_live_patching() {
+        assert_eq!(stats.chain_links, 1);
+        assert_eq!(
+            (r, npc, insns),
+            (JitExitReason::BudgetExhausted, 0x6000, 100)
+        );
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 50);
 
-    // Live breakpoint hook site toggles without recompiling!
-    BP_HITS.store(0, Ordering::Relaxed);
-    assert_eq!(cache.enable_breakpoint(0x6000, &mut stats).expect("arm"), 1);
-    let mut env = RunEnv {
-        regs: &mut regs,
-        uniq: &mut uniq,
-        mem: &mut mem,
-        tlb_r: &[],
-        tlb_w: &[],
-    };
-    let (r, npc, insns) = run_key(&cache, loop_key, &mut env, 100);
-    assert_eq!((r, npc, insns), (JitExitReason::Breakpoint, 0x6000, 0));
-    assert_eq!(BP_HITS.load(Ordering::Relaxed), 1);
-    assert_eq!(cache.disable_breakpoint(0x6000).expect("disarm"), 1);
-    let mut env = RunEnv {
-        regs: &mut regs,
-        uniq: &mut uniq,
-        mem: &mut mem,
-        tlb_r: &[],
-        tlb_w: &[],
-    };
-    let (r, _, insns) = run_key(&cache, loop_key, &mut env, 20);
-    assert_eq!((r, insns), (JitExitReason::BudgetExhausted, 20));
-    assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 60);
+        // Live breakpoint hook site toggles without recompiling!
+        BP_HITS.store(0, Ordering::Relaxed);
+        assert_eq!(cache.enable_breakpoint(0x6000, &mut stats).expect("arm"), 1);
+        let mut env = RunEnv {
+            regs: &mut regs,
+            uniq: &mut uniq,
+            mem: &mut mem,
+            tlb_r: &[],
+            tlb_w: &[],
+        };
+        let (r, npc, insns) = run_key(&cache, loop_key, &mut env, 100);
+        assert_eq!((r, npc, insns), (JitExitReason::Breakpoint, 0x6000, 0));
+        assert_eq!(BP_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.disable_breakpoint(0x6000).expect("disarm"), 1);
+        let mut env = RunEnv {
+            regs: &mut regs,
+            uniq: &mut uniq,
+            mem: &mut mem,
+            tlb_r: &[],
+            tlb_w: &[],
+        };
+        let (r, _, insns) = run_key(&cache, loop_key, &mut env, 20);
+        assert_eq!((r, insns), (JitExitReason::BudgetExhausted, 20));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 60);
 
-    // SMC invalidation revokes CPT64 handle and removes HostPcMap entry.
-    assert_eq!(
-        cache.invalidate_range(0x6002, 1, &mut stats).expect("inv"),
-        1
-    );
+        // SMC invalidation revokes CPT64 handle and removes HostPcMap entry.
+        assert_eq!(
+            cache.invalidate_range(0x6002, 1, &mut stats).expect("inv"),
+            1
+        );
+    } else {
+        assert_eq!(stats.chain_links, 0);
+        assert_eq!((r, npc, insns), (JitExitReason::NextBlock, 0x6000, 2));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 1);
+
+        // Without live hook-site patching, `enable_breakpoint` invalidates the block cleanly.
+        assert_eq!(cache.enable_breakpoint(0x6000, &mut stats).expect("arm"), 0);
+        assert!(cache.get(&loop_key).is_none());
+        assert_eq!(cache.disable_breakpoint(0x6000).expect("disarm"), 0);
+    }
     assert!(
         cache
             .cpt()
@@ -714,6 +726,22 @@ fn tier1_chaining_breakpoints_cpt64_pcmap_smc_and_flush() {
             .is_none()
     );
     assert!(cache.lookup_host_pc(rx_addr).is_none());
+    if !JitCodeCache::supports_live_patching() {
+        let k_smc = install_t1(&mut cache, &loop_blk, &isa, &mut stats);
+        let smc_handle = cache.get(&k_smc).expect("blk").cpt_handle;
+        let smc_rx = cache.get(&k_smc).expect("blk").rx_addr();
+        assert_eq!(
+            cache.invalidate_range(0x6002, 1, &mut stats).expect("inv"),
+            1
+        );
+        assert!(
+            cache
+                .cpt()
+                .get_code_ptr_typed(smc_handle, FunctionKind::User0)
+                .is_none()
+        );
+        assert!(cache.lookup_host_pc(smc_rx).is_none());
+    }
 
     // Trigger code_cache_flush_chained via small arena + flush_high_water_bps.
     let _k2 = install_t1(&mut cache, &loop_blk, &isa, &mut stats);
@@ -903,8 +931,25 @@ fn tier1_unary_bool_piece_intra_branch_cross_page_and_two_block_chain() {
         tlb_w: &[],
     };
     let (r, npc, insns) = run_key(&cache, ka, &mut env, 4);
-    assert_eq!((r, npc, insns), (JitExitReason::BudgetExhausted, 0x8000, 4));
-    assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 22);
+    if JitCodeCache::supports_live_patching() {
+        assert_eq!((r, npc, insns), (JitExitReason::BudgetExhausted, 0x8000, 4));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 22);
+    } else {
+        assert_eq!((r, npc, insns), (JitExitReason::NextBlock, 0x8010, 1));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 4);
+        let mut env_b = RunEnv {
+            regs: &mut regs,
+            uniq: &mut uniq,
+            mem: &mut mem,
+            tlb_r: &[],
+            tlb_w: &[],
+        };
+        assert_eq!(
+            run_key(&cache, kb, &mut env_b, 3),
+            (JitExitReason::NextBlock, 0x8000, 1)
+        );
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 8);
+    }
 
     // Replacement of B (simulating T1->T2 promotion): R0 += 10 instead of *= 2.
     let blk_b2 = make_block(vec![make_inst(
@@ -969,8 +1014,25 @@ fn tier1_unary_bool_piece_intra_branch_cross_page_and_two_block_chain() {
         tlb_w: &[],
     };
     let (r, npc, insns) = run_key(&cache, ka, &mut env, 2);
-    assert_eq!((r, npc, insns), (JitExitReason::BudgetExhausted, 0x8000, 2));
-    assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 14);
+    if JitCodeCache::supports_live_patching() {
+        assert_eq!((r, npc, insns), (JitExitReason::BudgetExhausted, 0x8000, 2));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 14);
+    } else {
+        assert_eq!((r, npc, insns), (JitExitReason::NextBlock, 0x8010, 1));
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 4);
+        let mut env_b2 = RunEnv {
+            regs: &mut regs,
+            uniq: &mut uniq,
+            mem: &mut mem,
+            tlb_r: &[],
+            tlb_w: &[],
+        };
+        assert_eq!(
+            run_key(&cache, kb, &mut env_b2, 1),
+            (JitExitReason::BudgetExhausted, 0x8000, 1)
+        );
+        assert_eq!(u64::from_le_bytes(regs[0..8].try_into().expect("8")), 14);
+    }
 }
 
 #[test]

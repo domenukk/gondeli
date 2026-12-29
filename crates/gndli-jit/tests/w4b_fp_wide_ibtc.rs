@@ -345,6 +345,9 @@ fn float_scalar_strict_softfloat_parity_and_flags() {
                 );
             }
         }
+        // Strict softfloat (`MXCSR.DE` subnormal tracking) only qualifies for Tier-2 on `x86_64`;
+        // non-`x86_64` hosts fall back to exact Tier-0 softfloat (verified bit/flag-exact above).
+        #[cfg(target_arch = "x86_64")]
         assert!(
             jit.stats().tier2_compiles >= 1 && jit.stats().tier2_insns >= 100,
             "{name}: expected real Tier-2 execution, got {:?}",
@@ -1031,6 +1034,7 @@ fn float32_binary_const_fdiv_and_store_quad_base_clobber_guard() {
                 assert_eq!(e0.cpu().fp.flags, e2.cpu().fp.flags, "{name} flags");
             }
         }
+        #[cfg(target_arch = "x86_64")]
         assert!(
             jit.stats().tier2_compiles >= 1 && jit.stats().tier2_insns >= 30,
             "{name}: expected real Tier-2 execution, got {:?}",
