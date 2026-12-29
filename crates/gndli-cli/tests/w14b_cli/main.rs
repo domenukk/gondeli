@@ -798,5 +798,125 @@ fn query_rop_and_crypto_scan_and_spec_fetch() {
             .any(|b| b.read_only && b.host == src_dir)
     );
 
+    // `--max-prefix` and `--max-gadgets` enforce upper bounds.
+    assert_eq!(
+        run_cli(&["query", elf_s, "--rop", "--max-prefix", "999999"]).code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_cli(&["query", elf_s, "--rop", "--max-gadgets", "999999"]).code,
+        EXIT_USAGE
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn review_1648_regressions_gdb_escape_run_ubsan_and_early_secure_os_reject() {
+    let dir = temp_dir("r1648");
+    let ans_path = dir.join("ans.elf");
+    fs::write(&ans_path, make_named_func_elf()).unwrap();
+    let ans_s = ans_path.to_str().unwrap();
+
+    // MAJOR 1: `--gdb-source` rejects control characters (newline injection) in out_dir.
+    let bad_dir = dir.join("dbg\nshell id\n#");
+    let bad_res = run_cli(&[
+        "emu",
+        ans_s,
+        "--gdb-source",
+        bad_dir.to_str().unwrap(),
+        "--max-insns",
+        "1",
+    ]);
+    assert_eq!(bad_res.code, EXIT_USAGE, "stderr={}", bad_res.stderr);
+    assert!(!bad_dir.exists());
+
+    // MAJOR 1: quotes inside out_dir are escaped in `load.gdb` (single line, no injection).
+    let quoted_dir = dir.join("dbg\"quoted");
+    let q_res = run_cli(&[
+        "emu",
+        ans_s,
+        "--gdb-source",
+        quoted_dir.to_str().unwrap(),
+        "--max-insns",
+        "1",
+    ]);
+    assert_eq!(q_res.code, EXIT_OK, "stderr={}", q_res.stderr);
+    let load_gdb = fs::read_to_string(quoted_dir.join("load.gdb")).unwrap();
+    assert!(load_gdb.contains("dbg\\\"quoted"), "{load_gdb}");
+    let add_lines: Vec<&str> = load_gdb
+        .lines()
+        .filter(|l| l.starts_with("add-symbol-file "))
+        .collect();
+    assert_eq!(add_lines.len(), 1, "{load_gdb}");
+
+    // MAJOR 2: `--sanitize ubsan` reports findings (not silently dropped); `lsan` is rejected.
+    let ubsan_elf = dir.join("ub.elf");
+    // xor edx, edx (31 d2); mov eax, 1 (b8 01 00 00 00); xor ecx, ecx (31 c9);
+    // div ecx (f7 f1) -> triggers IntDiv divide-by-zero in UbsanChecker::on_arith;
+    // mov eax, 231 (b8 e7 00 00 00); xor edi, edi (31 ff); syscall (0f 05).
+    let ub_code: [u8; 20] = [
+        0x31, 0xd2, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xc9, 0xf7, 0xf1, 0xb8, 0xe7, 0x00, 0x00,
+        0x00, 0x31, 0xff, 0x0f, 0x05,
+    ];
+    let total = ELF64_CODE_OFF + ub_code.len();
+    let mut elf = vec![0u8; total];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&ENTRY_ADDR.to_le_bytes());
+    elf[32..40].copy_from_slice(&(ELF64_HDR_LEN as u64).to_le_bytes());
+    elf[52..54].copy_from_slice(&(ELF64_HDR_LEN as u16).to_le_bytes());
+    elf[54..56].copy_from_slice(&(ELF64_PHDR_LEN as u16).to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    elf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+    elf[68..72].copy_from_slice(&PF_RX.to_le_bytes());
+    elf[80..88].copy_from_slice(&BASE_ADDR.to_le_bytes());
+    elf[88..96].copy_from_slice(&BASE_ADDR.to_le_bytes());
+    elf[96..104].copy_from_slice(&(total as u64).to_le_bytes());
+    elf[104..112].copy_from_slice(&(total as u64).to_le_bytes());
+    elf[112..120].copy_from_slice(&PAGE_ALIGN.to_le_bytes());
+    elf[ELF64_CODE_OFF..].copy_from_slice(&ub_code);
+    fs::write(&ubsan_elf, &elf).unwrap();
+    let ub_s = ubsan_elf.to_str().unwrap();
+
+    let ub_json = run_cli(&["run", ub_s, "--sanitize", "ubsan", "--json"]);
+    let parsed: Value = serde_json::from_str(&ub_json.stdout).unwrap();
+    let findings = parsed["sanitizer_findings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected sanitizer_findings array: {parsed}"));
+    assert!(!findings.is_empty(), "expected UBSan finding: {parsed}");
+
+    let ub_text = run_cli(&["run", ub_s, "--sanitize", "ubsan"]);
+    assert!(
+        ub_text.stderr.contains("sanitizer:"),
+        "expected sanitizer line on stderr, got: {}",
+        ub_text.stderr
+    );
+
+    let lsan_res = run_cli(&["run", ub_s, "--sanitize", "lsan"]);
+    assert_eq!(lsan_res.code, EXIT_USAGE, "stderr={}", lsan_res.stderr);
+
+    // MINOR 2: `--secure-os run --rw-sysroot` fails before re-exec (never reaches embedded re-exec error).
+    let sr = dir.join("sr");
+    fs::create_dir_all(&sr).unwrap();
+    let early = run_cli(&[
+        "--secure-os",
+        "run",
+        ub_s,
+        "--rw-sysroot",
+        sr.to_str().unwrap(),
+    ]);
+    assert_eq!(early.code, EXIT_RUNTIME);
+    assert!(
+        early.stderr.contains("sandbox violation"),
+        "expected early sandbox violation before --secure-os re-exec, got: {}",
+        early.stderr
+    );
+
     fs::remove_dir_all(&dir).unwrap();
 }

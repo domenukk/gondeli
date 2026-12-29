@@ -257,6 +257,16 @@ fn run_inner<W: Write, E: Write>(
         report_error(&cli_err, json_errors, err);
         return cli_err.exit_code();
     }
+    if let CliCommand::Run(ref r) = parsed
+        && r.sandbox.is_secure()
+        && (r.host_fs || r.sysroot.is_some() || r.rw_sysroot.is_some())
+    {
+        let cli_err = CliError::runtime(
+            "sandbox violation: host filesystem sysroot access is denied in --secure mode",
+        );
+        report_error(&cli_err, json_errors, err);
+        return cli_err.exit_code();
+    }
     let inside_os_sandbox = sandbox_os::is_inside_os_sandbox();
     if policy.secure_os
         && !matches!(parsed, CliCommand::Help(_) | CliCommand::Version)

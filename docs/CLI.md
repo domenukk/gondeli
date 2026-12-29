@@ -503,7 +503,7 @@ Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
   --host-fs         Explicit opt-in for host sysroot access (fails closed under --secure)
   --env KEY=VAL     Pass a guest environment variable (repeatable)
   --jit             Execute via W^X Tier-1/2 JIT (denied under --secure)
-  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan,lsan
+  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan
   --max-insns N     Maximum guest instructions (default 100000000)
 ```
 

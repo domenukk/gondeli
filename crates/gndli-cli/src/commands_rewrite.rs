@@ -42,6 +42,12 @@ const MAX_VERIFY_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of `--hook` specs accepted by a single `gndli rewrite` invocation.
 const MAX_REWRITE_HOOKS: usize = 256;
 
+/// Maximum `--max-prefix` byte window accepted by `gndli query --rop`.
+const MAX_ROP_PREFIX_BYTES: usize = 64;
+
+/// Maximum `--max-gadgets` result cap accepted by `gndli query --rop`.
+const MAX_ROP_GADGETS: usize = 100_000;
+
 /// Usage string for `gndli rewrite`.
 pub(crate) const REWRITE_USAGE: &str = concat!(
     "Usage: gndli rewrite <input.elf> (--out <output.elf> | --dry-run) --hook <VA:LEN[:STUB]>... [--secure] [--json]\n",
@@ -308,9 +314,19 @@ pub(crate) fn cmd_query_rop<W: Write>(
     };
     let mut cfg = GadgetScanConfig::for_arch(arch);
     if let Some(p) = max_prefix {
+        if p > MAX_ROP_PREFIX_BYTES {
+            return Err(CliError::usage(format!(
+                "--max-prefix {p} exceeds maximum {MAX_ROP_PREFIX_BYTES} bytes"
+            )));
+        }
         cfg.max_prefix_bytes = p;
     }
     if let Some(m) = max_gadgets {
+        if m > MAX_ROP_GADGETS {
+            return Err(CliError::usage(format!(
+                "--max-gadgets {m} exceeds maximum {MAX_ROP_GADGETS}"
+            )));
+        }
         cfg.max_gadgets = m;
     }
     let view = db.view();

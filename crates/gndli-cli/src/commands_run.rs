@@ -12,7 +12,7 @@ use gndli_agent::gndli_emu::{
     CodeInjector, CpuState, ElfExecRequest, EmuExit, Emulator, EmulatorConfig, HostFsMode,
     HostFsPolicy, LinuxUserConfig, LinuxUserConfigError, LinuxUserEnv, NondetSource, ReaderSource,
     SanitizerConfig, SoftMmu, SyscallHandler, SyscallKind, Tsan4B, UbsanChecker,
-    UserSanitizerSuite, WriterSink,
+    UserSanitizerSuite, ViolationRing, WriterSink,
 };
 use gndli_agent::gndli_jit::{JitConfig, JitEngine};
 use gndli_agent::gndli_sleigh::{DecodedInst, IsaInfo, PcodeInst, PcodeOp};
@@ -37,6 +37,9 @@ pub const DEFAULT_RUN_MAX_INSNS: u64 = 100_000_000;
 /// Single-threaded guest TID assigned to [`UserSanitizerSuite`] during `gndli run --sanitize`.
 const DEFAULT_RUN_TID: u32 = 1;
 
+/// Maximum sanitizer finding lines retained and emitted per `gndli run` invocation.
+const MAX_RUN_SANITIZER_REPORTS: usize = 1_024;
+
 /// Usage string for `gndli run` / `gndli-run`.
 pub(crate) const RUN_USAGE: &str = concat!(
     "Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]\n",
@@ -47,7 +50,7 @@ pub(crate) const RUN_USAGE: &str = concat!(
     "  --host-fs         Explicit opt-in for host sysroot access (fails closed under --secure)\n",
     "  --env KEY=VAL     Pass a guest environment variable (repeatable)\n",
     "  --jit             Execute via W^X Tier-1/2 JIT (denied under --secure)\n",
-    "  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan,lsan\n",
+    "  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan\n",
     "  --max-insns N     Maximum guest instructions (default 100000000)\n",
 );
 
@@ -91,6 +94,8 @@ struct RunJsonOutput<'a> {
     interp: Option<&'a str>,
     stdout: String,
     stderr: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sanitizer_findings: Vec<String>,
 }
 
 struct SharedRunEnv(Arc<Mutex<LinuxUserEnv>>);
@@ -143,6 +148,13 @@ impl CodeInjector for SharedSuiteInjector {
     fn on_mem_fault(&mut self, pc: Address, addr: Address, size: u32, is_write: bool) {
         if let Ok(mut g) = self.0.lock() {
             g.on_mem_fault(pc, addr, size, is_write);
+        }
+    }
+
+    fn take_pending_trap(&mut self) -> Option<EmuExit> {
+        match self.0.lock() {
+            Ok(mut g) => g.take_pending_trap(),
+            Err(_poisoned) => None,
         }
     }
 
@@ -219,6 +231,11 @@ pub(crate) fn parse_run(
                 "--sanitize" => {
                     let modes = SanitizeMode::parse_list(&take_val(flag, inline, &mut iter)?)?;
                     for m in modes {
+                        if m == SanitizeMode::Lsan {
+                            return Err(CliError::usage(
+                                "--sanitize lsan is not supported by `gndli run` (requires allocator hook routing; use `gndli emu --sanitize lsan`)",
+                            ));
+                        }
                         if !sanitize_modes.contains(&m) {
                             sanitize_modes.push(m);
                         }
@@ -302,12 +319,13 @@ fn build_sanitizers(modes: &[SanitizeMode]) -> ParsedRunSanitizers {
     let mut enable_ubsan = false;
     for mode in modes {
         match mode {
-            SanitizeMode::Asan | SanitizeMode::Lsan => cfg.asan_heap = true,
+            SanitizeMode::Asan => cfg.asan_heap = true,
             SanitizeMode::Msan => cfg.msan_uninit = true,
             SanitizeMode::Mte => enable_mte = true,
             SanitizeMode::Scs => cfg.shadow_call_stack = true,
             SanitizeMode::Tsan => enable_tsan = true,
             SanitizeMode::Ubsan => enable_ubsan = true,
+            SanitizeMode::Lsan => {}
         }
     }
     let suite = (enable_tsan || enable_ubsan).then(|| UserSanitizerSuite {
@@ -364,15 +382,20 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
             sanitizers: parsed_san.config,
             ..EmulatorConfig::default()
         });
+        let extras = emu.extras_mut();
+        if extras.violation_ring.is_none() {
+            extras.violation_ring = Some(Arc::new(ViolationRing::default()));
+        }
     }
     if parsed_san.enable_mte {
         emu.mmu_mut().set_mte_enabled(true);
     }
-    let has_injector = parsed_san.suite.is_some();
-    if let Some(user_suite) = parsed_san.suite {
-        emu.set_code_injector(Some(Box::new(SharedSuiteInjector(Arc::new(Mutex::new(
-            user_suite,
-        ))))));
+    let suite_shared = parsed_san.suite.map(|s| Arc::new(Mutex::new(s)));
+    let has_injector = suite_shared.is_some();
+    if let Some(ref shared_suite) = suite_shared {
+        emu.set_code_injector(Some(Box::new(SharedSuiteInjector(Arc::clone(
+            shared_suite,
+        )))));
     }
 
     let argv0 = args.binary.to_string_lossy().into_owned();
@@ -417,6 +440,7 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
         emu.run(args.max_insns)
     };
     let instructions = emu.icount();
+    let sanitizer_findings = collect_run_sanitizer_findings(&emu, suite_shared.as_ref());
     let env_guard = shared
         .lock()
         .map_err(|e| CliError::runtime(format!("linux env lock poisoned: {e}")))?;
@@ -432,17 +456,26 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
             interp: load_report.interp_path.as_deref(),
             stdout: String::from_utf8_lossy(env_guard.stdout()).into_owned(),
             stderr: String::from_utf8_lossy(env_guard.stderr()).into_owned(),
+            sanitizer_findings,
         };
         serde_json::to_writer_pretty(&mut *out, &payload)?;
         writeln!(out)?;
         out.flush()?;
-    } else if !live {
-        if !env_guard.stdout().is_empty() {
-            out.write_all(env_guard.stdout())?;
-            out.flush()?;
+    } else {
+        if !live {
+            if !env_guard.stdout().is_empty() {
+                out.write_all(env_guard.stdout())?;
+                out.flush()?;
+            }
+            if !env_guard.stderr().is_empty() {
+                err.write_all(env_guard.stderr())?;
+                err.flush()?;
+            }
         }
-        if !env_guard.stderr().is_empty() {
-            err.write_all(env_guard.stderr())?;
+        if !sanitizer_findings.is_empty() {
+            for finding in &sanitizer_findings {
+                writeln!(err, "sanitizer: {finding}")?;
+            }
             err.flush()?;
         }
     }
@@ -453,4 +486,48 @@ pub(crate) fn cmd_run<W: Write, E: Write>(
             "guest exited abnormally: {exit}"
         ))),
     }
+}
+
+fn push_sanitizer_finding(out: &mut Vec<String>, msg: String) {
+    if out.len() < MAX_RUN_SANITIZER_REPORTS {
+        out.push(msg);
+    }
+}
+
+fn collect_run_sanitizer_findings(
+    emu: &Emulator,
+    suite_shared: Option<&Arc<Mutex<UserSanitizerSuite>>>,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    if let Some(ring) = emu.extras().and_then(|e| e.violation_ring.clone()) {
+        while let Some(rec) = ring.try_pop() {
+            push_sanitizer_finding(
+                &mut findings,
+                format!("{:?} at pc={:#x} addr={:#x}", rec.code, rec.pc, rec.addr),
+            );
+        }
+        let dropped = ring.dropped();
+        if dropped > 0 {
+            let msg = format!("ViolationRing overflow: {dropped} record(s) dropped");
+            if findings.len() < MAX_RUN_SANITIZER_REPORTS {
+                findings.push(msg);
+            } else if let Some(last) = findings.last_mut() {
+                *last = msg;
+            }
+        }
+    }
+    if let Some(suite_arc) = suite_shared
+        && let Ok(suite) = suite_arc.lock()
+    {
+        for f in suite.all_findings() {
+            push_sanitizer_finding(
+                &mut findings,
+                format!(
+                    "{:?} tid={} pc={:#x} addr={:#x}: {}",
+                    f.kind, f.tid, f.pc, f.addr, f.detail
+                ),
+            );
+        }
+    }
+    findings
 }

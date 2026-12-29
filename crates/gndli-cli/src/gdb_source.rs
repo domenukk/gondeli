@@ -81,6 +81,17 @@ fn sanitize_func_stem(entry: u64, name: &str) -> String {
     format!("{entry:016x}_{clean}")
 }
 
+fn escape_gdb_quoted_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Decompile executable functions in `session` and write `<stem>.c`, `<stem>.debug.elf`, and a
 /// `load.gdb` helper script into `out_dir`.
 pub(crate) fn emit_gdb_source_sidecars(
@@ -92,9 +103,19 @@ pub(crate) fn emit_gdb_source_sidecars(
     decompile_policy.check("gdb-source")?;
     session.decompile_policy()?.check("gdb-source")?;
     sandbox.check_host_write("--gdb-source")?;
-    if out_dir.as_os_str().is_empty() {
+    let Some(out_dir_str) = out_dir.to_str() else {
+        return Err(CliError::usage(
+            "--gdb-source directory path must be valid UTF-8",
+        ));
+    };
+    if out_dir_str.is_empty() {
         return Err(CliError::usage(
             "--gdb-source requires a non-empty directory path",
+        ));
+    }
+    if out_dir_str.chars().any(char::is_control) {
+        return Err(CliError::usage(
+            "--gdb-source directory path must not contain control characters",
         ));
     }
     reject_symlink_if_exists(out_dir)?;
@@ -179,10 +200,13 @@ pub(crate) fn emit_gdb_source_sidecars(
         write_file_atomic_no_symlink(&out_dir.join(&c_name), dec.c_code.as_bytes())?;
         write_file_atomic_no_symlink(&out_dir.join(&elf_name), &sidecar)?;
         let elf_path = out_dir.join(&elf_name);
+        let elf_str = elf_path
+            .to_str()
+            .ok_or_else(|| CliError::usage("--gdb-source sidecar path must be valid UTF-8"))?;
+        let escaped = escape_gdb_quoted_path(elf_str);
         let _w = writeln!(
             script,
-            "add-symbol-file \"{}\" -s .text {entry_va:#x}",
-            elf_path.display()
+            "add-symbol-file \"{escaped}\" -s .text {entry_va:#x}"
         );
         summary.emitted += 1;
     }
