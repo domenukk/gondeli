@@ -506,6 +506,79 @@ pub(crate) fn try_lower_arm_fp_callother(
                 }
             })())
         }
+        "VectorFloatToSigned" | "VectorFloatToUnsigned" => {
+            if dst_sz != 4 || pinst.inputs.len() < 3 {
+                return None;
+            }
+            let src_vn = pinst.inputs[1];
+            let rmode_vn = pinst.inputs[2];
+            if src_vn.size != 4 || !is_const_space(isa, rmode_vn) || rmode_vn.offset != 3 {
+                return None;
+            }
+            let is_signed = name == "VectorFloatToSigned";
+            Some((|| {
+                let dst = map_dest(dst_vn, isa, comps, min_regs)?;
+                let src = map_operand(src_vn, isa, comps, min_regs)?;
+                if is_signed {
+                    Ok(vec![OptOp::Float {
+                        op: PcodeOp::FloatTrunc,
+                        dst,
+                        lhs: src,
+                        rhs: None,
+                    }])
+                } else {
+                    let is_nan = alloc_u(uniq_end, 1)?;
+                    let neg = alloc_u(uniq_end, 1)?;
+                    let lt_hi = alloc_u(uniq_end, 1)?;
+                    let hi_bad = alloc_u(uniq_end, 1)?;
+                    let bad0 = alloc_u(uniq_end, 1)?;
+                    let bad = alloc_u(uniq_end, 1)?;
+                    let wide = alloc_u64(uniq_end)?;
+                    let zero_f = OptOperand::Const { value: 0, size: 4 };
+                    let hi_f = OptOperand::Const {
+                        value: u64::from(4_294_967_296.0f32.to_bits()),
+                        size: 4,
+                    };
+                    Ok(vec![
+                        OptOp::Float {
+                            op: PcodeOp::FloatNaN,
+                            dst: is_nan,
+                            lhs: src,
+                            rhs: None,
+                        },
+                        OptOp::Float {
+                            op: PcodeOp::FloatLess,
+                            dst: neg,
+                            lhs: src,
+                            rhs: Some(zero_f),
+                        },
+                        OptOp::Float {
+                            op: PcodeOp::FloatLess,
+                            dst: lt_hi,
+                            lhs: src,
+                            rhs: Some(hi_f),
+                        },
+                        alu1(PcodeOp::BoolNegate, hi_bad, lt_hi.as_operand()),
+                        alu2(PcodeOp::IntOr, bad0, is_nan.as_operand(), neg.as_operand()),
+                        alu2(PcodeOp::IntOr, bad, bad0.as_operand(), hi_bad.as_operand()),
+                        OptOp::BailIfNonZero {
+                            cond: bad.as_operand(),
+                        },
+                        OptOp::Float {
+                            op: PcodeOp::FloatTrunc,
+                            dst: wide,
+                            lhs: src,
+                            rhs: None,
+                        },
+                        OptOp::SubPiece {
+                            dst,
+                            src: wide.as_operand(),
+                            byte_offset: 0,
+                        },
+                    ])
+                }
+            })())
+        }
         "FPMaxNum" | "FPMinNum" => {
             if pinst.inputs.len() < 3 {
                 return None;

@@ -72,6 +72,8 @@ pub struct CortexMSysDecoder {
     isa: IsaInfo,
     digest: [u8; 32],
     cm_uid: UserOpId,
+    vcvt_s_uid: UserOpId,
+    vcvt_u_uid: UserOpId,
     tmode_field: Option<ContextFieldDef>,
     itmode_field: Option<ContextFieldDef>,
     cond_mask_field: Option<ContextFieldDef>,
@@ -83,6 +85,7 @@ pub struct CortexMSysDecoder {
     uniq_space: AddressSpaceId,
     uniq_base: u64,
     gpr: [Option<Varnode>; 16],
+    s_regs: [Option<Varnode>; 32],
     ng_vn: Option<Varnode>,
     zr_vn: Option<Varnode>,
     cy_vn: Option<Varnode>,
@@ -122,18 +125,24 @@ impl CortexMSysDecoder {
         // (avoids single-stepping every instruction while an IRQ is masked).
         let _arm_uid = ensure_userop(&mut isa, ARM_SYS_USEROP_NAME);
         let cm_uid = ensure_userop(&mut isa, CM_SYS_USEROP_NAME);
+        let vcvt_s_uid = ensure_userop(&mut isa, "VectorFloatToSigned");
+        let vcvt_u_uid = ensure_userop(&mut isa, "VectorFloatToUnsigned");
 
         let mut gpr = [None; 16];
         for (i, name) in GPR_NAMES.iter().enumerate() {
             gpr[i] = isa.registers.varnode_by_name(name);
         }
+        let s_regs: [Option<Varnode>; 32] = core::array::from_fn(|i| {
+            let name = format!("s{i}");
+            isa.registers.varnode_by_name(&name)
+        });
         let uniq_base = if isa.unique_base == 0 {
             UNIQ_PATCH_BASE_OFFSET
         } else {
             isa.unique_base.wrapping_add(UNIQ_PATCH_BASE_OFFSET)
         };
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gndli-cortex-m-sys-dec-v1\0");
+        hasher.update(b"gndli-cortex-m-sys-dec-v2\0");
         hasher.update(&[u8::from(fp_enabled), u8::from(check_stack_limit)]);
         hasher.update(&inner.spec_digest());
         let digest = *hasher.finalize().as_bytes();
@@ -160,6 +169,8 @@ impl CortexMSysDecoder {
             isa,
             digest,
             cm_uid,
+            vcvt_s_uid,
+            vcvt_u_uid,
             tmode_field,
             itmode_field,
             cond_mask_field,
@@ -171,6 +182,7 @@ impl CortexMSysDecoder {
             uniq_space,
             uniq_base,
             gpr,
+            s_regs,
             ng_vn,
             zr_vn,
             cy_vn,
@@ -626,7 +638,33 @@ impl CortexMSysDecoder {
         // VFP / FPv5 instructions (`0xec..`, `0xed..`, `0xee..`, `0xef..`, `0xfe..`).
         if is_vfp_thumb32(hw1, hw2) {
             if is_vcvt_f32_to_i32(hw1, hw2) {
-                self.rewrite_with_cm_op(d, entry_ctx, CM_OP_VCVT_F32_TO_I32, packed, 0);
+                if !self.in_it_block(entry_ctx)
+                    && (hw1 & 0xffbe) == 0xeebc
+                    && (hw2 & 0x0f50) == 0x0a40
+                    && ((hw2 >> 7) & 1) != 0
+                {
+                    let sd = ((((hw2 >> 12) & 0xf) << 1) | ((hw1 >> 6) & 1)) as usize;
+                    let sm = (((hw2 & 0xf) << 1) | ((hw2 >> 5) & 1)) as usize;
+                    if let (Some(sd_vn), Some(sm_vn)) = (self.s_regs[sd], self.s_regs[sm]) {
+                        let uid = if (hw1 & 1) != 0 {
+                            self.vcvt_s_uid
+                        } else {
+                            self.vcvt_u_uid
+                        };
+                        d.ops.clear();
+                        d.ops.push(PcodeInst {
+                            op: PcodeOp::CallOther,
+                            output: Some(sd_vn),
+                            inputs: vec![self.c(u64::from(uid.0), 4), sm_vn, self.c(3, 4)],
+                            target_space: None,
+                            user_op: Some(uid),
+                        });
+                    } else {
+                        self.rewrite_with_cm_op(d, entry_ctx, CM_OP_VCVT_F32_TO_I32, packed, 0);
+                    }
+                } else {
+                    self.rewrite_with_cm_op(d, entry_ctx, CM_OP_VCVT_F32_TO_I32, packed, 0);
+                }
             } else if is_vcmp_f(hw1, hw2) && !has_relative_branch_to_end(d, self.const_space) {
                 self.patch_vcmp_nan_carry(d);
             }
