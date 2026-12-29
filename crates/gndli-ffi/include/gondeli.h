@@ -818,7 +818,10 @@ int32_t gndli_machine_chip_scan_kmemleak_json(
 /** Create a new empty world (`quantum_ps == 0` selects the default `10 us` quantum). */
 int32_t gndli_world_new(uint64_t quantum_ps, uint64_t *out_handle);
 
-/** Create a world from JSON or TOML `WorldSpec` (`sleigh_dir`/`cache_dir` may be NULL). */
+/**
+ * Create a world from JSON or TOML `WorldSpec`. Passing `NULL` or `""` for `sleigh_dir` loads
+ * Tier-1 ISAs from the built-in `gndli-specs` bundle (`cache_dir` may also be `NULL`).
+ */
 int32_t gndli_world_from_spec_json(
     const char *spec_str,
     const char *sleigh_dir,

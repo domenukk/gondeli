@@ -294,3 +294,184 @@ fn cpuid_scratch_page_skips_guest_mapped_page() {
         .expect("rd");
     assert_eq!(&check, b"KEEP_GUEST_BYTES");
 }
+
+#[test]
+fn cpuid_leaf0_reports_authentic_amd_and_baseline_leaf1() {
+    let isa = x64_isa();
+    let mut cpu = CpuState::new(&isa);
+    let mut mmu = SoftMmu::new();
+    let mut fid = FidelityTracker::default();
+    let mut h = DefaultUserOpHandler;
+    let mut ctx = UserOpContext {
+        cpu: &mut cpu,
+        mmu: &mut mmu,
+        isa: &isa,
+        addr: Address::new(RAM, 0x1000),
+        next_addr: Address::new(RAM, 0x1002),
+        syscalls: None,
+        nondet: None,
+        fidelity: &mut fid,
+        arg_varnodes: &[Varnode {
+            space: CONST,
+            offset: 0,
+            size: 4,
+        }],
+    };
+    let UserOpOutcome::Continue(Some(leaf0_ptr)) = h
+        .handle(
+            UserOpId(1),
+            "cpuid_basic_info",
+            &[Value::from_u64(0, 4)],
+            Some(8),
+            &mut ctx,
+        )
+        .expect("cpuid leaf 0")
+    else {
+        panic!("expected pointer value");
+    };
+    let mut leaf0 = [0u8; 16];
+    ctx.mmu
+        .read_bytes(Address::new(RAM, leaf0_ptr.as_u64()), &mut leaf0)
+        .expect("read leaf 0");
+    let max_leaf = u32::from_le_bytes([leaf0[0], leaf0[1], leaf0[2], leaf0[3]]);
+    assert!(max_leaf >= 7, "max_leaf={max_leaf}");
+    assert_eq!(&leaf0[4..16], b"AuthenticAMD");
+
+    let UserOpOutcome::Continue(Some(leaf1_ptr)) = h
+        .handle(
+            UserOpId(2),
+            "cpuid_Version_info",
+            &[Value::from_u64(1, 4)],
+            Some(8),
+            &mut ctx,
+        )
+        .expect("cpuid leaf 1")
+    else {
+        panic!("expected pointer value");
+    };
+    let mut leaf1 = [0u8; 16];
+    ctx.mmu
+        .read_bytes(Address::new(RAM, leaf1_ptr.as_u64()), &mut leaf1)
+        .expect("read leaf 1");
+    let edx = u32::from_le_bytes([leaf1[8], leaf1[9], leaf1[10], leaf1[11]]);
+    let sse2_fxsr_cmov = (1u32 << 0) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26);
+    assert_eq!(edx & sse2_fxsr_cmov, sse2_fxsr_cmov, "edx={edx:#x}");
+}
+
+fn x64_sse_isa() -> IsaInfo {
+    let mut isa = x64_isa();
+    let mut defs: Vec<RegisterDef> = isa.registers.all().to_vec();
+    defs.push(RegisterDef {
+        name: "FPUControlWord".to_string(),
+        offset: 0x200,
+        size: 2,
+    });
+    defs.push(RegisterDef {
+        name: "FPUStatusWord".to_string(),
+        offset: 0x202,
+        size: 2,
+    });
+    defs.push(RegisterDef {
+        name: "MXCSR".to_string(),
+        offset: 0x204,
+        size: 4,
+    });
+    for i in 0u64..16 {
+        defs.push(RegisterDef {
+            name: format!("XMM{i}"),
+            offset: 0x300 + i * 16,
+            size: 16,
+        });
+    }
+    isa.registers = RegisterMap::new(REG, defs);
+    isa
+}
+
+#[test]
+fn fxsave_and_fxrstor_roundtrip_state_and_defaults() {
+    let isa = x64_sse_isa();
+    let mut cpu = CpuState::new(&isa);
+    let mut mmu = SoftMmu::new();
+    let buf_addr = 0x2000u64;
+    mmu.map_range(Address::new(RAM, buf_addr), 0x1000, PagePerm::RW)
+        .expect("map");
+    for i in 0u8..16 {
+        let name = format!("XMM{i}");
+        let vn = isa.registers.varnode_by_name(&name).expect("xmm");
+        let mut val = Value::zero(16);
+        for (b, slot) in val.as_le_bytes_mut().iter_mut().enumerate() {
+            *slot = i.wrapping_mul(0x11).wrapping_add(b as u8);
+        }
+        cpu.write_varnode(vn, &val).expect("write xmm");
+    }
+    let mut fid = FidelityTracker::default();
+    let mut h = DefaultUserOpHandler;
+    let mut ctx = UserOpContext {
+        cpu: &mut cpu,
+        mmu: &mut mmu,
+        isa: &isa,
+        addr: Address::new(RAM, 0x1000),
+        next_addr: Address::new(RAM, 0x1003),
+        syscalls: None,
+        nondet: None,
+        fidelity: &mut fid,
+        arg_varnodes: &[Varnode {
+            space: CONST,
+            offset: buf_addr,
+            size: 8,
+        }],
+    };
+    let save_res = h
+        .handle(
+            UserOpId(10),
+            "_fxsave",
+            &[Value::from_u64(buf_addr, 8)],
+            None,
+            &mut ctx,
+        )
+        .expect("fxsave");
+    assert_eq!(save_res, UserOpOutcome::Continue(None));
+    let mut area = [0u8; 512];
+    ctx.mmu
+        .read_bytes(Address::new(RAM, buf_addr), &mut area)
+        .expect("read area");
+    assert_eq!(u16::from_le_bytes([area[0], area[1]]), 0x037f);
+    assert_eq!(
+        u32::from_le_bytes([area[24], area[25], area[26], area[27]]),
+        0x1f80
+    );
+    assert_eq!(
+        u32::from_le_bytes([area[28], area[29], area[30], area[31]]),
+        0x0000_ffbf
+    );
+
+    // Clobber XMM0..15 + FCW/MXCSR, then restore with `_fxrstor64`.
+    ctx.cpu.set_reg(ctx.isa, "FPUControlWord", 0x027f).unwrap();
+    ctx.cpu.set_reg(ctx.isa, "MXCSR", 0x9fc0).unwrap();
+    for i in 0u8..16 {
+        let name = format!("XMM{i}");
+        let vn = ctx.isa.registers.varnode_by_name(&name).expect("xmm");
+        ctx.cpu.write_varnode(vn, &Value::zero(16)).unwrap();
+    }
+    let rst_res = h
+        .handle(
+            UserOpId(11),
+            "_fxrstor64",
+            &[Value::from_u64(buf_addr, 8)],
+            None,
+            &mut ctx,
+        )
+        .expect("fxrstor64");
+    assert_eq!(rst_res, UserOpOutcome::Continue(None));
+    assert_eq!(ctx.cpu.get_reg(ctx.isa, "FPUControlWord").unwrap(), 0x037f);
+    assert_eq!(ctx.cpu.get_reg(ctx.isa, "MXCSR").unwrap(), 0x1f80);
+    for i in 0u8..16 {
+        let name = format!("XMM{i}");
+        let vn = ctx.isa.registers.varnode_by_name(&name).expect("xmm");
+        let got = ctx.cpu.read_varnode(vn).expect("read xmm");
+        let expected: Vec<u8> = (0u8..16)
+            .map(|b| i.wrapping_mul(0x11).wrapping_add(b))
+            .collect();
+        assert_eq!(got.as_le_bytes(), expected.as_slice(), "{name}");
+    }
+}

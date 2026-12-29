@@ -85,11 +85,9 @@ impl WorldIsaResolver {
     }
 
     fn resolve(&self, lang: &str) -> Result<Arc<dyn Decoder>, FfiError> {
-        let Some(ref dir) = self.sleigh_dir else {
-            return Err(FfiError::invalid_arg(format!(
-                "`sleigh_dir` is required to load ISA `{lang}` in world spec"
-            )));
-        };
+        // An absent/empty `sleigh_dir` passes `""` so `load_isa_cached` selects the compiled-in
+        // Tier-1 `gndli-specs` bundle, matching `Emulator`, `Machine`, and `Session`.
+        let dir = self.sleigh_dir.as_deref().unwrap_or("");
         let isa = load_isa_cached(
             dir,
             self.cache_dir.as_deref(),
@@ -252,8 +250,8 @@ impl FfiWorld {
 
     /// Construct a world from a JSON or TOML [`WorldSpec`] string.
     ///
-    /// When `sleigh_dir` is `None` (or empty), boardless/empty specs succeed and any
-    /// attempted ISA resolution fails with an error.
+    /// When `sleigh_dir` is `None` (or empty), boardless/empty specs succeed and Tier-1 ISAs
+    /// load from the compiled-in `gndli-specs` bundle (non-Tier-1 ISAs fail with `not_found`).
     pub(crate) fn from_spec_json(
         spec_str: &str,
         sleigh_dir: Option<&str>,

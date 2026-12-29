@@ -53,6 +53,11 @@ pub const MULTICALL_APPLETS: &[MulticallApplet] = &[
         description: "Standalone user-mode P-Code/JIT emulator",
     },
     MulticallApplet {
+        name: "gndli-run",
+        subcommand: &["run"],
+        description: "Run static or dynamic Linux ELFs via qemu-user emulation",
+    },
+    MulticallApplet {
         name: "gndli-sys",
         subcommand: &["sys"],
         description: "Standalone full-system board emulator",

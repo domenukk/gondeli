@@ -27,6 +27,10 @@ pub use crate::args_world::{
 };
 use crate::commands_objdump::parse_objdump;
 pub use crate::commands_objdump::{DEFAULT_OBJDUMP_MAX_INSNS, ObjdumpArgs, ObjdumpSyntax};
+pub use crate::commands_rewrite::RewriteArgs;
+use crate::commands_rewrite::parse_rewrite;
+use crate::commands_run::parse_run;
+pub use crate::commands_run::{DEFAULT_RUN_MAX_INSNS, RunArgs};
 pub use crate::commands_spec::InstallBinsMode;
 pub use crate::commands_w2::{
     AnnotateArgs, DaemonArgs, DebugRcaArgs, OutputFormat, SpecAction, SpecArgs,
@@ -44,6 +48,7 @@ pub const ALL_SUBCOMMANDS: &[&str] = &[
     "ir",
     "decompile",
     "emu",
+    "run",
     "sys",
     "world",
     "query",
@@ -51,6 +56,7 @@ pub const ALL_SUBCOMMANDS: &[&str] = &[
     "diff",
     "unpack",
     "patch",
+    "rewrite",
     "asm",
     "fuzz",
     "rehost",
@@ -217,6 +223,15 @@ pub enum QueryMode {
     },
     /// Extract a bounded backward/forward CPG program slice seeded at an address.
     CpgSlice(gndli_agent::CpgSliceRequest),
+    /// Scan executable segments for ROP/JOP/syscall tail gadgets (`--rop`).
+    Rop {
+        /// Optional maximum prefix byte window scanned backwards from each tail.
+        max_prefix: Option<usize>,
+        /// Optional maximum number of gadgets emitted.
+        max_gadgets: Option<usize>,
+    },
+    /// Scan loaded segments for well-known cryptographic constants (`--crypto-scan`).
+    CryptoScan,
 }
 
 /// Options for `gndli info`.
@@ -365,6 +380,8 @@ pub struct EmuArgs {
     pub jit: bool,
     /// Optional TCP bind address (`<host:port>`, default loopback) for a GDB RSP stub.
     pub gdb: Option<String>,
+    /// Optional output directory for synthetic DWARF source sidecars (`.c` + `.debug.elf` + `load.gdb`).
+    pub gdb_source: Option<PathBuf>,
     /// Optional SLEIGH processor directory override.
     pub sleigh_dir: Option<PathBuf>,
     /// Optional `.gisa` cache directory.
@@ -379,6 +396,8 @@ pub struct EmuArgs {
     pub json: bool,
     /// Active sandbox policy (`--secure`).
     pub sandbox: SandboxMode,
+    /// Active decompilation policy (`--no-decompile`), gating `--gdb-source` and `monitor decomp`.
+    pub decompile_policy: DecompilePolicy,
 }
 
 /// Default display width when `gndli sys --workbench-ws` is enabled without `--display`.
@@ -438,6 +457,8 @@ pub struct SysArgs {
     pub jit: bool,
     /// Optional TCP bind address (`<host:port>`, default loopback) for GDB RSP + TTD over MMIO.
     pub gdb: Option<String>,
+    /// Optional output directory for synthetic DWARF source sidecars (`.c` + `.debug.elf` + `load.gdb`).
+    pub gdb_source: Option<PathBuf>,
     /// Optional native `GndliPluginV1` `cdylib` peripheral plugin specs (`PATH` or `PATH@0xADDR`).
     pub plugins: Vec<String>,
     /// Optional loopback bind address (`HOST:PORT`) exposing `/workbench/ws` for live `VirtioGpu`
@@ -455,10 +476,20 @@ pub struct SysArgs {
     pub cache: Option<PathBuf>,
     /// Shared observability flags.
     pub obs: EmuObservabilityFlags,
+    /// Enable kernel AddressSanitizer (`--kasan`) shadow-byte checks on guest RAM accesses.
+    pub kasan: bool,
+    /// Enable kernel MemorySanitizer (`--kmsan`) uninitialized-read checks on guest RAM accesses.
+    pub kmsan: bool,
+    /// Enable kernel ThreadSanitizer (`--ktsan`) cross-chip data-race detection.
+    pub ktsan: bool,
+    /// Enable kernel memory leak scanner (`--kmemleak`) sweep at boot completion.
+    pub kmemleak: bool,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
     pub sandbox: SandboxMode,
+    /// Active decompilation policy (`--no-decompile`), gating `--gdb-source` and `monitor decomp`.
+    pub decompile_policy: DecompilePolicy,
 }
 
 /// Options for `gndli query`.
@@ -646,6 +677,8 @@ pub enum CliCommand {
     Decompile(DecompileArgs),
     /// Run user-mode emulation.
     Emu(EmuArgs),
+    /// Run a static or dynamic Linux ELF via `LinuxUserEnv` (`qemu-user` mode).
+    Run(RunArgs),
     /// Boot a full-system board preset.
     Sys(SysArgs),
     /// Run, inspect, or serve a multi-machine deterministic world.
@@ -660,6 +693,8 @@ pub enum CliCommand {
     Unpack(UnpackArgs),
     /// Patch a binary on disk, emit a BPS1 delta, or scan for code caves.
     Patch(PatchArgs),
+    /// Rewrite an ELF64 (`x86_64`/`AArch64`) binary with `PT_LOAD` trampoline hooks.
+    Rewrite(RewriteArgs),
     /// Assemble a single instruction using the deterministic clean-room `MiniAssembler`.
     Asm(AsmArgs),
     /// Run deterministic coverage-guided fuzzing over a binary.
@@ -995,6 +1030,7 @@ where
         "ir" => parse_ir(rest, global_json, global_policy)?,
         "decompile" => parse_decompile(rest, global_json, global_policy)?,
         "emu" => parse_emu(rest, global_json, global_policy)?,
+        "run" => parse_run(rest, global_json, global_policy)?,
         "sys" => parse_sys(rest, global_json, global_policy)?,
         "world" => crate::args_world::parse_world(rest, global_json, global_policy)?,
         "query" => parse_query(rest, global_json, global_policy)?,
@@ -1002,6 +1038,7 @@ where
         "diff" => parse_diff(rest, global_json, global_policy)?,
         "unpack" => parse_unpack(rest, global_json, global_policy)?,
         "patch" => parse_patch(rest, global_json, global_policy)?,
+        "rewrite" => parse_rewrite(rest, global_json, global_policy)?,
         "asm" => parse_asm(rest, global_json, global_policy)?,
         "fuzz" => parse_fuzz(rest, global_json, global_policy)?,
         "rehost" => parse_rehost(rest, global_json, global_policy)?,

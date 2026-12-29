@@ -92,6 +92,8 @@ pub enum SpecAction {
     Render,
     /// Copy and optionally BLAKE3-verify a local SLEIGH spec directory into the user spec store.
     Install,
+    /// Verify and install a BLAKE3-pinned spec archive (`tar`/`tar.gz`/`zip`) or manifest directory.
+    Fetch,
     /// Install BusyBox-style `gndli-*` multi-call links or copies pointing to `gndli`.
     InstallBins,
 }
@@ -111,8 +113,12 @@ pub struct SpecArgs {
     pub out: Option<PathBuf>,
     /// Optional destination directory (for `install` / `install-bins`).
     pub dest: Option<PathBuf>,
-    /// Optional expected 64-hex-char tree BLAKE3 digest (for `install`).
+    /// Optional expected 64-hex-char tree/bundle BLAKE3 digest (for `install` / `fetch`).
     pub expected_blake3: Option<String>,
+    /// Optional pinned spec manifest file path (for `fetch`).
+    pub manifest: Option<PathBuf>,
+    /// Verify the spec archive or directory without writing to disk (for `fetch`).
+    pub verify_only: bool,
     /// Link/copy mode for `spec install-bins` (`symlink`, `hardlink`, or `copy`).
     pub install_mode: InstallBinsMode,
     /// Overwrite existing links/files in `spec install-bins` (`--force`).
@@ -218,7 +224,7 @@ pub(crate) fn parse_spec(
 ) -> Result<CliCommand, CliError> {
     let Some((first, tail)) = rest.split_first() else {
         return Err(CliError::usage(
-            "spec requires a subcommand: `validate`, `check-frozen`, `render`, `install`, or `install-bins`",
+            "spec requires a subcommand: `validate`, `check-frozen`, `render`, `install`, `fetch`, or `install-bins`",
         ));
     };
     let action = match first.as_str() {
@@ -226,10 +232,11 @@ pub(crate) fn parse_spec(
         "check-frozen" => SpecAction::CheckFrozen,
         "render" => SpecAction::Render,
         "install" => SpecAction::Install,
+        "fetch" => SpecAction::Fetch,
         "install-bins" => SpecAction::InstallBins,
         other => {
             return Err(CliError::usage(format!(
-                "unknown spec subcommand `{other}` (expected validate, check-frozen, render, install, or install-bins)"
+                "unknown spec subcommand `{other}` (expected validate, check-frozen, render, install, fetch, or install-bins)"
             )));
         }
     };
@@ -238,6 +245,8 @@ pub(crate) fn parse_spec(
     let mut out = None;
     let mut dest = None;
     let mut expected_blake3 = None;
+    let mut manifest = None;
+    let mut verify_only = false;
     let mut install_mode = InstallBinsMode::Symlink;
     let mut install_mode_set = false;
     let mut force = false;
@@ -257,6 +266,12 @@ pub(crate) fn parse_spec(
                     let _checked = gndli_agent::parse_blake3_hex(&raw)
                         .map_err(|err| CliError::usage(format!("--expected-blake3: {err}")))?;
                     expected_blake3 = Some(raw);
+                }
+                "--manifest" => {
+                    manifest = Some(PathBuf::from(take_val(flag, inline, &mut iter)?));
+                }
+                "--verify-only" => {
+                    verify_only = parse_strict_bool(flag, inline).map_err(CliError::usage)?;
                 }
                 "--mode" => {
                     install_mode = InstallBinsMode::parse(&take_val(flag, inline, &mut iter)?)?;
@@ -281,10 +296,10 @@ pub(crate) fn parse_spec(
         reject_extra(&mut it)?;
         PathBuf::new()
     } else {
-        let pos_name = if action == SpecAction::Install {
-            "src-dir"
-        } else {
-            "model.json"
+        let pos_name = match action {
+            SpecAction::Install => "src-dir",
+            SpecAction::Fetch => "bundle-or-dir",
+            _ => "model.json",
         };
         let m = PathBuf::from(take_positional(&mut it, pos_name)?);
         reject_extra(&mut it)?;
@@ -295,26 +310,42 @@ pub(crate) fn parse_spec(
             "spec check-frozen requires --base BASE.json",
         ));
     }
-    if action == SpecAction::Install && (probe.is_some() || base.is_some() || out.is_some()) {
+    if matches!(action, SpecAction::Install | SpecAction::Fetch)
+        && (probe.is_some() || base.is_some() || out.is_some())
+    {
         return Err(CliError::usage(
-            "spec install accepts --dest and --expected-blake3 (not --probe, --base, or --out)",
+            "spec install/fetch does not accept --probe, --base, or --out",
         ));
     }
     if action == SpecAction::InstallBins
-        && (probe.is_some() || base.is_some() || out.is_some() || expected_blake3.is_some())
+        && (probe.is_some()
+            || base.is_some()
+            || out.is_some()
+            || expected_blake3.is_some()
+            || manifest.is_some()
+            || verify_only)
     {
         return Err(CliError::usage(
             "spec install-bins accepts --dest, --mode, --force, and --dry-run",
         ));
     }
-    if !matches!(action, SpecAction::Install | SpecAction::InstallBins) && dest.is_some() {
+    if !matches!(
+        action,
+        SpecAction::Install | SpecAction::Fetch | SpecAction::InstallBins
+    ) && dest.is_some()
+    {
         return Err(CliError::usage(
-            "--dest is only valid with `spec install` or `spec install-bins`",
+            "--dest is only valid with `spec install`, `spec fetch`, or `spec install-bins`",
         ));
     }
-    if action != SpecAction::Install && expected_blake3.is_some() {
+    if !matches!(action, SpecAction::Install | SpecAction::Fetch) && expected_blake3.is_some() {
         return Err(CliError::usage(
-            "--expected-blake3 is only valid with `spec install`",
+            "--expected-blake3 is only valid with `spec install` or `spec fetch`",
+        ));
+    }
+    if action != SpecAction::Fetch && (manifest.is_some() || verify_only) {
+        return Err(CliError::usage(
+            "--manifest and --verify-only are only valid with `spec fetch`",
         ));
     }
     if action != SpecAction::InstallBins && (install_mode_set || force || dry_run) {
@@ -330,6 +361,8 @@ pub(crate) fn parse_spec(
         out,
         dest,
         expected_blake3,
+        manifest,
+        verify_only,
         install_mode,
         force,
         dry_run,
@@ -539,6 +572,9 @@ pub(crate) fn cmd_spec<W: Write>(args: &SpecArgs, out: &mut W) -> Result<(), Cli
     if args.action == SpecAction::Install {
         return crate::commands_spec::cmd_spec_install(args, out);
     }
+    if args.action == SpecAction::Fetch {
+        return crate::commands_rewrite::cmd_spec_fetch(args, out);
+    }
     if args.action == SpecAction::InstallBins {
         return crate::commands_spec::cmd_spec_install_bins(args, out);
     }
@@ -647,6 +683,7 @@ pub(crate) fn cmd_spec<W: Write>(args: &SpecArgs, out: &mut W) -> Result<(), Cli
             Ok(())
         }
         SpecAction::Install => crate::commands_spec::cmd_spec_install(args, out),
+        SpecAction::Fetch => crate::commands_rewrite::cmd_spec_fetch(args, out),
         SpecAction::InstallBins => crate::commands_spec::cmd_spec_install_bins(args, out),
     }
 }

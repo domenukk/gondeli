@@ -51,14 +51,6 @@ def _sleigh_dir() -> Path | str:
     return ""
 
 
-# `crates/gndli-ffi/src/world.rs` (`WorldIsaResolver::new`) drops an empty `sleigh_dir`, so World
-# specs that load ISAs still need an explicit external directory (no bundled-spec fallback yet).
-WORLD_NEEDS_EXTERNAL_SPECS = (
-    "World specs need an explicit external sleigh_dir (gndli-ffi world.rs WorldIsaResolver drops \"\"); "
-    "set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR"
-)
-
-
 class TestWave13Sdk(unittest.TestCase):
     def test_five_way_c11_abi_parity_against_live_library(self) -> None:
         header = (REPO_ROOT / "crates" / "gndli-ffi" / "include" / "gondeli.h").read_text(
@@ -226,8 +218,6 @@ class TestWave13Sdk(unittest.TestCase):
                 self.assertEqual([x["addr"] for x in krep["leaks"]], [0x13000])
 
             with self.subTest("world_reverse_quantum"):
-                if not sd:
-                    self.skipTest(WORLD_NEEDS_EXTERNAL_SPECS)
                 spec = {
                     "quantum_ps": 1000,
                     "machines": [

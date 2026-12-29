@@ -49,7 +49,7 @@ fn docs_cli_md_covers_every_subcommand() {
             doc = updated;
         }
     }
-    assert_eq!(ALL_SUBCOMMANDS.len(), 24);
+    assert_eq!(ALL_SUBCOMMANDS.len(), 26);
     for &sub in ALL_SUBCOMMANDS {
         let heading = format!("### `{sub}`");
         assert!(

@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(feature = "lua")]
 use gndli_agent::LuaRunReport;
@@ -32,6 +33,7 @@ use crate::dto::{
 };
 use crate::error::CliError;
 use crate::fs_safe::{ensure_dir_no_symlink, write_file_atomic_no_symlink};
+use crate::gdb_source::{build_gdb_monitor_handler, emit_gdb_source_sidecars};
 use crate::obs::emit_gdb_bound;
 
 fn new_session(
@@ -388,6 +390,10 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
     if args.obs.drcov.is_some() {
         args.sandbox.check_host_write("--drcov")?;
     }
+    if args.gdb_source.is_some() {
+        args.decompile_policy.check("gdb-source")?;
+        args.sandbox.check_host_write("--gdb-source")?;
+    }
     if let Some(ref atk) = args.obs.attack {
         if !matches!(
             atk.as_str(),
@@ -430,6 +436,11 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
         args.cache.as_deref(),
         args.sandbox,
     )?;
+    session.set_decompile_policy(args.decompile_policy)?;
+    if let Some(ref out_dir) = args.gdb_source {
+        let _summary =
+            emit_gdb_source_sidecars(&session, out_dir, args.sandbox, args.decompile_policy)?;
+    }
     let trace_enabled = args.obs.trace_blocks
         || args.obs.dump_blocks
         || args.obs.frontiers
@@ -468,10 +479,15 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
     };
     if let Some(ref bind) = args.gdb {
         let json_mode = args.json;
-        let _bound =
-            session.emu_serve_gdb(&req, bind, args.obs.record_ttd, |bound, is_loopback| {
-                emit_gdb_bound(bound, is_loopback, json_mode, out, err)
-            })?;
+        let shared = Arc::new(session);
+        let monitor = build_gdb_monitor_handler(Arc::clone(&shared), args.decompile_policy);
+        let _bound = shared.emu_serve_gdb_with_monitor(
+            &req,
+            bind,
+            args.obs.record_ttd,
+            Some(monitor),
+            |bound, is_loopback| emit_gdb_bound(bound, is_loopback, json_mode, out, err),
+        )?;
         return Ok(());
     }
     #[cfg(feature = "lua")]
@@ -651,6 +667,14 @@ pub(crate) fn cmd_query<W: Write, E: Write>(
         }
         out.flush()?;
         return Ok(());
+    }
+    match &args.mode {
+        QueryMode::Rop {
+            max_prefix,
+            max_gadgets,
+        } => return crate::commands_rewrite::cmd_query_rop(args, *max_prefix, *max_gadgets, out),
+        QueryMode::CryptoScan => return crate::commands_rewrite::cmd_query_crypto(args, out),
+        _ => {}
     }
     let (session, _report) = load_into_session(
         &args.binary,
@@ -846,7 +870,9 @@ pub(crate) fn cmd_query<W: Write, E: Write>(
         QueryMode::CpgSlice(req) => {
             crate::commands_query_ext::cmd_query_cpg_slice(&session, args, req, out)
         }
-        QueryMode::Fleet { .. } => unreachable!("handled before load_into_session"),
+        QueryMode::Fleet { .. } | QueryMode::Rop { .. } | QueryMode::CryptoScan => {
+            unreachable!("handled before load_into_session")
+        }
     }
 }
 

@@ -372,7 +372,7 @@ fn parses_and_runs_w2_cli_commands() {
 
     // `docs_gen::sync_cli_docs` appends missing headings deterministically.
     let (synced, added) = sync_cli_docs("# Empty\n");
-    assert_eq!(added, 24);
+    assert_eq!(added, gndli_cli::args::ALL_SUBCOMMANDS.len());
     assert!(synced.contains("### `debug`"));
     assert!(synced.contains("### `objdump`"));
 

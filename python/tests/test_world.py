@@ -36,14 +36,6 @@ def _sleigh_dir() -> Path | str:
     return ""
 
 
-# `crates/gndli-ffi/src/world.rs` (`WorldIsaResolver::new`) drops an empty `sleigh_dir`, so World
-# specs that load ISAs still need an explicit external directory (no bundled-spec fallback yet).
-WORLD_NEEDS_EXTERNAL_SPECS = (
-    "World specs need an explicit external sleigh_dir (gndli-ffi world.rs WorldIsaResolver drops \"\"); "
-    "set GONDELI_SLEIGH_DIR or GONDELI_GHIDRA_SLA_DIR"
-)
-
-
 class TestWorldBindings(unittest.TestCase):
     def test_empty_world_lifecycle_and_snapshot_bytes(self) -> None:
         with World(quantum_ps=1000) as world:
@@ -82,13 +74,29 @@ class TestWorldBindings(unittest.TestCase):
             self.assertTrue(wj.is_stopped())
         with World.from_spec("quantum_ps = 3000\nstopped = false\n") as wt:
             self.assertFalse(wt.is_stopped())
+        with World.from_spec({"machines": [{"name": "m0", "board": "aarch64_virt"}]}) as wb:
+            self.assertEqual(len(wb.status()["machines"]), 1)
         with self.assertRaises(GndliError):
-            World.from_spec({"machines": [{"name": "m0", "board": "aarch64_virt"}]})
+            World.from_spec(
+                {
+                    "machines": [
+                        {
+                            "name": "m0",
+                            "chips": [
+                                {
+                                    "id": 0,
+                                    "name": "c0",
+                                    "isa": "Toy:LE:32:default",
+                                    "clock_hz": 1000,
+                                }
+                            ],
+                        }
+                    ]
+                }
+            )
 
     def test_sub_snapshots_and_cross_world_rejection(self) -> None:
         sd = _sleigh_dir()
-        if not sd:
-            self.skipTest(WORLD_NEEDS_EXTERNAL_SPECS)
         spec = {
             "quantum_ps": 1000,
             "machines": [

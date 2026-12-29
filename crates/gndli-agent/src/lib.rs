@@ -109,6 +109,8 @@ pub use ghidra_compat::{
     GHIDRA_COMPAT_TOOL_NAMES, ghidra_compat_llm_definitions, ghidra_compat_tool_definitions,
 };
 pub use gndli_core::{AnalysisPolicy, DecompilePolicy, IsaFeatureProfile};
+/// Re-exported Layer 2 structured C11/Rust decompiler and DWARF sidecar crate.
+pub use gndli_decomp;
 pub use gndli_decomp::StaticStdlibMode;
 /// Re-exported Layer 3 P-Code emulator crate (for `gndli-ffi` / thin consumers).
 pub use gndli_emu;
@@ -238,7 +240,7 @@ pub use session_source_tiers::{
 };
 pub use session_sys::{
     SysInputBatch, SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent,
-    SysPointerKind, SysSliceStatus, WorldNodeRequest,
+    SysPointerKind, SysSanitizedBootOutcome, SysSliceStatus, WorldNodeRequest,
 };
 pub use session_verify_dyn::{DynRungOptions, F4ParityPair, RecompOracleRequest};
 pub use session_workspace::{

@@ -124,12 +124,29 @@ fn empty_world_lifecycle_and_from_spec_boardless() {
     assert_eq!(rc_toml, 0, "{}", last_err());
     assert_eq!(gndli_world_free(w_toml), 0);
 
-    // Board-requiring spec with `sleigh_dir == NULL` fails cleanly without leaking a handle.
+    // Tier-1 board spec with `sleigh_dir == NULL` or `""` uses the bundled `gndli-specs`.
+    for sd_ptr in [std::ptr::null(), c"".as_ptr()] {
+        let mut w_bundled = 0u64;
+        // SAFETY: Valid C string; `sleigh_dir` is NULL or empty.
+        let rc_bundled = unsafe {
+            gndli_world_from_spec_json(
+                c"{\"machines\":[{\"name\":\"m0\",\"board\":\"aarch64_virt\"}]}".as_ptr(),
+                sd_ptr,
+                std::ptr::null(),
+                &mut w_bundled,
+            )
+        };
+        assert_eq!(rc_bundled, 0, "{}", last_err());
+        assert_ne!(w_bundled, INVALID_HANDLE);
+        assert_eq!(gndli_world_free(w_bundled), 0);
+    }
+
+    // Non-Tier-1 ISA spec with `sleigh_dir == NULL` fails cleanly without leaking a handle.
     let mut w_missing = 0xdead_beefu64;
     // SAFETY: Valid C string; `sleigh_dir` is NULL.
     let rc_no_sd = unsafe {
         gndli_world_from_spec_json(
-            c"{\"machines\":[{\"name\":\"m0\",\"board\":\"aarch64_virt\"}]}".as_ptr(),
+            c"{\"machines\":[{\"name\":\"m0\",\"chips\":[{\"id\":0,\"name\":\"c0\",\"isa\":\"Toy:LE:32:default\",\"clock_hz\":1000}]}]}".as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             &mut w_missing,

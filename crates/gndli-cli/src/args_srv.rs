@@ -60,6 +60,7 @@ pub(crate) fn parse_sys(
     let mut quanta = DEFAULT_SYS_QUANTA;
     let mut jit = false;
     let mut gdb = None;
+    let mut gdb_source = None;
     let mut plugins = Vec::new();
     let mut workbench_ws = None;
     let mut interactive = false;
@@ -68,6 +69,10 @@ pub(crate) fn parse_sys(
     let mut sleigh_dir = None;
     let mut cache = None;
     let mut obs = EmuObservabilityFlags::default();
+    let mut kasan = false;
+    let mut kmsan = false;
+    let mut ktsan = false;
+    let mut kmemleak = false;
     let mut pos = Vec::new();
     let mut literal = false;
     let mut iter = rest.iter();
@@ -119,6 +124,9 @@ pub(crate) fn parse_sys(
                 "--quanta" => quanta = parse_u64(&take_val(flag, inline, &mut iter)?, flag)?,
                 "--jit" => jit = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
                 "--gdb" => gdb = Some(take_val(flag, inline, &mut iter)?),
+                "--gdb-source" => {
+                    gdb_source = Some(PathBuf::from(take_val(flag, inline, &mut iter)?));
+                }
                 "--plugin" => plugins.push(take_val(flag, inline, &mut iter)?),
                 "--workbench-ws" => {
                     let raw = take_val(flag, inline, &mut iter)?;
@@ -143,6 +151,12 @@ pub(crate) fn parse_sys(
                     sleigh_dir = Some(PathBuf::from(take_val(flag, inline, &mut iter)?));
                 }
                 "--cache" => cache = Some(PathBuf::from(take_val(flag, inline, &mut iter)?)),
+                "--kasan" => kasan = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
+                "--kmsan" => kmsan = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
+                "--ktsan" => ktsan = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
+                "--kmemleak" => {
+                    kmemleak = parse_strict_bool(flag, inline).map_err(CliError::usage)?;
+                }
                 "--json" => json = true,
                 _ if policy.try_parse_flag(flag, inline)? => {}
                 _ => {
@@ -192,6 +206,7 @@ pub(crate) fn parse_sys(
         quanta,
         jit,
         gdb,
+        gdb_source,
         plugins,
         workbench_ws,
         interactive,
@@ -200,8 +215,13 @@ pub(crate) fn parse_sys(
         sleigh_dir,
         cache,
         obs,
+        kasan,
+        kmsan,
+        ktsan,
+        kmemleak,
         json,
         sandbox: policy.sandbox,
+        decompile_policy: policy.decompile,
     }))
 }
 

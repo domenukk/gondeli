@@ -21,6 +21,8 @@ use gndli_query::{
     RungOutcome, RungStatus, SymTarget, VerifyReport, promote_cwe_findings, run_cwe_suite,
     scan_func_api_hashes_with, verify_f0, verify_f1, verify_f2, verify_f5,
 };
+use gndli_sys::gdb::MonitorHandler;
+use gndli_sys::sys_sanitizers::SysSanitizerConfig;
 use serde::{Deserialize, Serialize};
 // HYGIENE: compat wrapper removed in w13-mcp-typed
 use serde_json::Value;
@@ -38,9 +40,11 @@ use crate::session_emu::{
 use crate::session_fuzz::{FuzzRunRequest, FuzzRunSummary, run_fuzz};
 use crate::session_mut::resolve_func_in_view;
 use crate::session_sys::{
-    SysInteractiveConfig, SysInteractiveHooks, run_sys_boot_interactive, run_world_machines_dto,
-    serve_emu_gdb, serve_sys_gdb,
+    SysInteractiveConfig, SysInteractiveHooks, SysSanitizedBootOutcome, run_sys_boot_interactive,
+    run_sys_boot_with_sanitizers, run_world_machines_dto,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::session_sys::{prepare_emu_gdb, prepare_sys_gdb};
 use crate::session_verify_dyn::{DynRungOptions, run_f3, run_f4};
 use crate::session_world::WorldRunDto;
 
@@ -671,6 +675,23 @@ impl ProjectSession {
     where
         F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
     {
+        self.emu_serve_gdb_with_monitor(req, bind_addr, enable_ttd, None, on_bound)
+    }
+
+    /// Serve a single user-mode GDB RSP client over TCP with an optional custom `qRcmd`
+    /// (`monitor <cmd>`) handler. Drops the `SessionInner` lock before serving so the handler
+    /// may safely query this [`ProjectSession`] (for example `monitor decomp`).
+    pub fn emu_serve_gdb_with_monitor<F>(
+        &self,
+        req: &EmuRunRequest,
+        bind_addr: &str,
+        enable_ttd: bool,
+        monitor: Option<MonitorHandler>,
+        on_bound: F,
+    ) -> Result<SocketAddr, AgentError>
+    where
+        F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
+    {
         let mut inner = self.lock()?;
         if inner.sandbox_mode.is_secure() {
             return Err(AgentError::InvalidArgument(format!(
@@ -690,7 +711,19 @@ impl ProjectSession {
                 "--attack cannot be combined with `emu_serve_gdb`".to_string(),
             ));
         }
-        serve_emu_gdb(&mut inner, req, bind_addr, enable_ttd, on_bound)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let prepared = prepare_emu_gdb(&mut inner, req, bind_addr, enable_ttd)?;
+            drop(inner);
+            prepared.serve(monitor, on_bound)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _unused = (bind_addr, enable_ttd, monitor, on_bound, inner);
+            Err(AgentError::Unsupported(
+                "GDB TCP server is unsupported on wasm32".to_string(),
+            ))
+        }
     }
 
     /// Execute `emu_snapshot` (`create`, `restore`, `list`) returning a strongly-typed DTO.
@@ -821,11 +854,54 @@ impl ProjectSession {
         Ok(inner.machine.as_ref().and_then(read_machine_virtio_gpu))
     }
 
+    /// Boot a full-system board preset with kernel sanitizers enabled and execute `req.quanta`
+    /// quanta, returning both the boot summary and structured [`gndli_sys::sys_sanitizers::SysSanitizerReport`].
+    pub fn sys_boot_with_sanitizers(
+        &self,
+        req: SysBootRequest,
+        san_cfg: SysSanitizerConfig,
+    ) -> Result<SysSanitizedBootOutcome, AgentError> {
+        let mut inner = self.lock()?;
+        run_sys_boot_with_sanitizers(&mut inner, req, san_cfg)
+    }
+
     /// Boot a full-system board preset and serve one GDB RSP client over TCP (`GdbCompat` + TTD).
     pub fn sys_serve_gdb<F>(
         &self,
         req: &SysBootRequest,
         bind_addr: &str,
+        on_bound: F,
+    ) -> Result<SocketAddr, AgentError>
+    where
+        F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
+    {
+        self.sys_serve_gdb_with_monitor(req, bind_addr, None, on_bound)
+    }
+
+    /// Boot a full-system board preset and serve one GDB RSP client over TCP with an optional
+    /// custom `qRcmd` (`monitor <cmd>`) handler. Drops the `SessionInner` lock before serving so
+    /// the handler may safely query this [`ProjectSession`].
+    pub fn sys_serve_gdb_with_monitor<F>(
+        &self,
+        req: &SysBootRequest,
+        bind_addr: &str,
+        monitor: Option<MonitorHandler>,
+        on_bound: F,
+    ) -> Result<SocketAddr, AgentError>
+    where
+        F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
+    {
+        self.sys_serve_gdb_with_options(req, bind_addr, monitor, None, on_bound)
+    }
+
+    /// Boot a full-system board preset and serve one GDB RSP client over TCP with an optional
+    /// `qRcmd` monitor handler and optional kernel sanitizer configuration.
+    pub fn sys_serve_gdb_with_options<F>(
+        &self,
+        req: &SysBootRequest,
+        bind_addr: &str,
+        monitor: Option<MonitorHandler>,
+        san_cfg: Option<SysSanitizerConfig>,
         on_bound: F,
     ) -> Result<SocketAddr, AgentError>
     where
@@ -847,7 +923,19 @@ impl ProjectSession {
                 "--attack cannot be combined with `sys_serve_gdb`".to_string(),
             ));
         }
-        serve_sys_gdb(&mut inner, req, bind_addr, on_bound)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let prepared = prepare_sys_gdb(&mut inner, req, bind_addr, san_cfg)?;
+            drop(inner);
+            prepared.serve(monitor, on_bound)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _unused = (bind_addr, monitor, san_cfg, on_bound, inner);
+            Err(AgentError::Unsupported(
+                "GDB TCP server is unsupported on wasm32".to_string(),
+            ))
+        }
     }
 
     /// Run [`DeobfAgent::probe_and_deobfuscate`] on `func_selector`.

@@ -6,6 +6,7 @@
 #[cfg(feature = "lua")]
 use gndli_agent::LuaRunReport;
 use gndli_agent::gndli_sleigh::{DisasmDetail, PcodeInst};
+use gndli_agent::gndli_sys::sys_sanitizers::SysSanitizerReport;
 use gndli_agent::{
     DisasmLine, EmuRunSummary, SourceMountEntry, SysBootSummary, session_gate::AuditSourcesExtDto,
     session_ir::LtraceEntryDto,
@@ -234,6 +235,8 @@ pub struct SysJsonOutput<'a> {
     #[cfg(feature = "lua")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lua: Option<&'a LuaRunReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sanitizers: Option<&'a SysSanitizerReport>,
 }
 
 /// Typed stderr startup message for `gndli sys --workbench-ws --json`.

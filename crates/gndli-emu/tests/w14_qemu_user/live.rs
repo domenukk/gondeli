@@ -50,41 +50,6 @@ fn load_x86_64_isa() -> Option<Arc<CompiledIsa>> {
     .clone()
 }
 
-/// `CPUID` leaf-0 userop emitted by Ghidra's `ia.sinc`.
-const CPUID_LEAF0_OP: &str = "cpuid_basic_info";
-/// Offset of `EBX` inside the `[EAX, EBX, EDX, ECX]` block a `cpuid_*` userop points at.
-const CPUID_VENDOR_OFF: u64 = 4;
-/// Vendor string laid out as `EBX`, `EDX`, `ECX`.
-const CPUID_VENDOR_AMD: &[u8; 12] = b"AuthenticAMD";
-
-/// Test CPU model: delegates every userop to [`DefaultUserOpHandler`] but brands `CPUID`
-/// leaf 0 as an AMD part. glibc only reads `CPUID` leaf 1 for known vendors, so with the
-/// stock clean-room vendor string it sees no SSE2 at all and `ld.so` refuses the host
-/// `libc.so.6` (`x86-64-baseline` ISA marker): "CPU ISA level is lower than required".
-struct AmdBrandedCpu(DefaultUserOpHandler);
-
-impl UserOpHandler for AmdBrandedCpu {
-    fn handle(
-        &mut self,
-        user_op: UserOpId,
-        name: &str,
-        args: &[Value],
-        out_size: Option<u8>,
-        ctx: &mut UserOpContext<'_>,
-    ) -> Result<UserOpOutcome, EmuExit> {
-        let outcome = self.0.handle(user_op, name, args, out_size, ctx)?;
-        if name == CPUID_LEAF0_OP
-            && let UserOpOutcome::Continue(Some(ptr)) = &outcome
-        {
-            let at = Address::new(ctx.isa.default_space, ptr.as_u64() + CPUID_VENDOR_OFF);
-            ctx.mmu
-                .write_bytes_raw(at, CPUID_VENDOR_AMD, true)
-                .map_err(|f| f.into_emu_exit())?;
-        }
-        Ok(outcome)
-    }
-}
-
 struct SharedEnv(Arc<Mutex<LinuxUserEnv>>);
 
 impl SyscallHandler for SharedEnv {
@@ -174,7 +139,6 @@ fn live_dynamic_x86_64_glibc_runs_through_ld_so() {
     ))))));
 
     let mut emu = Emulator::from_compiled_isa(isa);
-    emu.set_user_op_handler(Box::new(AmdBrandedCpu(DefaultUserOpHandler)));
     let isa_info = emu.isa_info().clone();
     let mut cpu = emu.cpu().clone();
     let report = env
@@ -185,9 +149,9 @@ fn live_dynamic_x86_64_glibc_runs_through_ld_so() {
             &ElfExecRequest {
                 image: &image,
                 argv: &["/hello", "world"],
-                // Eager binding: lazy PLT resolution runs `_dl_runtime_resolve_fxsave`, whose
-                // `FXSAVE`/`FXRSTOR` userops the default handler does not model.
-                envp: &["LD_BIND_NOW=1"],
+                // Lazy PLT resolution (`_dl_runtime_resolve_fxsave`) is exercised directly without
+                // `LD_BIND_NOW=1` via stock `DefaultUserOpHandler` (`AuthenticAMD` + `FXSAVE`/`FXRSTOR`).
+                envp: &[],
             },
         )
         .expect("load dynamic hello");
@@ -210,4 +174,46 @@ fn live_dynamic_x86_64_glibc_runs_through_ld_so() {
     assert_eq!(stdout, "hello 2 world\n");
     assert!(stderr.is_empty(), "stderr: {stderr}");
     assert_eq!(*streamed.lock().expect("sink lock"), env.stdout());
+}
+
+#[test]
+fn real_x86_64_fxsave_fxrstor_64_instructions_roundtrip() {
+    let Some(isa) = load_x86_64_isa() else {
+        return;
+    };
+    let mut emu = Emulator::from_compiled_isa(isa);
+    let space = emu.isa_info().default_space;
+    let code_addr = 0x1000u64;
+    let buf_addr = 0x2000u64;
+    emu.mmu_mut()
+        .map_range(Address::new(space, code_addr), 0x1000, PagePerm::RWX)
+        .expect("map code");
+    emu.mmu_mut()
+        .map_range(Address::new(space, buf_addr), 0x1000, PagePerm::RW)
+        .expect("map buf");
+    // fxsave [rdi] (0f ae 07); pxor xmm0, xmm0 (66 0f ef c0); fxrstor [rdi] (0f ae 0f);
+    // fxsave64 [rdi] (48 0f ae 07); pxor xmm15, xmm15 (66 45 0f ef ff); fxrstor64 [rdi] (48 0f ae 0f); hlt (f4)
+    let code = [
+        0x0f, 0xae, 0x07, 0x66, 0x0f, 0xef, 0xc0, 0x0f, 0xae, 0x0f, 0x48, 0x0f, 0xae, 0x07, 0x66,
+        0x45, 0x0f, 0xef, 0xff, 0x48, 0x0f, 0xae, 0x0f, 0xf4,
+    ];
+    emu.mmu_mut()
+        .write_bytes(Address::new(space, code_addr), &code)
+        .expect("write code");
+    emu.set_reg("RDI", u128::from(buf_addr)).expect("set rdi");
+    emu.set_reg("XMM0", 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)
+        .expect("set xmm0");
+    emu.set_reg("XMM15", 0xf1e2_d3c4_b5a6_9788_796a_5b4c_3d2e_1f00)
+        .expect("set xmm15");
+    emu.set_pc(Address::new(space, code_addr));
+    let exit = emu.run(32);
+    assert_eq!(exit, EmuExit::Halted, "exit={exit}");
+    assert_eq!(
+        emu.cpu().get_reg(emu.isa_info(), "XMM0").expect("xmm0"),
+        0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10
+    );
+    assert_eq!(
+        emu.cpu().get_reg(emu.isa_info(), "XMM15").expect("xmm15"),
+        0xf1e2_d3c4_b5a6_9788_796a_5b4c_3d2e_1f00
+    );
 }

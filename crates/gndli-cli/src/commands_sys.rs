@@ -14,11 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "lua")]
 use gndli_agent::LuaRunReport;
 use gndli_agent::gndli_sys::SimpleFbConfig;
+use gndli_agent::gndli_sys::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
 use gndli_agent::{
     GpuFrame, MAX_LOAD_BYTES, ProjectSession, SysBootRequest, SysGpuSpec, SysInputBatch,
     SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent, SysPointerKind,
     SysSliceStatus,
 };
+use gndli_loader::LoadOptions;
 
 use crate::args::{DisplaySize, SysArgs, resolve_sleigh_dir_for};
 use crate::commands::read_regular_file_bounded_checked;
@@ -28,6 +30,9 @@ use crate::commands_v2::{load_cli_lua_script, write_lua_text_report};
 use crate::dto::{SysJsonOutput, WorkbenchListeningDto};
 use crate::error::CliError;
 use crate::fs_safe::create_dir_private;
+use crate::gdb_source::{
+    build_gdb_monitor_handler, emit_gdb_source_sidecars, sys_board_default_load,
+};
 use crate::obs::{EmuObservabilityFlags, emit_gdb_bound};
 use crate::web_srv::{DEFAULT_STATIC_DIR, WebConfig, WebHandle, WebServer};
 use crate::workbench_ws::{
@@ -374,6 +379,10 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
     if args.obs.drcov.is_some() {
         args.sandbox.check_host_write("--drcov")?;
     }
+    if args.gdb_source.is_some() {
+        args.decompile_policy.check("gdb-source")?;
+        args.sandbox.check_host_write("--gdb-source")?;
+    }
     if args.obs.lua_script.is_some() && args.sandbox.is_secure() {
         return Err(CliError::runtime(
             "sandbox violation: Lua scripting (--lua-script) is forbidden in --secure mode",
@@ -431,10 +440,27 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         args.cache.clone(),
     );
     session.set_sandbox_mode(args.sandbox)?;
+    session.set_decompile_policy(args.decompile_policy)?;
     let image = match &args.image {
         Some(path) => read_regular_file_bounded_checked(path, MAX_LOAD_BYTES, args.sandbox)?,
         None => Vec::new(),
     };
+    if !image.is_empty() && (args.gdb_source.is_some() || args.gdb.is_some()) {
+        let defaults = sys_board_default_load(args.board);
+        let opts = LoadOptions {
+            base_addr: Some(args.entry.unwrap_or(defaults.base)),
+            arch: Some(defaults.arch),
+            ..LoadOptions::default()
+        };
+        let load_res = session.load_binary_bytes(&image, &opts, true);
+        if args.gdb_source.is_some() {
+            let _loaded = load_res?;
+        }
+    }
+    if let Some(ref out_dir) = args.gdb_source {
+        let _summary =
+            emit_gdb_source_sidecars(&session, out_dir, args.sandbox, args.decompile_policy)?;
+    }
     let kernel = match &args.kernel {
         Some(path) => Some(read_regular_file_bounded_checked(
             path,
@@ -475,17 +501,34 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         exec_mode: args.exec_mode.clone(),
         ..SysBootRequest::default()
     };
+    let san_cfg = SysSanitizerConfig::from_flags(args.kasan, args.kmsan, args.ktsan, args.kmemleak);
+    let any_san = san_cfg.any_enabled();
     if let Some(ref bind) = args.gdb {
         let json_mode = args.json;
-        let _bound = session.sys_serve_gdb(&req, bind, |bound, is_loopback| {
-            emit_gdb_bound(bound, is_loopback, json_mode, out, err)
-        })?;
+        let shared = Arc::new(session);
+        let monitor = build_gdb_monitor_handler(Arc::clone(&shared), args.decompile_policy);
+        let _bound = shared.sys_serve_gdb_with_options(
+            &req,
+            bind,
+            Some(monitor),
+            any_san.then_some(san_cfg),
+            |bound, is_loopback| emit_gdb_bound(bound, is_loopback, json_mode, out, err),
+        )?;
         return Ok(());
     }
 
     let unbounded = args.interactive || args.quanta == 0;
     let wants_display = hub.is_some() || args.display.is_some() || args.simplefb;
     let use_interactive_loop = unbounded || wants_display;
+    if any_san
+        && (use_interactive_loop
+            || args.obs.lua_script.is_some()
+            || args.obs.attack.as_deref().is_some_and(|a| a != "none"))
+    {
+        return Err(CliError::usage(
+            "--kasan/--kmsan/--ktsan/--kmemleak cannot be combined with --interactive, --display, --simplefb, --quanta 0, --workbench-ws, --lua-script, or --attack",
+        ));
+    }
     if use_interactive_loop
         && let Some(ref atk) = args.obs.attack
         && atk != "none"
@@ -497,10 +540,15 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
     let dims = args.display.unwrap_or_default();
     let interactive_cfg = build_interactive_config(dims, wants_display, args.simplefb, unbounded);
 
+    let mut san_report: Option<SysSanitizerReport> = None;
     #[cfg(feature = "lua")]
     let mut lua_report: Option<LuaRunReport> = None;
     #[cfg(feature = "lua")]
-    let summary = if let Some(script) = loaded_lua.as_ref() {
+    let summary = if any_san {
+        let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
+        san_report = Some(outcome.sanitizers);
+        outcome.summary
+    } else if let Some(script) = loaded_lua.as_ref() {
         let outcome = session.sys_boot_with_lua(req, script)?;
         lua_report = Some(outcome.lua);
         if let Some(h) = hub.as_ref()
@@ -526,7 +574,11 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         session.sys_boot(req)?
     };
     #[cfg(not(feature = "lua"))]
-    let summary = if use_interactive_loop {
+    let summary = if any_san {
+        let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
+        san_report = Some(outcome.sanitizers);
+        outcome.summary
+    } else if use_interactive_loop {
         let mut hooks = WorkbenchHooks {
             hub: hub.as_deref(),
             guard: &web_guard,
@@ -552,6 +604,7 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
             workbench_ui: ui_url.as_deref(),
             #[cfg(feature = "lua")]
             lua: lua_report.as_ref(),
+            sanitizers: san_report.as_ref(),
         };
         serde_json::to_writer_pretty(&mut *out, &payload)?;
         writeln!(out)?;
@@ -570,6 +623,19 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         }
         if let Some(ref rep) = summary.attack_report {
             writeln!(out, "attack_report: {rep}")?;
+        }
+        if let Some(ref rep) = san_report {
+            writeln!(
+                out,
+                "sanitizers: findings={} kasan={} kmsan={} ktsan={} kmemleak_chips={} reads={} writes={}",
+                rep.total_findings(),
+                rep.kasan_violations.len(),
+                rep.kmsan_violations.len(),
+                rep.ktsan_races.len(),
+                rep.kmemleak_reports.len(),
+                rep.observed_reads,
+                rep.observed_writes
+            )?;
         }
         if !summary.uart.is_empty() {
             writeln!(out, "uart:\n{}", summary.uart)?;

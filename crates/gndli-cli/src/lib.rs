@@ -21,6 +21,8 @@ mod commands_ext;
 mod commands_objdump;
 mod commands_patch;
 mod commands_query_ext;
+mod commands_rewrite;
+mod commands_run;
 mod commands_source;
 mod commands_spec;
 mod commands_sys;
@@ -34,6 +36,7 @@ pub mod drcov;
 mod dto;
 pub mod error;
 mod fs_safe;
+mod gdb_source;
 pub mod multicall;
 mod objdump_fmt;
 pub mod obs;
@@ -104,10 +107,8 @@ where
     S: AsRef<str>,
 {
     let argv: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let mut out = stdout.lock();
-    let mut err = stderr.lock();
+    let mut out = io::stdout();
+    let mut err = io::stderr();
     run_inner(&argv, &mut out, &mut err, true)
 }
 
@@ -118,10 +119,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let mut out = stdout.lock();
-    let mut err = stderr.lock();
+    let mut out = io::stdout();
+    let mut err = io::stderr();
     run_argv0_inner(args, &mut out, &mut err, true)
 }
 
@@ -242,6 +241,22 @@ fn run_inner<W: Write, E: Write>(
         report_error(&cli_err, json_errors, err);
         return cli_err.exit_code();
     }
+    if let CliCommand::Emu(ref e) = parsed
+        && e.gdb_source.is_some()
+        && let Err(pol_err) = e.decompile_policy.check("gdb-source")
+    {
+        let cli_err = CliError::Program(pol_err);
+        report_error(&cli_err, json_errors, err);
+        return cli_err.exit_code();
+    }
+    if let CliCommand::Sys(ref s) = parsed
+        && s.gdb_source.is_some()
+        && let Err(pol_err) = s.decompile_policy.check("gdb-source")
+    {
+        let cli_err = CliError::Program(pol_err);
+        report_error(&cli_err, json_errors, err);
+        return cli_err.exit_code();
+    }
     let inside_os_sandbox = sandbox_os::is_inside_os_sandbox();
     if policy.secure_os
         && !matches!(parsed, CliCommand::Help(_) | CliCommand::Version)
@@ -284,7 +299,13 @@ fn run_inner<W: Write, E: Write>(
             return cli_err.exit_code();
         }
     }
-    let exec_res = if policy.format == crate::commands_w2::OutputFormat::Jsonl
+    let exec_res = if let CliCommand::Run(ref run_args) = parsed
+        && allow_os_reexec
+        && !run_args.json
+        && policy.format != crate::commands_w2::OutputFormat::Jsonl
+    {
+        commands_run::cmd_run(run_args, true, out, err)
+    } else if policy.format == crate::commands_w2::OutputFormat::Jsonl
         && !matches!(
             parsed,
             CliCommand::Help(_)
@@ -294,7 +315,8 @@ fn run_inner<W: Write, E: Write>(
                 | CliCommand::Collab(_)
                 | CliCommand::Web(_)
                 | CliCommand::World(crate::args_world::WorldCommand::Serve(_))
-        ) {
+        )
+    {
         let mut buf = Vec::new();
         commands::execute_with_err(parsed, &mut buf, err).and_then(|()| {
             if let Some(compact) = compact_json_single_line(&buf) {
@@ -311,6 +333,7 @@ fn run_inner<W: Write, E: Write>(
     };
     match exec_res {
         Ok(()) => EXIT_OK,
+        Err(CliError::ExitCode(code)) => code,
         Err(cli_err) => {
             report_error(&cli_err, json_errors, err);
             cli_err.exit_code()

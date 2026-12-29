@@ -15,14 +15,11 @@ use gndli_core::{Address, AddressSpaceId, AddressSpaceKind, ArchId, Endianness};
 use gndli_emu::{
     AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR,
     AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, AuxvPair, CpuState, DEFAULT_BRK_BASE,
-    DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, DefaultUserOpHandler, ElfAuxvInfo, ElfExecRequest,
-    ElfLoadError, EmuExit, Emulator, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxUserConfig,
-    LinuxUserConfigError, LinuxUserEnv, NondetSource, PagePerm, SoftMmu, SyscallHandler,
-    SyscallKind, UserOpContext, UserOpHandler, UserOpOutcome, Value,
+    DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, ElfAuxvInfo, ElfExecRequest, ElfLoadError, EmuExit,
+    Emulator, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxUserConfig, LinuxUserConfigError,
+    LinuxUserEnv, NondetSource, PagePerm, SoftMmu, SyscallHandler, SyscallKind,
 };
-use gndli_sleigh::{
-    CompiledIsa, ContextState, IsaInfo, RegisterDef, RegisterMap, SpaceDef, UserOpId,
-};
+use gndli_sleigh::{CompiledIsa, ContextState, IsaInfo, RegisterDef, RegisterMap, SpaceDef};
 
 mod ext_abi;
 mod hardening;

@@ -486,6 +486,7 @@ pub(crate) fn parse_emu(
     let mut max_insns = DEFAULT_EMU_MAX_INSNS;
     let mut jit = false;
     let mut gdb = None;
+    let mut gdb_source = None;
     let mut sleigh_dir = None;
     let mut cache = None;
     let mut obs = EmuObservabilityFlags::default();
@@ -512,6 +513,9 @@ pub(crate) fn parse_emu(
                 "--max-insns" => max_insns = parse_u64(&take_val(flag, inline, &mut iter)?, flag)?,
                 "--jit" => jit = parse_strict_bool(flag, inline).map_err(CliError::usage)?,
                 "--gdb" => gdb = Some(take_val(flag, inline, &mut iter)?),
+                "--gdb-source" => {
+                    gdb_source = Some(PathBuf::from(take_val(flag, inline, &mut iter)?));
+                }
                 "--env" => {
                     let raw = take_val(flag, inline, &mut iter)?;
                     let Some((key, _val)) = raw.split_once('=') else {
@@ -561,6 +565,7 @@ pub(crate) fn parse_emu(
         max_insns,
         jit,
         gdb,
+        gdb_source,
         sleigh_dir,
         cache,
         obs,
@@ -568,6 +573,7 @@ pub(crate) fn parse_emu(
         env,
         json,
         sandbox: policy.sandbox,
+        decompile_policy: policy.decompile,
     }))
 }
 
@@ -586,6 +592,8 @@ pub(crate) fn parse_query(
     let mut promote_f3 = false;
     let mut z3 = false;
     let mut bitwuzla = false;
+    let mut rop_max_prefix: Option<usize> = None;
+    let mut rop_max_gadgets: Option<usize> = None;
     let mut cpg_ext = crate::args_query_ext::QueryExtFlags::default();
     let mut format = if policy.format == crate::commands_w2::OutputFormat::Sarif {
         QueryFormat::Sarif
@@ -672,6 +680,41 @@ pub(crate) fn parse_query(
                     let addr = take_val(flag, inline, &mut iter)?;
                     mode = Some(crate::args_query_ext::cpg_slice_mode(addr)?);
                 }
+                "--rop" => {
+                    if parse_strict_bool(flag, inline).map_err(CliError::usage)? {
+                        if mode.is_some() {
+                            return Err(CliError::usage(
+                                "--rop cannot be combined with another query mode",
+                            ));
+                        }
+                        mode = Some(QueryMode::Rop {
+                            max_prefix: None,
+                            max_gadgets: None,
+                        });
+                    }
+                }
+                "--crypto-scan" => {
+                    if parse_strict_bool(flag, inline).map_err(CliError::usage)? {
+                        if mode.is_some() {
+                            return Err(CliError::usage(
+                                "--crypto-scan cannot be combined with another query mode",
+                            ));
+                        }
+                        mode = Some(QueryMode::CryptoScan);
+                    }
+                }
+                "--max-prefix" => {
+                    rop_max_prefix = Some(crate::args::parse_usize(
+                        &take_val(flag, inline, &mut iter)?,
+                        flag,
+                    )?);
+                }
+                "--max-gadgets" => {
+                    rop_max_gadgets = Some(crate::args::parse_usize(
+                        &take_val(flag, inline, &mut iter)?,
+                        flag,
+                    )?);
+                }
                 _ if cpg_ext.try_parse(flag, inline, &mut iter)? => {}
                 "--fleet" => {
                     if fleet_dir.is_some() {
@@ -748,7 +791,7 @@ pub(crate) fn parse_query(
         let binary = PathBuf::from(take_positional(&mut it, "binary")?);
         reject_extra(&mut it)?;
         let mode = mode.ok_or_else(|| {
-            CliError::usage("query requires one of --file, --expr, --cwe-scan, --symbex-target, --symbex-snapshot, --taint-concolic, --cpg-slice, or --fleet")
+            CliError::usage("query requires one of --file, --expr, --cwe-scan, --symbex-target, --symbex-snapshot, --taint-concolic, --cpg-slice, --rop, --crypto-scan, or --fleet")
         })?;
         (binary, mode)
     };
@@ -773,6 +816,18 @@ pub(crate) fn parse_query(
     } else if snap_target_addr.is_some() || !snap_sym_regs.is_empty() {
         return Err(CliError::usage(
             "--target-addr requires --symbex-snapshot or --taint-concolic; --symbolic-reg requires --symbex-snapshot",
+        ));
+    }
+    if let QueryMode::Rop {
+        ref mut max_prefix,
+        ref mut max_gadgets,
+    } = mode
+    {
+        *max_prefix = rop_max_prefix;
+        *max_gadgets = rop_max_gadgets;
+    } else if rop_max_prefix.is_some() || rop_max_gadgets.is_some() {
+        return Err(CliError::usage(
+            "--max-prefix and --max-gadgets require --rop",
         ));
     }
     cpg_ext.apply(&mut mode)?;

@@ -492,9 +492,11 @@ pub trait CodeInjector: Send + Sync {
     /// Invoked on integer comparison / equality ops (for CmpLog / fuzzing feedback).
     fn on_cmp(&mut self, _addr: Address, _op: PcodeOp, _lhs: u64, _rhs: u64, _width: u32) {}
 
-    /// Invoked immediately before integer division, remainder, or shift P-Code operations with
-    /// resolved operand values (`width` in bytes, `1..=8`) so runtime sanitizers (such as UBSan)
-    /// can observe divide-by-zero, `INT_MIN / -1`, and out-of-bounds shift exponents.
+    /// Invoked immediately before integer division, remainder, shift, or wrapping scalar
+    /// `IntAdd`/`IntSub`/`IntMult` (when both inputs live in non-RAM spaces) P-Code operations
+    /// with resolved operand values (`width` in bytes, `1..=8`) so runtime sanitizers (such as
+    /// UBSan) can observe divide-by-zero, `INT_MIN / -1`, out-of-bounds shift exponents, and
+    /// opt-in signed-overflow candidates.
     fn on_arith(&mut self, _addr: Address, _op: PcodeOp, _lhs: u64, _rhs: u64, _width: u32) {}
 
     /// Invoked after a successful guest memory load.

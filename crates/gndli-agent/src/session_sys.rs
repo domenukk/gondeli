@@ -19,6 +19,7 @@ use gndli_sys::Peripheral;
 use gndli_sys::boot::load_aarch64_linux_smp;
 #[cfg(all(feature = "dynamic-plugins", not(target_family = "wasm")))]
 use gndli_sys::load_trusted_dynamic_plugin;
+use gndli_sys::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
 use gndli_sys::{
     Aarch64El3, ArmGenericTimer, Chip, ChipConfig, ChipId, DEFAULT_MAX_STREAM_ID, DEFAULT_RAM_SIZE,
     DEFAULT_SHARED_SRAM_SIZE, ExceptionLevel, GicV3, Machine, Nvic, PhysRange, Pl011Uart,
@@ -29,7 +30,7 @@ use gndli_sys::{
     riscv64_virt, riscv64_virt_map, x86_64_pc, x86_64_pc_map,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use gndli_sys::{GdbServer, GdbXmlMode, TcpGdbServer};
+use gndli_sys::{GdbServer, GdbXmlMode, TcpGdbServer, gdb::MonitorHandler};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
@@ -706,19 +707,51 @@ pub(crate) fn parse_gdb_bind_addr(raw: &str) -> Result<(SocketAddr, bool), Agent
     Ok((addr, addr.ip().is_loopback()))
 }
 
-/// Build a single-chip user-mode `Machine` from `req` and serve one GDB client over TCP
-/// in [`GdbXmlMode::GdbCompat`] mode (with optional TTD recording).
+/// Bound GDB RSP server waiting to accept a single client once the `SessionInner` lock drops.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn serve_emu_gdb<F>(
+pub(crate) struct PreparedGdb {
+    machine: Machine,
+    _linux_env: Option<Arc<Mutex<LinuxUserEnv>>>,
+    tcp: TcpGdbServer,
+    is_loopback: bool,
+    enable_ttd: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedGdb {
+    /// Notify `on_bound` with the listening socket, install any optional `monitor` handler, and
+    /// serve one GDB RSP client in [`GdbXmlMode::GdbCompat`] mode.
+    pub(crate) fn serve<F>(
+        mut self,
+        monitor: Option<MonitorHandler>,
+        on_bound: F,
+    ) -> Result<SocketAddr, AgentError>
+    where
+        F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
+    {
+        let bound = self.tcp.bound_addr();
+        on_bound(bound, self.is_loopback)?;
+        let mut gdb = GdbServer::new(&mut self.machine);
+        gdb.set_xml_mode(GdbXmlMode::GdbCompat);
+        if self.enable_ttd {
+            gdb.enable_ttd(ChipId(0), 1024)?;
+        }
+        if let Some(handler) = monitor {
+            gdb.set_monitor_handler(handler);
+        }
+        let _served = self.tcp.serve_one(&mut gdb)?;
+        Ok(bound)
+    }
+}
+
+/// Build a single-chip user-mode `Machine` from `req` and bind a TCP GDB RSP listener.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_emu_gdb(
     inner: &mut SessionInner,
     req: &EmuRunRequest,
     bind_addr: &str,
     enable_ttd: bool,
-    on_bound: F,
-) -> Result<SocketAddr, AgentError>
-where
-    F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
-{
+) -> Result<PreparedGdb, AgentError> {
     if inner.sandbox_mode.is_secure() {
         return Err(AgentError::InvalidArgument(format!(
             "{SANDBOX_VIOLATION_PREFIX}GDB TCP server (emu_serve_gdb) is forbidden in --secure mode"
@@ -730,53 +763,78 @@ where
     let mut cfg = ChipConfig::new(ChipId(0), "emu0");
     cfg.use_jit = req.use_jit && !enable_ttd;
     let mut chip = Chip::new(cfg, dec)?;
-    let linux_env: Option<Arc<Mutex<LinuxUserEnv>>> =
-        populate_emu_from_request(inner, chip.emu_mut(), &isa, req)?;
-    let _keep_env = linux_env;
+    let linux_env = populate_emu_from_request(inner, chip.emu_mut(), &isa, req)?;
     let mut machine = Machine::new();
     machine.add_chip(chip)?;
-
     let tcp = TcpGdbServer::bind(addr)?.with_xml_mode(GdbXmlMode::GdbCompat);
-    let bound = tcp.bound_addr();
-    on_bound(bound, is_loopback)?;
+    Ok(PreparedGdb {
+        machine,
+        _linux_env: linux_env,
+        tcp,
+        is_loopback,
+        enable_ttd,
+    })
+}
 
-    let mut gdb = GdbServer::new(&mut machine);
-    gdb.set_xml_mode(GdbXmlMode::GdbCompat);
-    if enable_ttd {
-        gdb.enable_ttd(ChipId(0), 1024)?;
+/// Result of booting a full-system board with one or more kernel sanitizers enabled.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SysSanitizedBootOutcome {
+    /// Standard full-system boot summary.
+    pub summary: crate::session_emu::SysBootSummary,
+    /// Structured `KASAN`/`KMSAN`/`KTSAN`/`kmemleak` findings snapshot.
+    pub sanitizers: SysSanitizerReport,
+}
+
+/// Boot a full-system board preset with `san_cfg` enabled, execute `req.quanta` quanta, run a
+/// final `kmemleak` sweep when configured, and return both summary and sanitizer report.
+pub(crate) fn run_sys_boot_with_sanitizers(
+    inner: &mut SessionInner,
+    req: SysBootRequest,
+    san_cfg: SysSanitizerConfig,
+) -> Result<SysSanitizedBootOutcome, AgentError> {
+    if req.use_jit {
+        inner.sandbox_mode.check_jit()?;
     }
-    let _served = tcp.serve_one(&mut gdb)?;
-    Ok(bound)
+    if !req.plugins.is_empty() {
+        inner.sandbox_mode.check_dynamic_plugins()?;
+    }
+    let _boot_el2 = validate_sys_boot_request(&req)?;
+    let quanta = req.quanta.clamp(1, 10_000);
+    let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
+    let plugins_loaded = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    load_board_images(&mut machine, &req, default_load, is_dual)?;
+    let has_access_hooks =
+        san_cfg.kasan.is_some() || san_cfg.kmsan_max_reports.is_some() || san_cfg.ktsan.is_some();
+    let wants_kmemleak = san_cfg.kmemleak_ptr_bytes.is_some();
+    let _suite = machine.enable_sanitizers(san_cfg);
+    let report = machine.run_quanta(quanta)?;
+    if wants_kmemleak {
+        let _scans = machine.scan_kmemleak_all()?;
+    }
+    let sanitizers = machine.sanitizer_report()?.unwrap_or_default();
+    let jit_used = req.use_jit && !has_access_hooks;
+    let summary = crate::session_emu::finalize_sys_boot(
+        inner,
+        req.board,
+        jit_used,
+        machine,
+        plugins_loaded,
+        &report,
+    );
+    Ok(SysSanitizedBootOutcome {
+        summary,
+        sanitizers,
+    })
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn serve_emu_gdb<F>(
-    _inner: &mut SessionInner,
-    _req: &EmuRunRequest,
-    _bind_addr: &str,
-    _enable_ttd: bool,
-    _on_bound: F,
-) -> Result<SocketAddr, AgentError>
-where
-    F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
-{
-    Err(AgentError::Unsupported(
-        "GDB TCP server is unsupported on wasm32".to_string(),
-    ))
-}
-
-/// Boot a full-system board preset and serve one GDB client over TCP in
-/// [`GdbXmlMode::GdbCompat`] mode with TTD enabled on `ChipId(0)` (supporting MMIO replay).
+/// Boot a full-system board preset and bind a TCP GDB RSP listener (`GdbCompat` + TTD).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn serve_sys_gdb<F>(
+pub(crate) fn prepare_sys_gdb(
     inner: &mut SessionInner,
     req: &SysBootRequest,
     bind_addr: &str,
-    on_bound: F,
-) -> Result<SocketAddr, AgentError>
-where
-    F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
-{
+    san_cfg: Option<SysSanitizerConfig>,
+) -> Result<PreparedGdb, AgentError> {
     if inner.sandbox_mode.is_secure() {
         return Err(AgentError::InvalidArgument(format!(
             "{SANDBOX_VIOLATION_PREFIX}GDB TCP server (sys_serve_gdb) is forbidden in --secure mode"
@@ -790,31 +848,19 @@ where
     let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
     let _plugins = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
     load_board_images(&mut machine, req, default_load, is_dual)?;
-
+    if let Some(cfg) = san_cfg
+        && cfg.any_enabled()
+    {
+        let _suite = machine.enable_sanitizers(cfg);
+    }
     let tcp = TcpGdbServer::bind(addr)?.with_xml_mode(GdbXmlMode::GdbCompat);
-    let bound = tcp.bound_addr();
-    on_bound(bound, is_loopback)?;
-
-    let mut gdb = GdbServer::new(&mut machine);
-    gdb.set_xml_mode(GdbXmlMode::GdbCompat);
-    gdb.enable_ttd(ChipId(0), 1024)?;
-    let _served = tcp.serve_one(&mut gdb)?;
-    Ok(bound)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn serve_sys_gdb<F>(
-    _inner: &mut SessionInner,
-    _req: &SysBootRequest,
-    _bind_addr: &str,
-    _on_bound: F,
-) -> Result<SocketAddr, AgentError>
-where
-    F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
-{
-    Err(AgentError::Unsupported(
-        "GDB TCP server is unsupported on wasm32".to_string(),
-    ))
+    Ok(PreparedGdb {
+        machine,
+        _linux_env: None,
+        tcp,
+        is_loopback,
+        enable_ttd: true,
+    })
 }
 
 /// Single machine specification for `run_world_machines`.

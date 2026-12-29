@@ -26,7 +26,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "Usage: gndli decompile <binary> [--func NAME|ADDR|all] [--format c|rs|json|export-c|export-rs] [--static-stdlib-mode keep|extern|idiomatic] [--out DIR] [--sleigh-dir DIR] [--cache DIR] [--lift-cache-dir DIR] [--type-archive PATH] [--prefix P]\n"
         }
         Some("emu") => concat!(
-            "Usage: gndli emu <binary> [--entry HEX] [--max-insns N] [--jit] [--gdb HOST:PORT]\n",
+            "Usage: gndli emu <binary> [--entry HEX] [--max-insns N] [--jit] [--gdb HOST:PORT] [--gdb-source DIR]\n",
             "         [--strace[=raw|decode|summary]] [--trace-blocks] [--drcov PATH] [--jit-stats] [--jit-debug]\n",
             "         [--record-ttd] [--taint] [--taint-reg REG]... [--taint-sink-reg REG]...\n",
             "         [--sanitize asan|msan|mte|scs|tsan|ubsan|lsan[,...]]\n",
@@ -37,11 +37,12 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "         [--env KEY=VAL]... [--lua-script PATH | --lua-path PATH] [--lua-fuel N]\n",
             "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json] [-- ARGS...]\n",
         ),
+        Some("run") => crate::commands_run::RUN_USAGE,
         Some("sys") => concat!(
-            "Usage: gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit] [--gdb HOST:PORT]\n",
+            "Usage: gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit] [--gdb HOST:PORT] [--gdb-source DIR]\n",
             "         [--el2] [--smp N] [--exec-mode el1|el2] [--kernel PATH] [--initrd PATH] [--cmdline STR] [--dtb PATH]\n",
             "         [--plugin PATH[@HEX_ADDR]]... [--workbench-ws HOST:PORT]\n",
-            "         [--interactive] [--display WxH] [--simplefb]\n",
+            "         [--interactive] [--display WxH] [--simplefb] [--kasan] [--kmsan] [--ktsan] [--kmemleak]\n",
             "         [--attack none|glitch|rowhammer|weakmem|spectre|dma-toctou|stale-iotlb|revizor]\n",
             "         [--lua-script PATH | --lua-path PATH] [--lua-fuel N]\n",
             "         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
@@ -49,10 +50,12 @@ pub fn usage(topic: Option<&str>) -> &'static str {
         ),
         Some("world") => crate::args_world::WORLD_USAGE,
         Some("query") => concat!(
-            "Usage: gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --fleet DIR [--expr E | --cwe-scan]) [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3|--bitwuzla] [--secure] [--json]\n",
+            "Usage: gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --rop [--max-prefix N] [--max-gadgets N] | --crypto-scan | --fleet DIR [--expr E | --cwe-scan]) [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3|--bitwuzla] [--secure] [--json]\n",
             "  --promote-f3      Promote --cwe-scan findings from F1 to F2/F3 using PltStubHandler + SinkOracle\n",
             "  --taint-concolic  Run taint-guided concolic exploration with LUT auto-concretization\n",
             "  --cpg-slice ADDR  Extract a bounded backward/forward Code Property Graph slice seeded at ADDR\n",
+            "  --rop             Scan executable segments for ROP/JOP/syscall tail gadgets (x86_64/AArch64/RISC-V)\n",
+            "  --crypto-scan     Scan loaded segments for well-known cryptographic constants (AES/SHA/ChaCha/CRC/Curve25519)\n",
             "  --fleet DIR       Query a persisted read-only FleetIndex directory (<binary> is omitted)\n",
             "  --format          Output format: text, json, or sarif (SARIF 2.1.0 requires --cwe-scan)\n",
             "  --z3              Use external z3 SMT solver for --symbex-target/--taint-concolic or --cwe-scan --promote-f3 (plain static GNDQL/CWE queries do not invoke SMT)\n",
@@ -81,6 +84,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "         [--bps-out PATH] [--ips-out PATH] [--patch-mode in-place|grow-segment] [--file-offset] [--fat-slice IDX]\n",
             "         [--dry-run] [--expected-blake3 HEX] [--backup] [--verify] [--min-len N] [--arch NAME] [--sleigh-dir DIR] [--cache DIR] [--secure] [--json]\n",
         ),
+        Some("rewrite") => crate::commands_rewrite::REWRITE_USAGE,
         Some("asm") => {
             "Usage: gndli asm --arch <NAME|LANG_ID> [--addr HEX] [--file PATH|-] [--format hex|raw|c|py|json] [--sleigh-asm[=BOOL]] [--verify[=BOOL]] [--sleigh-dir DIR] [--cache DIR] [\"<insn>\"] [--secure] [--json]\n"
         }
@@ -122,6 +126,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
         Some("spec") => concat!(
             "Usage: gndli spec <validate|check-frozen|render> <model.json> [--probe PROBE.json] [--base BASE.json] [--out PATH] [--secure] [--json]\n",
             "       gndli spec install <src-dir> [--dest DIR] [--expected-blake3 HEX] [--json]\n",
+            "       gndli spec fetch <bundle-or-dir> [--dest DIR] [--expected-blake3 HEX] [--manifest FILE] [--verify-only] [--secure] [--json]\n",
             "       gndli spec install-bins [--dest DIR] [--mode symlink|hardlink|copy] [--force] [--dry-run] [--json]\n",
         ),
         Some("objdump") => concat!(
@@ -146,7 +151,8 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "  disasm     Disassemble instructions (binary or standalone Capstone-style --hex/--stdin)\n",
             "  ir         Emit raw/optimized Mid-IR or flat SLEIGH P-Code\n",
             "  decompile  Decompile to C11, Rust, JSON, export-c, or export-rs\n",
-            "  emu        Run user-mode emulation (--jit, --gdb, --drcov, --sanitize)\n",
+            "  emu        Run user-mode emulation (--jit, --gdb, --gdb-source, --drcov, --sanitize)\n",
+            "  run        Run a static or dynamic Linux ELF via qemu-user emulation\n",
             "  sys        Boot a full-system board preset (--el2, --smp, --kernel, --jit, --gdb)\n",
             "  world      Run, inspect, or serve a multi-machine deterministic world\n",
             "  query      Run a GNDQL query or built-in CWE scan (--format sarif)\n",
@@ -154,6 +160,7 @@ pub fn usage(topic: Option<&str>) -> &'static str {
             "  diff       Deterministically diff two binaries\n",
             "  unpack     Unpack a UPX (NRV2B/2D/2E) binary via pure-Rust loader\n",
             "  patch      Patch a binary on disk, emit BPS1 deltas, or find code caves\n",
+            "  rewrite    Rewrite an ELF64 (x86_64/AArch64) with PT_LOAD trampoline hooks\n",
             "  asm        Assemble instructions via two-tier MiniAssembler / SleighAssembler\n",
             "  fuzz       Run deterministic coverage-guided fuzzing (builtin or libafl)\n",
             "  rehost     Run autonomous iterative firmware rehosting or replay a saved profile\n",

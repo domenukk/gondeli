@@ -143,11 +143,12 @@ Run deterministic user-mode emulation (Tier-0 interpreter or optional Tier-1/2 J
 
 ```text
 gndli emu <binary> [--entry HEX] [--max-insns N] [--jit[=BOOL]] [--gdb HOST:PORT]
-          [--env KEY=VAL]... [OBSERVABILITY FLAGS]
-          [--sleigh-dir DIR] [--cache DIR] [--secure[=BOOL]] [--json] [-- ARGS...]
+          [--gdb-source DIR] [--env KEY=VAL]... [OBSERVABILITY FLAGS]
+          [--sleigh-dir DIR] [--cache DIR] [--secure[=BOOL]] [--no-decompile[=BOOL]] [--json] [-- ARGS...]
 ```
 
-- Guest `argv` entries after `--` (with `argv[0]` set to `<binary>`) and repeatable `--env KEY=VAL` entries (rejecting missing `=`, empty keys, or NUL bytes; capped at `1,024` entries each and `32 KiB` combined) are written into the initial SysV/Linux user stack frame (`argc`, `argv`, `envp`, `auxv`) via `LinuxUserEnv::setup_initial_stack`. Dynamic `PT_INTERP` (`ld.so`) loading and `--sysroot` are not yet implemented in `gndli-emu`.
+- Guest `argv` entries after `--` (with `argv[0]` set to `<binary>`) and repeatable `--env KEY=VAL` entries (rejecting missing `=`, empty keys, or NUL bytes; capped at `1,024` entries each and `32 KiB` combined) are written into the initial SysV/Linux user stack frame (`argc`, `argv`, `envp`, `auxv`) via `LinuxUserEnv::setup_initial_stack`. For dynamic `PT_INTERP` (`ld.so`) execution, confined `--sysroot`, streaming stdio, and exit-code propagation, use `gndli run` (or `gndli-run`).
+- `--gdb-source DIR` writes synthetic DWARF v4 debug sidecars (`.c`, `.debug.elf`, and `load.gdb`) and `--gdb` exposes `monitor decomp <addr|name>`; both are strictly gated on `DecompilePolicy::Allowed` and refused under `--no-decompile`.
 
 ### `sys`
 
@@ -155,13 +156,14 @@ Boot a clean-room full-system board preset (`aarch64_virt`, `aarch64_virt_el2`, 
 
 ```text
 gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb HOST:PORT]
-          [--el2[=BOOL]] [--smp N] [--exec-mode el1|el2]
+          [--gdb-source DIR] [--el2[=BOOL]] [--smp N] [--exec-mode el1|el2]
           [--kernel PATH] [--initrd PATH] [--cmdline STR] [--dtb PATH]
           [--plugin PATH[@HEX_ADDR]]... [--workbench-ws HOST:PORT]
           [--interactive[=BOOL]] [--display WxH] [--simplefb[=BOOL]]
+          [--kasan[=BOOL]] [--kmsan[=BOOL]] [--ktsan[=BOOL]] [--kmemleak[=BOOL]]
           [--attack none|glitch|rowhammer|weakmem|spectre|dma-toctou|stale-iotlb|revizor]
           [--lua-script PATH | --lua-path PATH] [--lua-fuel N] [--sleigh-dir DIR] [--cache DIR]
-          [--secure[=BOOL]] [--json]
+          [--secure[=BOOL]] [--no-decompile[=BOOL]] [--json]
 ```
 
 - `--el2` selects AArch64 EL2 hypervisor execution (promoting `aarch64_virt` to `aarch64_virt_el2` and setting `--exec-mode el2`; rejected on non-AArch64 boards). `--smp N` (`1..=64`), `--exec-mode el1|el2`, `--kernel`, `--initrd`, `--cmdline`, and `--dtb` configure Linux / hypervisor boot images directly on `SysBootRequest`.
@@ -224,7 +226,7 @@ gndli world serve <spec.toml|json> [--bind 127.0.0.1:8090] [--allow-non-loopback
 Run a stratified-Datalog GNDQL query, the built-in CWE security scan, or bounded concolic symbolic execution.
 
 ```text
-gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay[=BOOL]] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --fleet DIR [--expr E | --cwe-scan])
+gndli query [<binary>] (--file Q | --expr E | --cwe-scan [--promote-f3] | --symbex-target FN[:ADDR] | --symbex-snapshot SEED.json [--target-addr HEX] [--symbolic-reg REG] [--verify-replay[=BOOL]] | --taint-concolic [--target-addr HEX] | --cpg-slice ADDR [--dir backward|forward|both] [--func FN] [--max-hops N] [--max-nodes N] [--max-edges N] | --rop[=BOOL] [--max-prefix N] [--max-gadgets N] | --crypto-scan[=BOOL] | --fleet DIR [--expr E | --cwe-scan])
             [--format text|json|sarif] [--sleigh-dir DIR] [--cache DIR] [--z3[=BOOL]] [--bitwuzla[=BOOL]] [--secure[=BOOL]] [--json]
 ```
 
@@ -468,6 +470,7 @@ Validate a declarative `SpecModel` JSON via `SpecSynthAgent` (with `frozen = tru
 gndli spec <validate|check-frozen|render> <model.json> [--probe PROBE.json]
            [--base BASE.json] [-o|--out PATH] [--secure[=BOOL]] [--json]
 gndli spec install <src-dir> [--dest DIR] [--expected-blake3 HEX] [--json]
+gndli spec fetch <bundle-or-dir> [--dest DIR] [--expected-blake3 HEX] [--manifest FILE] [--verify-only[=BOOL]] [--secure[=BOOL]] [--json]
 gndli spec install-bins [--dest DIR] [--mode symlink|hardlink|copy] [--force[=BOOL]] [--dry-run[=BOOL]] [--json]
 ```
 
@@ -488,3 +491,29 @@ gndli objdump [-d|-D|--disassemble[=SYM]] [-f|--file-headers] [-h|--section-head
               [--max-insns|--count N] [--rust]
               [--sleigh-dir DIR] [--cache DIR] [--no-decompile[=BOOL]] [--secure[=BOOL]] <binary>...
 ```
+
+### `run`
+
+```text
+Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
+         [--env KEY=VAL]... [--jit[=BOOL]] [--sanitize MODE[,MODE...]] [--max-insns N]
+         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json] [-- <guest-args>...]
+  --sysroot DIR     Confined read-only host sysroot (requires --host-fs; denied under --secure)
+  --rw-sysroot DIR  Confined read-write host sysroot (requires --host-fs; denied under --secure)
+  --host-fs         Explicit opt-in for host sysroot access (fails closed under --secure)
+  --env KEY=VAL     Pass a guest environment variable (repeatable)
+  --jit             Execute via W^X Tier-1/2 JIT (denied under --secure)
+  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan,lsan
+  --max-insns N     Maximum guest instructions (default 100000000)
+```
+
+### `rewrite`
+
+```text
+Usage: gndli rewrite <input.elf> (--out <output.elf> | --dry-run) --hook <VA:LEN[:STUB]>... [--secure] [--json]
+  --hook SPEC   Detour hook (repeatable): VA is hex, LEN is displaced prologue byte length
+                STUB: none | canary=HEX | ret-guard=LOW..HIGH | hex=BYTES
+  --out PATH    Destination path for the verified rewritten ELF64 (denied under --secure)
+  --dry-run     Plan trampolines in memory without writing to disk
+```
+

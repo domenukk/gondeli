@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use gndli_core::{Address, AddressSpaceId, Varnode};
+use gndli_core::{Address, AddressSpaceId, ArchId, Varnode};
 use gndli_sleigh::{ExecutionFidelity, IsaInfo, UserOpId};
 use serde::{Deserialize, Serialize};
 
@@ -531,6 +531,10 @@ impl UserOpHandler for DefaultUserOpHandler {
                 Ok(UserOpOutcome::Continue(None))
             }
 
+            // x86 / x86-64 FXSAVE / FXRSTOR (512-byte legacy/64-bit x87 + SSE state area).
+            "_fxsave" | "_fxsave64" | "fxsave" | "fxsave64" => eval_fxsave(name, args, ctx),
+            "_fxrstor" | "_fxrstor64" | "fxrstor" | "fxrstor64" => eval_fxrstor(name, args, ctx),
+
             _ => {
                 let a0 = args.first().map_or(0, Value::as_u64);
                 let a1 = args.get(1).map_or(0, Value::as_u64);
@@ -619,12 +623,13 @@ fn lookup_x86_seg_base(cpu: &CpuState, isa: &IsaInfo, sel: u64) -> u64 {
 /// Deterministic minimal x86-64 baseline CPUID values packed into `[EAX, EBX, EDX, ECX]`.
 fn eval_cpuid(leaf: u32, subleaf: u32, out_len: u8) -> Value {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match (leaf, subleaf) {
-        // Max basic leaf = 7, vendor = "GondeliCPU  ".
+        // Max basic leaf = 7, vendor = "AuthenticAMD" (known vendor so glibc 2.39+ reads leaf 1
+        // SSE2 flags during `init_cpu_features` instead of aborting the x86-64 baseline check).
         (0, _) => (
             7,
-            u32::from_le_bytes(*b"Gond"),
-            u32::from_le_bytes(*b"PU  "),
-            u32::from_le_bytes(*b"eliC"),
+            u32::from_le_bytes(*b"Auth"),
+            u32::from_le_bytes(*b"cAMD"),
+            u32::from_le_bytes(*b"enti"),
         ),
         // Family 6, model 15; baseline x86-64 features: FPU, TSC, CMOV, FXSR, SSE, SSE2.
         (1, _) => (
@@ -670,6 +675,147 @@ fn pack_brand(bytes: [u8; 16]) -> (u32, u32, u32, u32) {
         u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
     )
+}
+
+/// Architectural size of the x86/x86-64 `FXSAVE`/`FXRSTOR` state buffer in bytes.
+const FXSAVE_AREA_BYTES: usize = 512;
+/// Byte offset of `FCW` (`u16`) within the `FXSAVE` area.
+const FXSAVE_FCW_OFF: usize = 0;
+/// Byte offset of `FSW` (`u16`) within the `FXSAVE` area.
+const FXSAVE_FSW_OFF: usize = 2;
+/// Byte offset of `MXCSR` (`u32`) within the `FXSAVE` area.
+const FXSAVE_MXCSR_OFF: usize = 24;
+/// Byte offset of `MXCSR_MASK` (`u32`) within the `FXSAVE` area.
+const FXSAVE_MXCSR_MASK_OFF: usize = 28;
+/// Byte offset of `XMM0` within the `FXSAVE` area (`0xA0`).
+const FXSAVE_XMM_OFF: usize = 160;
+/// Byte width of each `XMM` register slot in the `FXSAVE` area.
+const FXSAVE_XMM_BYTES: usize = 16;
+/// Number of `XMM` registers saved/restored in 64-bit mode (`XMM0..=XMM15`).
+const FXSAVE_XMM_COUNT_64: usize = 16;
+/// Number of `XMM` registers saved/restored in 32-bit mode (`XMM0..=XMM7`).
+const FXSAVE_XMM_COUNT_32: usize = 8;
+/// Architectural reset value of the x87 FPU control word (`FCW`).
+const FXSAVE_DEFAULT_FCW: u16 = 0x037f;
+/// Architectural reset value of `MXCSR`.
+const FXSAVE_DEFAULT_MXCSR: u32 = 0x1f80;
+/// Architectural default `MXCSR_MASK` advertised by `FXSAVE`.
+const FXSAVE_DEFAULT_MXCSR_MASK: u32 = 0x0000_ffbf;
+/// Byte width of `u16` (`FCW`/`FSW`) fields.
+const U16_BYTES: usize = 2;
+/// Byte width of `u32` (`MXCSR`/`MXCSR_MASK`) fields.
+const U32_BYTES: usize = 4;
+/// Canonical SLEIGH register names for `XMM0..=XMM15`.
+const FXSAVE_XMM_NAMES: [&str; FXSAVE_XMM_COUNT_64] = [
+    "XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7", "XMM8", "XMM9", "XMM10",
+    "XMM11", "XMM12", "XMM13", "XMM14", "XMM15",
+];
+
+fn fxsave_xmm_count(arch: ArchId) -> usize {
+    if arch == ArchId::X86_64 {
+        FXSAVE_XMM_COUNT_64
+    } else {
+        FXSAVE_XMM_COUNT_32
+    }
+}
+
+fn eval_fxsave(
+    name: &str,
+    args: &[Value],
+    ctx: &mut UserOpContext<'_>,
+) -> Result<UserOpOutcome, EmuExit> {
+    let Some(arg0) = args.first() else {
+        return Err(EmuExit::HostTrap(format!(
+            "{name} at {} missing destination pointer argument",
+            ctx.addr
+        )));
+    };
+    let addr = arg0.as_u64();
+    let mut area = [0u8; FXSAVE_AREA_BYTES];
+    let fcw_raw = read_reg_u32_or_zero(ctx.cpu, ctx.isa, "FPUControlWord") as u16;
+    let fcw = if fcw_raw == 0 {
+        FXSAVE_DEFAULT_FCW
+    } else {
+        fcw_raw
+    };
+    let fsw = read_reg_u32_or_zero(ctx.cpu, ctx.isa, "FPUStatusWord") as u16;
+    let mxcsr_raw = read_reg_u32_or_zero(ctx.cpu, ctx.isa, "MXCSR");
+    let mxcsr = if mxcsr_raw == 0 {
+        FXSAVE_DEFAULT_MXCSR
+    } else {
+        mxcsr_raw
+    };
+    area[FXSAVE_FCW_OFF..FXSAVE_FCW_OFF + U16_BYTES].copy_from_slice(&fcw.to_le_bytes());
+    area[FXSAVE_FSW_OFF..FXSAVE_FSW_OFF + U16_BYTES].copy_from_slice(&fsw.to_le_bytes());
+    area[FXSAVE_MXCSR_OFF..FXSAVE_MXCSR_OFF + U32_BYTES].copy_from_slice(&mxcsr.to_le_bytes());
+    area[FXSAVE_MXCSR_MASK_OFF..FXSAVE_MXCSR_MASK_OFF + U32_BYTES]
+        .copy_from_slice(&FXSAVE_DEFAULT_MXCSR_MASK.to_le_bytes());
+    let count = fxsave_xmm_count(ctx.isa.arch);
+    for (idx, reg_name) in FXSAVE_XMM_NAMES.iter().enumerate().take(count) {
+        if let Some(vn) = ctx.isa.registers.varnode_by_name(reg_name)
+            && let Ok(val) = ctx.cpu.read_varnode(vn)
+        {
+            let bytes = val.as_le_bytes();
+            let copy_len = bytes.len().min(FXSAVE_XMM_BYTES);
+            let off = FXSAVE_XMM_OFF + idx * FXSAVE_XMM_BYTES;
+            area[off..off + copy_len].copy_from_slice(&bytes[..copy_len]);
+        }
+    }
+    ctx.mmu
+        .write_bytes(Address::new(ctx.isa.default_space, addr), &area)
+        .map_err(|f| f.into_emu_exit())?;
+    ctx.fidelity.record(name, ExecutionFidelity::Behavioral);
+    Ok(UserOpOutcome::Continue(None))
+}
+
+fn eval_fxrstor(
+    name: &str,
+    args: &[Value],
+    ctx: &mut UserOpContext<'_>,
+) -> Result<UserOpOutcome, EmuExit> {
+    let Some(arg0) = args.first() else {
+        return Err(EmuExit::HostTrap(format!(
+            "{name} at {} missing source pointer argument",
+            ctx.addr
+        )));
+    };
+    let addr = arg0.as_u64();
+    let mut area = [0u8; FXSAVE_AREA_BYTES];
+    ctx.mmu
+        .read_bytes(Address::new(ctx.isa.default_space, addr), &mut area)
+        .map_err(|f| f.into_emu_exit())?;
+    let fcw = u16::from_le_bytes([area[FXSAVE_FCW_OFF], area[FXSAVE_FCW_OFF + 1]]);
+    let fsw = u16::from_le_bytes([area[FXSAVE_FSW_OFF], area[FXSAVE_FSW_OFF + 1]]);
+    let mxcsr = u32::from_le_bytes([
+        area[FXSAVE_MXCSR_OFF],
+        area[FXSAVE_MXCSR_OFF + 1],
+        area[FXSAVE_MXCSR_OFF + 2],
+        area[FXSAVE_MXCSR_OFF + 3],
+    ]);
+    if ctx.isa.registers.by_name("FPUControlWord").is_some() {
+        let _updated = ctx.cpu.set_reg(ctx.isa, "FPUControlWord", u128::from(fcw));
+    }
+    if ctx.isa.registers.by_name("FPUStatusWord").is_some() {
+        let _updated = ctx.cpu.set_reg(ctx.isa, "FPUStatusWord", u128::from(fsw));
+    }
+    if ctx.isa.registers.by_name("MXCSR").is_some() {
+        let _updated = ctx.cpu.set_reg(ctx.isa, "MXCSR", u128::from(mxcsr));
+    }
+    let count = fxsave_xmm_count(ctx.isa.arch);
+    for (idx, reg_name) in FXSAVE_XMM_NAMES.iter().enumerate().take(count) {
+        if let Some(vn) = ctx.isa.registers.varnode_by_name(reg_name) {
+            let width = (vn.size as usize).min(FXSAVE_XMM_BYTES) as u8;
+            if width > 0 {
+                let mut val = Value::zero(width);
+                let off = FXSAVE_XMM_OFF + idx * FXSAVE_XMM_BYTES;
+                val.as_le_bytes_mut()
+                    .copy_from_slice(&area[off..off + usize::from(width)]);
+                let _updated = ctx.cpu.write_varnode(vn, &val);
+            }
+        }
+    }
+    ctx.fidelity.record(name, ExecutionFidelity::Behavioral);
+    Ok(UserOpOutcome::Continue(None))
 }
 
 pub(crate) fn splitmix64(mut x: u64) -> u64 {

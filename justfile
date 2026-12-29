@@ -109,7 +109,7 @@ formal:
 build:
     cargo build --release -p gndli-cli
 
-# Build release `gndli` and install BusyBox-style `gndli-*` multi-call links into `dest`.
+# Build release `gndli` and install BusyBox-style `gndli-*` multi-call links (incl. `gndli-run`) into `dest`.
 install-links dest="$HOME/.local/bin":
     cargo build --release -p gndli-cli && ./target/release/gndli spec install-bins --dest "{{dest}}" --force
 

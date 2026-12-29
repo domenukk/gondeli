@@ -41,6 +41,10 @@ pub enum CliError {
     /// General runtime or protocol error.
     #[error("{0}")]
     Runtime(String),
+
+    /// Guest program terminated with a non-zero exit status (propagated silently without error text).
+    #[error("guest exited with status {0}")]
+    ExitCode(i32),
 }
 
 impl CliError {
@@ -61,6 +65,7 @@ impl CliError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => EXIT_USAGE,
+            Self::ExitCode(code) => *code,
             Self::Io(_)
             | Self::Json(_)
             | Self::Loader(_)
@@ -81,6 +86,7 @@ impl CliError {
             Self::Program(_) => "program",
             Self::Agent(_) => "agent",
             Self::Runtime(_) => "runtime",
+            Self::ExitCode(_) => "exit_code",
         }
     }
 }

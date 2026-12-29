@@ -21,14 +21,21 @@ use super::{
 /// (`no_rwx`), high-risk kernel syscalls, and (when `no_net` is `true`) socket/network syscalls,
 /// without replacing or adding a Landlock filesystem ruleset.
 ///
-/// Fails closed on Linux `x86_64`/`aarch64` if `PR_SET_NO_NEW_PRIVS` or `seccomp` installation
-/// fails, and fails closed on unsupported Linux architectures so `--secure` never silently runs
-/// without post-exec seccomp enforcement on Linux. On non-Linux targets this is a no-op (note
-/// `--secure-os` already fails closed on non-Linux).
+/// Fails closed on supported Linux architectures (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`)
+/// if `PR_SET_NO_NEW_PRIVS` or `seccomp` installation fails, and fails closed on other Linux
+/// architectures so `--secure` never silently runs without post-exec seccomp enforcement on
+/// Linux. On non-Linux targets this is a no-op (note `--secure-os` already fails closed on
+/// non-Linux).
 pub fn install_post_exec_seccomp(no_net: bool) -> Result<(), CliError> {
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "x86"
+        )
     ))]
     {
         let cfg = gndli_sandbox_launch::SeccompConfig {
@@ -47,7 +54,13 @@ pub fn install_post_exec_seccomp(no_net: bool) -> Result<(), CliError> {
     }
     #[cfg(all(
         target_os = "linux",
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "x86"
+        ))
     ))]
     {
         let _unused = no_net;
