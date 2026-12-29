@@ -55,7 +55,6 @@ GATE_P_PLUS_BASELINE_BY_FILE: tuple[tuple[str, str], ...] = (
     ),
     ("crates/gndli-core/src/fast_map.rs", "FastEntry"),
     ("crates/gndli-core/src/modes.rs", "AlignLog2"),
-    ("crates/gndli-core/src/pattern.rs", "MAX_PATTERN_SET_PATTERNS PatternSet"),
     ("crates/gndli-core/src/wal.rs", "MemoryWal"),
     ("crates/gndli-decomp/src/calls.rs", "infer_proto_from_lifted"),
     ("crates/gndli-decomp/src/slice.rs", "slice_function slice_lifted_function"),
@@ -212,12 +211,7 @@ GATE_P_PLUS_BASELINE_BY_FILE: tuple[tuple[str, str], ...] = (
         "crates/gndli-sys/src/soc.rs",
         "CoreFuzzConfig CoreFuzzDriver CoreFuzzRunResult PeerStepPolicy",
     ),
-    (
-        "crates/gndli-sys/src/sys_sanitizers.rs",
-        "CrossChipTsan DEFAULT_MAX_SANITIZER_REPORTS DataRaceReport KasanBugKind KasanConfig "
-        "KasanShadowCheck KasanViolation KmsanHook KmsanViolation SharedCrossChipTsan "
-        "SharedKmsan TsanAccess",
-    ),
+    ("crates/gndli-sys/src/sys_sanitizers.rs", "SharedCrossChipTsan SharedKmsan"),
     (
         "crates/gndli-sys/src/world/spec.rs",
         "DmaLinkSpec GpioLinkSpec IrqLinkSpec NullModemSpec RouterSpec WorldSharedRamSpec",
