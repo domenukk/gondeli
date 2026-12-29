@@ -25,6 +25,24 @@ const S_IFCHR_MODE: u128 = 0o020_620;
 const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 const RISCV_HWPROBE_KEY_BASE_BEHAVIOR: i64 = 3;
 const RISCV_HWPROBE_KEY_IMA_EXT_0: i64 = 4;
+const RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE: i64 = 6;
+const RISCV_HWPROBE_IMA_C: u64 = 1 << 1;
+const RISCV_HWPROBE_IMA_V: u64 = 1 << 2;
+const RISCV_HWPROBE_EXT_ZBA: u64 = 1 << 3;
+const RISCV_HWPROBE_EXT_ZBB: u64 = 1 << 4;
+const RISCV_HWPROBE_EXT_ZBS: u64 = 1 << 5;
+const RISCV_HWPROBE_EXT_ZICBOZ: u64 = 1 << 6;
+const RISCV_HWPROBE_EXT_ZICOND: u64 = 1 << 35;
+const RISCV_HWPROBE_EXT_ZCB: u64 = 1 << 44;
+const RISCV_HWPROBE_MODELED_EXT_0: u64 = RISCV_HWPROBE_IMA_C
+    | RISCV_HWPROBE_IMA_V
+    | RISCV_HWPROBE_EXT_ZBA
+    | RISCV_HWPROBE_EXT_ZBB
+    | RISCV_HWPROBE_EXT_ZBS
+    | RISCV_HWPROBE_EXT_ZICBOZ
+    | RISCV_HWPROBE_EXT_ZICOND
+    | RISCV_HWPROBE_EXT_ZCB;
+const RISCV_ZICBOZ_BLOCK_BYTES: u64 = 64;
 
 /// Write an architecture-sized `struct stat` (or 32-bit `struct stat64` when `is_stat64`)
 /// representing a character device (`S_IFCHR | 0o620`) for `fd in 0..=2`.
@@ -232,7 +250,8 @@ pub(crate) fn handle_riscv_hwprobe(
         let key = key_raw as i64;
         let (out_key, out_val): (i64, u64) = match key {
             RISCV_HWPROBE_KEY_BASE_BEHAVIOR => (key, 1), // RISCV_HWPROBE_BASE_BEHAVIOR_IMA
-            RISCV_HWPROBE_KEY_IMA_EXT_0 => (key, 0),
+            RISCV_HWPROBE_KEY_IMA_EXT_0 => (key, RISCV_HWPROBE_MODELED_EXT_0),
+            RISCV_HWPROBE_KEY_ZICBOZ_BLOCK_SIZE => (key, RISCV_ZICBOZ_BLOCK_BYTES),
             _ => (-1, 0),
         };
         let ok1 = mmu.write_int(

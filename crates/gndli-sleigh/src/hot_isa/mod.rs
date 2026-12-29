@@ -14,7 +14,9 @@ pub mod arm;
 mod arm_thumb;
 mod arm_thumb2;
 pub mod riscv64;
+mod riscv64_rva23;
 pub(crate) mod riscv64_rvc;
+pub(crate) mod riscv64_rvv;
 pub mod x86_64;
 mod x86_64_ext;
 mod x86_64_modrm;
@@ -34,13 +36,39 @@ pub(crate) enum HotIsaDecoder {
     X86_64(Box<x86_64::X86HotTable>),
     /// 64-bit AArch64 (A64, little-endian).
     Aarch64(Box<aarch64::Aarch64HotTable>),
-    /// 64-bit RISC-V (RV64IM + RVC, little-endian).
+    /// 64-bit RISC-V (RV64IM + RVC + RVA23 + RVV 1.0, little-endian).
     Riscv64(Box<riscv64::Riscv64HotTable>),
+    /// 64-bit RISC-V RVA23 / RVV 1.0 extension decoder (active even when `hot_isa` is off).
+    Riscv64Rva23(Box<riscv64::Riscv64HotTable>),
     /// 32-bit ARM / Thumb-2 (ARMv6T2/v7/v8, little-endian).
     Arm(Box<arm::ArmHotTable>),
 }
 
 impl HotIsaDecoder {
+    /// Builds a [`HotIsaDecoder`] honoring `enable_hot_isa`. For little-endian `riscv64`,
+    /// returns the RVA23/RVV-only supplement even when `enable_hot_isa` is `false`.
+    pub(crate) fn build_for_config(info: &IsaInfo, enable_hot_isa: bool) -> Option<Self> {
+        if enable_hot_isa {
+            return Self::build(info);
+        }
+        if info.arch == ArchId::Riscv64
+            && info.endian == Endianness::Little
+            && info.addr_bits == 64
+            && info.space(info.default_space)?.wordsize == 1
+            && info.space(info.default_space)?.addr_bytes == 8
+        {
+            riscv64::Riscv64HotTable::build(info).map(|t| Self::Riscv64Rva23(Box::new(t)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when the full `hot_isa` fast pre-decoder is enabled (not extension-only).
+    #[inline]
+    pub(crate) const fn is_hot_enabled(&self) -> bool {
+        !matches!(self, Self::Riscv64Rva23(_))
+    }
+
     /// Builds a [`HotIsaDecoder`] from `info`, returning `None` for unsupported ISAs or
     /// custom specs missing any required architectural register.
     pub(crate) fn build(info: &IsaInfo) -> Option<Self> {
@@ -82,6 +110,7 @@ impl HotIsaDecoder {
             Self::X86_64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Aarch64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Riscv64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
+            Self::Riscv64Rva23(tbl) => tbl.decode_rva23_only(addr, bytes, ctx, exec_only),
             Self::Arm(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
         }
     }

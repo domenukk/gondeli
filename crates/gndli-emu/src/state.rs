@@ -581,6 +581,29 @@ impl UndoLog {
     }
 }
 
+/// Number of RISC-V vector registers (`v0..v31`).
+pub const RVV_NUM_REGS: usize = 32;
+
+/// Architectural RISC-V vector register width in bytes (`VLEN = 128`, `VLENB = 16`).
+pub const RVV_VLENB: usize = 16;
+
+/// Compact, snapshot- and TTD-serializable RISC-V Vector (`RVV 1.0`, `VLEN = 128`) state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RvvState {
+    /// Vector register file (`v0..v31`, 16 bytes each, little-endian).
+    pub v: [[u8; RVV_VLENB]; RVV_NUM_REGS],
+    /// Active vector length CSR (`vl`, `0xc20`).
+    pub vl: u64,
+    /// Vector type CSR (`vtype`, `0xc21`; `vill` in bit 63).
+    pub vtype: u64,
+    /// Vector start element index CSR (`vstart`, `0x008`).
+    pub vstart: u64,
+    /// Vector fixed-point saturation flag (`vxsat`, `0x009`).
+    pub vxsat: u8,
+    /// Vector fixed-point rounding mode (`vxrm`, `0x00a`).
+    pub vxrm: u8,
+}
+
 /// Complete architectural state of a single emulated guest vCPU.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuState {
@@ -601,6 +624,9 @@ pub struct CpuState {
     /// AArch64 `FEAT_PAC` pointer-authentication keys and geometry configuration.
     #[serde(default)]
     pub pac: PacState,
+    /// RISC-V Vector (`RVV 1.0`, `VLEN = 128`) register file and vector CSRs.
+    #[serde(default)]
+    pub rvv: RvvState,
     /// Whether this vCPU is currently halted.
     pub halted: bool,
     /// Default guest byte order.
@@ -623,6 +649,7 @@ impl Clone for CpuState {
             exclusive: self.exclusive,
             seg_bases: self.seg_bases,
             pac: self.pac,
+            rvv: self.rvv,
             halted: self.halted,
             endian: self.endian,
             const_space: self.const_space,
@@ -641,6 +668,7 @@ impl Clone for CpuState {
         self.exclusive = source.exclusive;
         self.seg_bases = source.seg_bases;
         self.pac = source.pac;
+        self.rvv = source.rvv;
         self.halted = source.halted;
         self.endian = source.endian;
         self.const_space = source.const_space;
@@ -663,6 +691,7 @@ impl CpuState {
             exclusive: ExclusiveMonitor::default(),
             seg_bases: SegBases::default(),
             pac: PacState::default(),
+            rvv: RvvState::default(),
             halted: false,
             endian: isa.endian,
             const_space: isa.const_space,
@@ -891,6 +920,16 @@ impl CpuState {
         hasher.update(&self.seg_bases.tpidr_el0.to_le_bytes());
         hasher.update(&self.seg_bases.tpidruro.to_le_bytes());
         hasher.update(&self.seg_bases.tpidrurw.to_le_bytes());
+        if self.rvv != RvvState::default() {
+            hasher.update(b"rvv1\0");
+            for reg in &self.rvv.v {
+                hasher.update(reg);
+            }
+            hasher.update(&self.rvv.vl.to_le_bytes());
+            hasher.update(&self.rvv.vtype.to_le_bytes());
+            hasher.update(&self.rvv.vstart.to_le_bytes());
+            hasher.update(&[self.rvv.vxsat, self.rvv.vxrm]);
+        }
         *hasher.finalize().as_bytes()
     }
 }

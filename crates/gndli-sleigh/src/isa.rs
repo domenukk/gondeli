@@ -422,6 +422,9 @@ impl CompiledIsa {
             _ => backend.max_inst_len(),
         };
 
+        let mut user_ops = backend.user_ops().to_vec();
+        crate::hot_isa::riscv64_rvv::register_user_op(arch, endian, addr_bits, &mut user_ops);
+
         let info = IsaInfo {
             language_id,
             arch,
@@ -434,7 +437,7 @@ impl CompiledIsa {
             unique_space,
             registers,
             context_fields,
-            user_ops: backend.user_ops().to_vec(),
+            user_ops,
             program_counter,
             stack_pointer,
             default_context,
@@ -457,12 +460,8 @@ impl CompiledIsa {
         };
 
         let exec_only = config.exec_only || backend.is_exec_only();
-        let enable_hot_isa = config.enable_hot_isa;
-        let hot_isa = if enable_hot_isa {
-            HotIsaDecoder::build(&meta.info).map(Arc::new)
-        } else {
-            None
-        };
+        let hot_isa =
+            HotIsaDecoder::build_for_config(&meta.info, config.enable_hot_isa).map(Arc::new);
         let long_mode_field = (meta.info.arch == ArchId::X86_64)
             .then(|| meta.info.context_field("longMode").cloned())
             .flatten();
@@ -507,13 +506,10 @@ impl CompiledIsa {
     /// Returns a cloned `CompiledIsa` sharing the compiled backend with `hot_isa` toggled.
     #[must_use]
     pub fn with_hot_isa(&self, enable: bool) -> Self {
-        let hot_isa = if enable {
-            self.hot_isa
-                .as_ref()
-                .map(Arc::clone)
-                .or_else(|| HotIsaDecoder::build(&self.meta.info).map(Arc::new))
+        let hot_isa = if self.hot_isa_enabled() == enable {
+            self.hot_isa.as_ref().map(Arc::clone)
         } else {
-            None
+            HotIsaDecoder::build_for_config(&self.meta.info, enable).map(Arc::new)
         };
         Self {
             backend: Arc::clone(&self.backend),
@@ -555,7 +551,7 @@ impl CompiledIsa {
                 backend_tag,
                 spec_digest: self.spec_digest,
                 exec_only: self.exec_only,
-                enable_hot_isa: self.hot_isa.is_some(),
+                enable_hot_isa: self.hot_isa_enabled(),
                 metadata: self.meta.as_ref(),
                 backend: CachedBackendRef::SlaV4(tables.as_ref()),
             };
@@ -578,7 +574,7 @@ impl CompiledIsa {
     /// `exec_only`, `hot_isa`, and recorded `compiler_id` settings with a single BLAKE3 check.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SleighError> {
         let decoded = decode_envelope(bytes)?;
-        let envelope = decoded.envelope;
+        let mut envelope = decoded.envelope;
         let backend: Arc<dyn SleighBackend> =
             match (envelope.backend_tag.as_str(), envelope.backend) {
                 (WAZABIN_BACKEND_TAG, CachedBackendOwned::Wazabin(raw)) => {
@@ -589,12 +585,17 @@ impl CompiledIsa {
                 }
                 (other, _) => return Err(SleighError::UnsupportedBackend(other.to_string())),
             };
+        let info = &mut envelope.metadata.info;
+        crate::hot_isa::riscv64_rvv::register_user_op(
+            info.arch,
+            info.endian,
+            info.addr_bits,
+            &mut info.user_ops,
+        );
         let exec_only = envelope.exec_only || backend.is_exec_only();
-        let hot_isa = if envelope.enable_hot_isa {
-            HotIsaDecoder::build(&envelope.metadata.info).map(Arc::new)
-        } else {
-            None
-        };
+        let hot_isa =
+            HotIsaDecoder::build_for_config(&envelope.metadata.info, envelope.enable_hot_isa)
+                .map(Arc::new);
         let long_mode_field = (envelope.metadata.info.arch == ArchId::X86_64)
             .then(|| envelope.metadata.info.context_field("longMode").cloned())
             .flatten();
@@ -753,7 +754,7 @@ impl CompiledIsa {
     /// Returns `true` when the fast `hot_isa` pre-decoder is active for this ISA.
     #[must_use]
     pub fn hot_isa_enabled(&self) -> bool {
-        self.hot_isa.is_some()
+        self.hot_isa.as_ref().is_some_and(|h| h.is_hot_enabled())
     }
 
     /// Attempts to decode one instruction strictly via the `hot_isa` pre-decoder, returning
@@ -765,7 +766,7 @@ impl CompiledIsa {
         bytes: &[u8],
         ctx: ContextState,
     ) -> Option<DecodedInst> {
-        let hot = self.hot_isa.as_ref()?;
+        let hot = self.hot_isa.as_ref().filter(|h| h.is_hot_enabled())?;
         hot.decode(addr, bytes, ctx, self.exec_only)
     }
 

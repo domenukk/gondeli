@@ -9,6 +9,195 @@ use crate::model::{DecodedInst, PcodeInst, PcodeOp};
 use super::riscv64::{REG_NAMES, Riscv64HotTable, fmt_shex};
 
 impl Riscv64HotTable {
+    /// Decodes compressed 16-bit RVA23 instructions (`Zcb`, `Zcmop`, and `Zihintntl` `c.ntl.*`).
+    pub(super) fn decode_rva23_16(
+        &self,
+        addr: Address,
+        h: u16,
+        exec_only: bool,
+    ) -> Option<DecodedInst> {
+        const ZCMOP_MASK: u16 = 0xf8ff;
+        const ZCMOP_VAL: u16 = 0x6081;
+        const ZCB_Q0_F3: u16 = 4;
+        const ZCB_Q1_F3: u16 = 4;
+        const ZCB_SUB_LBU: u16 = 0;
+        const ZCB_SUB_LH: u16 = 1;
+        const ZCB_SUB_SB: u16 = 2;
+        const ZCB_SUB_SH: u16 = 3;
+        const ZCB_F2_MUL: u16 = 2;
+        const ZCB_F2_UNARY: u16 = 3;
+        const CNTL_P1: u16 = 0x900a;
+        const CNTL_PALL: u16 = 0x900e;
+        const CNTL_S1: u16 = 0x9012;
+        const CNTL_ALL: u16 = 0x9016;
+        const BYTE_SZ: u32 = 1;
+        const HALF_SZ: u32 = 2;
+        const WORD_SZ: u32 = 4;
+        const INSN_LEN: u8 = 2;
+
+        if (h & ZCMOP_MASK) == ZCMOP_VAL {
+            return Some(self.finish(
+                addr,
+                INSN_LEN,
+                exec_only,
+                "c.mop",
+                String::new(),
+                Vec::new(),
+            ));
+        }
+        let ntl_mnem = match h {
+            CNTL_P1 => Some("c.ntl.p1"),
+            CNTL_PALL => Some("c.ntl.pall"),
+            CNTL_S1 => Some("c.ntl.s1"),
+            CNTL_ALL => Some("c.ntl.all"),
+            _ => None,
+        };
+        if let Some(mnem) = ntl_mnem {
+            return Some(self.finish(addr, INSN_LEN, exec_only, mnem, String::new(), Vec::new()));
+        }
+        let q = h & 3;
+        let f3 = (h >> 13) & 7;
+        let rp = (((h >> 2) & 7) + 8) as usize;
+        let rs1p = (((h >> 7) & 7) + 8) as usize;
+        let txt = |f: &dyn Fn() -> String| if exec_only { String::new() } else { f() };
+
+        if q == 0 && f3 == ZCB_Q0_F3 {
+            let sub = (h >> 10) & 7;
+            let bit5 = (h >> 5) & 1;
+            let bit6 = (h >> 6) & 1;
+            return match sub {
+                ZCB_SUB_LBU => {
+                    let imm = (bit5 << 1) | bit6;
+                    let ops = self.emit_load(rp, rs1p, i64::from(imm), BYTE_SZ, false);
+                    Some(self.finish(
+                        addr,
+                        INSN_LEN,
+                        exec_only,
+                        "c.lbu",
+                        txt(&|| format!("{},{imm:#x}({})", REG_NAMES[rp], REG_NAMES[rs1p])),
+                        ops,
+                    ))
+                }
+                ZCB_SUB_LH => {
+                    let imm = bit5 << 1;
+                    let signed = bit6 != 0;
+                    let mnem = if signed { "c.lh" } else { "c.lhu" };
+                    let ops = self.emit_load(rp, rs1p, i64::from(imm), HALF_SZ, signed);
+                    Some(self.finish(
+                        addr,
+                        INSN_LEN,
+                        exec_only,
+                        mnem,
+                        txt(&|| format!("{},{imm:#x}({})", REG_NAMES[rp], REG_NAMES[rs1p])),
+                        ops,
+                    ))
+                }
+                ZCB_SUB_SB => {
+                    let imm = (bit5 << 1) | bit6;
+                    let ops = self.emit_store(rp, rs1p, i64::from(imm), BYTE_SZ);
+                    Some(self.finish(
+                        addr,
+                        INSN_LEN,
+                        exec_only,
+                        "c.sb",
+                        txt(&|| format!("{},{imm:#x}({})", REG_NAMES[rp], REG_NAMES[rs1p])),
+                        ops,
+                    ))
+                }
+                ZCB_SUB_SH if bit6 == 0 => {
+                    let imm = bit5 << 1;
+                    let ops = self.emit_store(rp, rs1p, i64::from(imm), HALF_SZ);
+                    Some(self.finish(
+                        addr,
+                        INSN_LEN,
+                        exec_only,
+                        "c.sh",
+                        txt(&|| format!("{},{imm:#x}({})", REG_NAMES[rp], REG_NAMES[rs1p])),
+                        ops,
+                    ))
+                }
+                _ => None,
+            };
+        }
+        if q == 1 && f3 == ZCB_Q1_F3 && ((h >> 10) & 7) == 7 {
+            let f2 = (h >> 5) & 3;
+            if f2 == ZCB_F2_MUL {
+                let ops = vec![op_bin(
+                    PcodeOp::IntMult,
+                    self.x[rs1p],
+                    self.x[rs1p],
+                    self.x[rp],
+                )];
+                return Some(self.finish(
+                    addr,
+                    INSN_LEN,
+                    exec_only,
+                    "c.mul",
+                    txt(&|| format!("{},{}", REG_NAMES[rs1p], REG_NAMES[rp])),
+                    ops,
+                ));
+            }
+            if f2 == ZCB_F2_UNARY {
+                struct ZcbUnary {
+                    mnem: &'static str,
+                    ops: Vec<PcodeInst>,
+                }
+                let dst = self.x[rs1p];
+                let unary = match (h >> 2) & 7 {
+                    0 => {
+                        let lo = self.u(0, BYTE_SZ);
+                        ZcbUnary {
+                            mnem: "c.zext.b",
+                            ops: vec![self.subpiece(lo, dst, 0), op_un(PcodeOp::IntZExt, dst, lo)],
+                        }
+                    }
+                    1 => {
+                        let lo = self.u(0, BYTE_SZ);
+                        ZcbUnary {
+                            mnem: "c.sext.b",
+                            ops: vec![self.subpiece(lo, dst, 0), op_un(PcodeOp::IntSExt, dst, lo)],
+                        }
+                    }
+                    2 => {
+                        let lo = self.u(0, HALF_SZ);
+                        ZcbUnary {
+                            mnem: "c.zext.h",
+                            ops: vec![self.subpiece(lo, dst, 0), op_un(PcodeOp::IntZExt, dst, lo)],
+                        }
+                    }
+                    3 => {
+                        let lo = self.u(0, HALF_SZ);
+                        ZcbUnary {
+                            mnem: "c.sext.h",
+                            ops: vec![self.subpiece(lo, dst, 0), op_un(PcodeOp::IntSExt, dst, lo)],
+                        }
+                    }
+                    4 => {
+                        let lo = self.u(0, WORD_SZ);
+                        ZcbUnary {
+                            mnem: "c.zext.w",
+                            ops: vec![self.subpiece(lo, dst, 0), op_un(PcodeOp::IntZExt, dst, lo)],
+                        }
+                    }
+                    5 => ZcbUnary {
+                        mnem: "c.not",
+                        ops: vec![op_un(PcodeOp::IntNegate, dst, dst)],
+                    },
+                    _ => return None,
+                };
+                return Some(self.finish(
+                    addr,
+                    INSN_LEN,
+                    exec_only,
+                    unary.mnem,
+                    txt(&|| REG_NAMES[rs1p].to_string()),
+                    unary.ops,
+                ));
+            }
+        }
+        None
+    }
+
     pub(super) fn decode_rvc(&self, addr: Address, h: u16, exec_only: bool) -> Option<DecodedInst> {
         if h == 0x0001 {
             return Some(self.finish(addr, 2, exec_only, "c.nop", String::new(), Vec::new()));

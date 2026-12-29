@@ -231,6 +231,7 @@ pub(crate) fn try_handle_arch_userop(
             Ok(None)
         }
 
+        "riscv_rvv_exec" => crate::overlay_rvv::try_handle_rvv_userop(args, out_len, ctx),
         _ => crate::overlay_avx::try_handle_x86_avx_userop(name, args, out_len, ctx),
     }
 }

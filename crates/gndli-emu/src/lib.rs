@@ -35,6 +35,7 @@ mod overlay_avx;
 mod overlay_avx_alu;
 mod overlay_avx_lane;
 pub mod overlay_handlers;
+mod overlay_rvv;
 mod overlay_simd;
 pub mod pac;
 pub mod sanitizer;
@@ -117,7 +118,8 @@ pub use shadow::{
 };
 pub use state::{
     CpuState, DEFAULT_EXCLUSIVE_GRANULE, DEFAULT_REG_FILE_BYTES, DEFAULT_UNIQUE_FILE_BYTES,
-    ExclusiveMonitor, FpConfig, FpFlags, RegFile, RoundingMode, SegBases, UndoLog, VcpuAbiState,
+    ExclusiveMonitor, FpConfig, FpFlags, RVV_NUM_REGS, RVV_VLENB, RegFile, RoundingMode, RvvState,
+    SegBases, UndoLog, VcpuAbiState,
 };
 pub use symbiosis::TraceCollector;
 pub use ttd::{

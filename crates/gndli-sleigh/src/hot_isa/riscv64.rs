@@ -12,7 +12,10 @@ use crate::hot_isa::{
     const_vn, op_bin, op_cbranch, op_copy, op_ctrl, op_load, op_store, op_un, ram_vn, uniq_vn,
 };
 use crate::isa::IsaInfo;
-use crate::model::{DecodedInst, PcodeInst, PcodeOp};
+use crate::model::{DecodedInst, PcodeInst, PcodeOp, UserOpId};
+
+use super::riscv64_rva23::FREG_NAMES;
+use super::riscv64_rvv::find_user_op;
 
 pub(super) const REG_NAMES: [&str; 32] = [
     "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
@@ -25,10 +28,12 @@ pub(super) const REG_NAMES: [&str; 32] = [
 pub(crate) struct Riscv64HotTable {
     expected_ctx: ContextState,
     pub(super) ram_sp: AddressSpaceId,
-    const_sp: AddressSpaceId,
+    pub(super) const_sp: AddressSpaceId,
     uniq_sp: AddressSpaceId,
     uniq_base: u64,
     pub(super) x: [Varnode; 32],
+    pub(super) f: Option<[Varnode; 32]>,
+    pub(super) rvv_op: Option<UserOpId>,
 }
 
 impl Riscv64HotTable {
@@ -53,6 +58,17 @@ impl Riscv64HotTable {
             }
             x[i] = vn;
         }
+        let mut f_arr = [dummy; 32];
+        let mut has_fp = true;
+        for (i, name) in FREG_NAMES.iter().enumerate() {
+            match info.registers.varnode_by_name(name) {
+                Some(vn) if vn.size == 8 => f_arr[i] = vn,
+                _ => {
+                    has_fp = false;
+                    break;
+                }
+            }
+        }
         let uniq_base = if info.unique_base == 0 {
             0x1000
         } else {
@@ -65,6 +81,8 @@ impl Riscv64HotTable {
             uniq_sp: info.unique_space,
             uniq_base,
             x,
+            f: has_fp.then_some(f_arr),
+            rvv_op: find_user_op(&info.user_ops),
         })
     }
 
@@ -82,16 +100,44 @@ impl Riscv64HotTable {
         let half = u16::from_le_bytes([bytes[0], bytes[1]]);
         if (half & 3) != 3 {
             self.decode_rvc(addr, half, exec_only)
+                .or_else(|| self.decode_rva23_16(addr, half, exec_only))
         } else if bytes.len() >= 4 {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             self.decode_rv64(addr, word, exec_only)
+                .or_else(|| self.decode_rva23_32(addr, word, exec_only))
+                .or_else(|| self.decode_rvv_32(addr, word, exec_only))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes only RVA23 / RVV 1.0 instructions (used when `enable_hot_isa == false` so
+    /// extensions omitted or mis-lowered by Ghidra 12.2 `riscv.lp64d.sla` still decode cleanly).
+    #[inline]
+    pub(crate) fn decode_rva23_only(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+        exec_only: bool,
+    ) -> Option<DecodedInst> {
+        if ctx != self.expected_ctx || bytes.len() < 2 {
+            return None;
+        }
+        let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if (half & 3) != 3 {
+            self.decode_rva23_16(addr, half, exec_only)
+        } else if bytes.len() >= 4 {
+            let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.decode_rva23_32(addr, word, exec_only)
+                .or_else(|| self.decode_rvv_32(addr, word, exec_only))
         } else {
             None
         }
     }
 
     #[inline]
-    fn reg(&self, idx: usize) -> Varnode {
+    pub(super) fn reg(&self, idx: usize) -> Varnode {
         if idx == 0 {
             const_vn(self.const_sp, 0, 8)
         } else {
