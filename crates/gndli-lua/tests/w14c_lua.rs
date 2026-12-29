@@ -1038,18 +1038,9 @@ fn review_1666_loadfile_searcher_bypasses_and_determinism_and_bom_shebang() {
     fs::remove_dir_all(&root).expect("cleanup");
 }
 
-struct LexCase {
-    label: &'static str,
-    src: &'static str,
-    expected: &'static str,
-}
-
-const fn lc(label: &'static str, src: &'static str, expected: &'static str) -> LexCase {
-    LexCase {
-        label,
-        src,
-        expected,
-    }
+struct OwnedLexCase {
+    src: String,
+    ns: &'static str,
 }
 
 fn assert_forbidden_msg(err_text: &str, ns: &str, ctx: &str) {
@@ -1062,69 +1053,68 @@ fn assert_forbidden_msg(err_text: &str, ns: &str, ctx: &str) {
 
 #[test]
 fn lua_lexer_string_escapes_shebang_whitespace_and_parens_fail_closed() {
-    let bypasses = [
-        lc(
-            "z_lf",
-            "local _ = \"x\\z\n\"; return boajit.crc32(\"hello\")",
-            "boajit",
-        ),
-        lc(
-            "z_ws",
-            "local _ = \"x\\z   \t\x0b\x0c\r\n  \"; return luafl.rand_below(1000)",
-            "luafl",
-        ),
-        lc(
-            "z_sq",
-            "local _ = 'x\\z\n\r'; return cit.crc32(\"world\")",
-            "cit",
-        ),
-        lc(
-            "e_lfcr",
-            "local _ = \"x\\\n\r\"; return boajit.crc32(\"hello\")",
-            "boajit",
-        ),
-        lc("e_crlf", "local _ = \"x\\\r\n\"; return __cit.x", "__cit"),
-        lc(
-            "e_lf",
-            "local _ = \"x\\\n\"; return gndli_emu_bridge.pc()",
-            "gndli_emu_bridge",
-        ),
-        lc("sb_dq", "#!\"\nreturn boajit.crc32(\"hello\")", "boajit"),
-        lc(
-            "bom_sb",
-            "\u{feff}#!'\nreturn boajit.crc32(\"hello\")",
-            "boajit",
-        ),
-        lc("sb_z", "#!\"\\z\nreturn boajit.crc32(\"hello\")", "boajit"),
-        lc("sb_lb", "#![=[\nreturn boajit.crc32(\"hello\")", "boajit"),
-        lc("sb_cr", "#!x\rreturn boajit.crc32(\"hello\")", "boajit"),
-        lc("h_tbl", "#{boajit.crc32(\"hello\")}", "boajit"),
-        lc("h_len", "#\"a\" + boajit.crc32(\"hello\")", "boajit"),
-        lc("bom_hp", "\u{feff}#(boajit.crc32(\"hello\"))", "boajit"),
-        lc("vt_dot", "return boajit\x0b.crc32(\"hello\")", "boajit"),
-        lc("p_dot", "return (boajit).crc32(\"hello\")", "boajit"),
-        lc("p_nest", "return ((luafl)).rand_below(1000)", "luafl"),
-        lc("p_col", "return (cit):crc32(\"world\")", "cit"),
-        lc("p_br", "return (gndli_emu_bridge).pc()", "gndli_emu_bridge"),
+    let tagged_bypasses = [
+        "boajit|local _ = \"x\\z\n\"; return boajit.crc32(\"hello\")",
+        "luafl|local _ = \"x\\z   \t\x0b\x0c\r\n  \"; return luafl.rand_below(1000)",
+        "cit|local _ = 'x\\z\n\r'; return cit.crc32(\"world\")",
+        "boajit|local _ = \"x\\\n\r\"; return boajit.crc32(\"hello\")",
+        "__cit|local _ = \"x\\\r\n\"; return __cit.x",
+        "gndli_emu_bridge|local _ = \"x\\\n\"; return gndli_emu_bridge.pc()",
+        "boajit|#!\"\nreturn boajit.crc32(\"hello\")",
+        "boajit|\u{feff}#!'\nreturn boajit.crc32(\"hello\")",
+        "boajit|#!\"\\z\nreturn boajit.crc32(\"hello\")",
+        "boajit|#![=[\nreturn boajit.crc32(\"hello\")",
+        "boajit|#!x\rreturn boajit.crc32(\"hello\")",
+        "boajit|#{boajit.crc32(\"hello\")}",
+        "boajit|#\"a\" + boajit.crc32(\"hello\")",
+        "boajit|\u{feff}#(boajit.crc32(\"hello\"))",
+        "boajit|return boajit\x0b.crc32(\"hello\")",
+        "boajit|return (boajit).crc32(\"hello\")",
+        "luafl|return ((luafl)).rand_below(1000)",
+        "cit|return (cit):crc32(\"world\")",
+        "gndli_emu_bridge|return (gndli_emu_bridge).pc()",
+        "boajit|if false then goto l (boajit).crc32(\"hello\") end ::l::",
+        "luafl|local _ = {}\n(luafl).tc_set(\"pwn\", 1)",
     ];
+    let mut bypasses: Vec<OwnedLexCase> = tagged_bypasses
+        .iter()
+        .map(|entry| {
+            let (ns, src) = entry.split_once('|').expect("ns|src");
+            OwnedLexCase {
+                src: src.to_string(),
+                ns,
+            }
+        })
+        .collect();
+    for prefix in [
+        "local _ = {}\n",
+        "local _ = {}",
+        "local _ = \"\"\n",
+        "local _ = ''\n",
+        "local _ = [[]]\n",
+        "local x\n",
+        "local x, y\n",
+        "local x <const> = {}\n",
+    ] {
+        bypasses.push(OwnedLexCase {
+            src: format!("{prefix}(boajit).crc32(\"hello\")"),
+            ns: "boajit",
+        });
+        bypasses.push(OwnedLexCase {
+            src: format!("{prefix}((boajit)).crc32(\"hello\")"),
+            ns: "boajit",
+        });
+    }
     let valid = [
-        lc("z_ws", "return \"a\\z   \t\x0b\x0c\r\n  b\"", "ab"),
-        lc("z_sq", "return 'a\\z\n\rb'", "ab"),
-        lc("e_lfcr", "return \"a\\\n\rb\"", "a\nb"),
-        lc("e_crlf", "return \"a\\\r\nb\"", "a\nb"),
-        lc("e_lf", "return \"a\\\nb\"", "a\nb"),
-        lc("e_cr", "return \"a\\\rb\"", "a\nb"),
-        lc(
-            "z_lit",
-            "return \"x\\z\nboajit.crc32('ok')\"",
-            "xboajit.crc32('ok')",
-        ),
-        lc(
-            "e_lit",
-            "return \"x\\\n\rboajit.crc32('ok')\"",
-            "x\nboajit.crc32('ok')",
-        ),
-        lc("sb_ok", "#!/usr/bin/env lua -- \"it's\nreturn 'ok'", "ok"),
+        "ab|return \"a\\z   \t\x0b\x0c\r\n  b\"",
+        "ab|return 'a\\z\n\rb'",
+        "a\nb|return \"a\\\n\rb\"",
+        "a\nb|return \"a\\\r\nb\"",
+        "a\nb|return \"a\\\nb\"",
+        "a\nb|return \"a\\\rb\"",
+        "xboajit.crc32('ok')|return \"x\\z\nboajit.crc32('ok')\"",
+        "x\nboajit.crc32('ok')|return \"x\\\n\rboajit.crc32('ok')\"",
+        "ok|#!/usr/bin/env lua -- \"it's\nreturn 'ok'",
     ];
     for enable_jit in [false, true] {
         let engine = LuaEngine::new(LuaConfig {
@@ -1133,22 +1123,24 @@ fn lua_lexer_string_escapes_shebang_whitespace_and_parens_fail_closed() {
             ..LuaConfig::default()
         })
         .expect("sandboxed engine");
-        for c in &bypasses {
+        for (idx, c) in bypasses.iter().enumerate() {
+            let m = format!("m{idx}");
             for err in [
-                engine.eval(c.src).expect_err(c.label),
-                engine.exec(c.src).expect_err(c.label),
-                engine.load_module(c.label, c.src).expect_err(c.label),
+                engine.eval(&c.src).expect_err(&m),
+                engine.exec(&c.src).expect_err(&m),
+                engine.load_module(&m, &c.src).expect_err(&m),
             ] {
-                assert_forbidden_msg(&err.to_string(), c.expected, c.label);
+                assert_forbidden_msg(&err.to_string(), c.ns, &m);
             }
         }
-        for c in &valid {
-            let got: String = engine.eval_as(c.src).expect(c.label);
-            assert_eq!(got, c.expected, "{}/{enable_jit}", c.label);
+        for entry in valid {
+            let (want, src) = entry.split_once('|').expect("want|src");
+            let got: String = engine.eval_as(src).expect(src);
+            assert_eq!(got, want, "{src}/{enable_jit}");
         }
         let ok: i64 = engine
-            .eval_as("local f=function() return {y=7} end; local a={boajit={y=9}}; return f(boajit).y+(a.boajit).y")
-            .expect("call arg and parenthesized field");
+            .eval_as("assert(boajit==nil); local f=function() return 7 end; local a={boajit={y=9}}; return f(boajit)+(a.boajit).y")
+            .expect("safe boajit refs");
         let len_ok: i64 = engine.eval_as("#{1, 2, 3}").expect("hash length");
         assert_eq!([ok, len_ok], [16, 3]);
     }
@@ -1161,7 +1153,7 @@ fn lua_lexer_string_escapes_shebang_whitespace_and_parens_fail_closed() {
             ..LuaConfig::default()
         })
         .expect("io engine");
-        for c in &bypasses {
+        for (idx, c) in bypasses.iter().enumerate() {
             let esc: String = c.src.bytes().map(|b| format!("\\{b:03}")).collect();
             let file_ok =
                 !c.src.trim_start_matches('\u{feff}').starts_with('#') || c.src.contains('\n');
@@ -1172,20 +1164,21 @@ fn lua_lexer_string_escapes_shebang_whitespace_and_parens_fail_closed() {
             };
             let script = if file_ok {
                 format!(
-                    "local p='{esc}'; local f,e1=load(p); assert(f==nil)\n\
-                     local fh=assert(io.open('{l}.lua','wb')); fh:write(p); fh:close()\n\
-                     local lf,e2=loadfile('{l}.lua'); assert(lf==nil)\n\
-                     local od,e3=pcall(dofile,'{l}.lua'); assert(not od)\n\
-                     local oq,e4=pcall(require,'{l}'); assert(not oq)\n\
-                     return tostring(e1)..'\\0'..tostring(e2)..'\\0'..tostring(e3){tail}",
-                    l = c.label
+                    "local p='{esc}'; local f,e1=load(p,'@m{idx}','t'); assert(f==nil)\n\
+                     local fh=assert(io.open('m{idx}.lua','wb')); fh:write(p); fh:close()\n\
+                     local lf,e2=loadfile('m{idx}.lua'); assert(lf==nil)\n\
+                     local od,e3=pcall(dofile,'m{idx}.lua'); assert(not od)\n\
+                     local oq,e4=pcall(require,'m{idx}'); assert(not oq)\n\
+                     return tostring(e1)..'\\0'..tostring(e2)..'\\0'..tostring(e3){tail}"
                 )
             } else {
-                format!("local f,e1=load('{esc}'); assert(f==nil); return tostring(e1)")
+                format!(
+                    "local f,e1=load('{esc}','@m{idx}','t'); assert(f==nil); return tostring(e1)"
+                )
             };
-            let errs: String = eng.eval_as(&script).expect(c.label);
+            let errs: String = eng.eval_as(&script).expect("dyn check");
             for part in errs.split('\0') {
-                assert_forbidden_msg(part, c.expected, c.label);
+                assert_forbidden_msg(part, c.ns, &c.src);
             }
         }
     }

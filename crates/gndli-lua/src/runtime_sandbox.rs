@@ -901,48 +901,6 @@ fn skip_bom_and_shebang(bytes: &[u8]) -> usize {
     i
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParenState {
-    Other,
-    EmptyGroup,
-    SoleNamespace(&'static str),
-}
-
-#[inline]
-fn downgrade_paren_top(paren_stack: &mut [ParenState]) {
-    if let Some(top) = paren_stack.last_mut() {
-        *top = ParenState::Other;
-    }
-}
-
-fn is_lua_keyword(word: &[u8]) -> bool {
-    matches!(
-        word,
-        b"and"
-            | b"break"
-            | b"do"
-            | b"else"
-            | b"elseif"
-            | b"end"
-            | b"false"
-            | b"for"
-            | b"function"
-            | b"goto"
-            | b"if"
-            | b"in"
-            | b"local"
-            | b"nil"
-            | b"not"
-            | b"or"
-            | b"repeat"
-            | b"return"
-            | b"then"
-            | b"true"
-            | b"until"
-            | b"while"
-    )
-}
-
 fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let len = bytes.len();
@@ -995,9 +953,7 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
     let len = bytes.len();
     let mut i = start;
     let mut prev_was_member_op = false;
-    let mut can_precede_call = false;
     let mut pending_ns: Option<&'static str> = None;
-    let mut paren_stack: Vec<ParenState> = Vec::new();
 
     while i < len {
         let b = bytes[i];
@@ -1018,20 +974,23 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
         }
         if b == b'\'' || b == b'"' {
             pending_ns = None;
-            downgrade_paren_top(&mut paren_stack);
             i = skip_quoted_string(bytes, i);
             prev_was_member_op = false;
-            can_precede_call = true;
             continue;
         }
         if b == b'['
             && let Some(level) = opening_long_bracket(bytes, i)
         {
             pending_ns = None;
-            downgrade_paren_top(&mut paren_stack);
             i = skip_long_bracket(bytes, i + level + 2, level);
             prev_was_member_op = false;
-            can_precede_call = true;
+            continue;
+        }
+        // `cit-lua` unwraps grouping parens around non-call/vararg identifiers (`(boajit).x`);
+        // preserve `pending_ns` across `)` fail-closed in O(1) space.
+        if b == b')' && pending_ns.is_some() {
+            prev_was_member_op = false;
+            i += 1;
             continue;
         }
         if let Some(ns) = pending_ns.take() {
@@ -1041,50 +1000,14 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
                 return Err(forbidden_ns_err(ns));
             }
         }
-        if b == b'(' {
-            if let Some(top @ ParenState::SoleNamespace(_)) = paren_stack.last_mut() {
-                *top = ParenState::Other;
-            }
-            paren_stack.push(if can_precede_call {
-                ParenState::Other
-            } else {
-                ParenState::EmptyGroup
-            });
-            prev_was_member_op = false;
-            can_precede_call = false;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            // `cit-lua` unwraps grouping parens around non-call/vararg identifiers (`(boajit).x`).
-            if let Some(ParenState::SoleNamespace(ns)) = paren_stack.pop() {
-                pending_ns = Some(ns);
-                if let Some(top) = paren_stack.last_mut() {
-                    *top = if *top == ParenState::EmptyGroup {
-                        ParenState::SoleNamespace(ns)
-                    } else {
-                        ParenState::Other
-                    };
-                }
-            } else {
-                downgrade_paren_top(&mut paren_stack);
-            }
-            prev_was_member_op = false;
-            can_precede_call = true;
-            i += 1;
-            continue;
-        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let tok_start = i;
             i += 1;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let word = &bytes[tok_start..i];
-            let matched = if prev_was_member_op {
-                None
-            } else {
-                match word {
+            if !prev_was_member_op {
+                pending_ns = match &bytes[tok_start..i] {
                     b"cit" => Some("cit"),
                     b"luafl" => Some("luafl"),
                     // cit-lua 0.1.0 reserved intrinsic namespace (GeneralBuiltin::from_luafl_name).
@@ -1092,20 +1015,11 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
                     b"__cit" => Some("__cit"),
                     b"gndli_emu_bridge" => Some("gndli_emu_bridge"),
                     _ => None,
-                }
-            };
-            pending_ns = matched;
-            if let Some(top) = paren_stack.last_mut() {
-                *top = match (*top, matched) {
-                    (ParenState::EmptyGroup, Some(ns)) => ParenState::SoleNamespace(ns),
-                    _ => ParenState::Other,
                 };
             }
             prev_was_member_op = false;
-            can_precede_call = !is_lua_keyword(word);
             continue;
         }
-        downgrade_paren_top(&mut paren_stack);
         if b.is_ascii_digit() {
             i += 1;
             while i < len
@@ -1116,7 +1030,6 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
                 i += 1;
             }
             prev_was_member_op = false;
-            can_precede_call = false;
             continue;
         }
         if b == b'.' {
@@ -1131,7 +1044,6 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
                 i += 1;
                 prev_was_member_op = true;
             }
-            can_precede_call = false;
             continue;
         }
         if b == b':' {
@@ -1142,11 +1054,9 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
                 i += 1;
                 prev_was_member_op = true;
             }
-            can_precede_call = false;
             continue;
         }
         prev_was_member_op = false;
-        can_precede_call = matches!(b, b']' | b'}');
         i += 1;
     }
     Ok(())
