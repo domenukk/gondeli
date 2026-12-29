@@ -176,7 +176,7 @@ pub struct SharedDirectPage {
 /// to dereference materialized `4 KiB` backing pages of a [`SharedRamRegion`] without per-access
 /// gate locking or data races.
 ///
-/// Drop order matches [`ConsistentReadGuard`] (`dir` -> `gates` -> `structural`).
+/// Drop order matches `ConsistentReadGuard` (`dir` -> `gates` -> `structural`).
 pub struct SharedRamDirectGuard<'a> {
     dir: RwLockReadGuard<'a, SharedRamDir>,
     _gates: AllGatesGuard<'a>,
