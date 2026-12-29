@@ -2,7 +2,7 @@
 //!
 //! Callers in Layer 5 (`gndli-agent`, `gndli-cli`, `gndli-web`) can capture ANY
 //! `MachineSnapshot`, TTD seek point, or live [`Emulator`] into a [`LiveSeedState`] without
-//! adding a `gndli-sys` dependency to `gndli-query` (preserving the strict crate-layer DAG).
+//! adding a `gndli-system` dependency to `gndli-query` (preserving the strict crate-layer DAG).
 //!
 //! Supports:
 //! - Concrete register & memory seeding (including sub-register aliasing in guest endianness).

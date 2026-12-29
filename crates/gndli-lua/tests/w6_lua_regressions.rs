@@ -22,7 +22,7 @@ use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef, RegisterMap,
     SleighError, SpaceDef, UserOpId,
 };
-use gndli_sys::{AccessKind, BusError, BusTxn, ChipId, Peripheral, SecurityState};
+use gndli_system::{AccessKind, BusError, BusTxn, ChipId, Peripheral, SecurityState};
 
 const CONST_SP: AddressSpaceId = AddressSpaceId(0);
 const RAM_SP: AddressSpaceId = AddressSpaceId(1);

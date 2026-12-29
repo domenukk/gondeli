@@ -7,7 +7,7 @@
 //! (`StdCmpObserver`) + `I2SRandReplace`, `Tokens`, `havoc_mutations` (or
 //! `havoc_mutations_no_crossover` when splice is disabled), `InProcessExecutor`,
 //! `InMemoryCorpus` / `OnDiskCorpus`, `TimeObserver`, and `< 1 ms` CoW snapshot restore
-//! via `gndli_sys::fuzz::FuzzDriver`.
+//! via `gndli_system::fuzz::FuzzDriver`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -31,7 +31,7 @@ pub(crate) fn acquire_inprocess_executor_lock() -> MutexGuard<'static, ()> {
 use gndli_core::Address;
 use gndli_emu::{EmuExit, Emulator};
 use gndli_jit::{JitConfig, JitEngine};
-use gndli_sys::fuzz::{CmpLogEntry, FuzzDriver, FuzzOutcome, InputTarget};
+use gndli_system::fuzz::{CmpLogEntry, FuzzDriver, FuzzOutcome, InputTarget};
 use libafl::corpus::{
     CachedOnDiskCorpus, Corpus, EnableDisableCorpus, InMemoryCorpus, OnDiskCorpus,
 };

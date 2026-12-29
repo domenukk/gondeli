@@ -9,7 +9,7 @@ use cit_lua::LuaValue;
 use gndli_emu::{EmuExit, UserOpContext, UserOpHandler, UserOpOutcome, Value};
 use gndli_jit::{INTERCEPT_CALLOTHER, JitEngine};
 use gndli_sleigh::{ExecutionFidelity, UserOpId};
-use gndli_sys::Chip;
+use gndli_system::Chip;
 
 use crate::bridge::{SnapReader, SnapshotStore, write_len_prefixed_str, write_optional_bytes};
 use crate::runtime::{

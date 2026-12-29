@@ -1,6 +1,6 @@
 //! Strongly-typed `G19` attack-mode report DTOs for [`crate::session_emu_attack`].
 
-use gndli_sys::{CtLeak, DmaToctouFinding, GlitchHit, RevizorViolation, TransientFinding};
+use gndli_system::{CtLeak, DmaToctouFinding, GlitchHit, RevizorViolation, TransientFinding};
 use serde::{Deserialize, Serialize};
 
 /// Single Rowhammer bit-flip entry inside [`AttackReportDto::Rowhammer`].
@@ -100,7 +100,7 @@ pub enum AttackReportDto {
         tail_insns: u64,
         /// Number of divergent hits observed.
         hit_count: usize,
-        /// Detailed `gndli_sys::GlitchHit` records.
+        /// Detailed `gndli_system::GlitchHit` records.
         hits: Vec<GlitchHit>,
     },
     /// Constant-time execution trace comparison (`CtVerify`).

@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gndli_agent::gndli_sys::gdb::{decode_packet_body, frame_packet};
+use gndli_agent::gndli_system::gdb::{decode_packet_body, frame_packet};
 use gndli_cli::args::{CliCommand, parse_args};
 use gndli_cli::error::{EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
 use gndli_cli::multicall::{MulticallDispatch, lookup_applet, resolve_multicall_argv};

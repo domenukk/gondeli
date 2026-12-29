@@ -240,7 +240,7 @@ Aligned directly with [HILLCLIMB.md](../HILLCLIMB.md) §2:
 | **F0** | Claim/hypothesis stated with address reference (unverified) | Accounting: every non-exempt `ProgramDb` function maps to a compiled symbol + provenance note | **Gate** (accounting / no unverified claim labeled proven) |
 | **F1** | Static CFG/dataflow path demonstrated in `GNDQL` | Structural: normalized SSA CFG, call edges, load/store width profile, constant set similarity | Guidance (recomp); baseline (query) |
 | **F2** | Precondition/bounds checked via abstract interp or SMT | Symbolic: bounded-path effect equivalence (returns, stores, callee args); `Inconclusive` if budget hit | Guidance / soft gate |
-| **F3** | Concrete witness input reproduces target behavior in `gndli-emu` / `gndli-sys` | Differential emulation: identical outputs, memory effects, callee sequence, and symbolic MMIO trace (with shrunk counterexample) | **Hard gate** (any concrete divergence re-opens function) |
+| **F3** | Concrete witness input reproduces target behavior in `gndli-emu` / `gndli-system` | Differential emulation: identical outputs, memory effects, callee sequence, and symbolic MMIO trace (with shrunk counterexample) | **Hard gate** (any concrete divergence re-opens function) |
 | **F4** | Witness replay confirmed deterministic under TTD (+ sanitizer/oracle) | Whole-program parity in sandboxed user-mode/emulator (stdout, exit code, trace) | **Hard gate** when runnable |
 | **F5** | Patch/recompilation confirms root-cause elimination | Cross-target relink pinned to original addresses via linker script | Guidance (size delta) / release gate |
 

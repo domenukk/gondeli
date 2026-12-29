@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Bounded live `kvm-unit-tests` (KUT) runner against `gndli-sys`'s `sys_boot` example.
+"""Bounded live `kvm-unit-tests` (KUT) runner against `gndli-system`'s `sys_boot` example.
 
 Executes pre-built AArch64 `.flat` images (default: `kvm-unit-tests/arm/*.flat`) using
 `load_aarch64_linux` (which places raw flat binaries at `RAM_BASE + 0x80000` and passes a
@@ -121,7 +121,7 @@ def resolve_kut_dir(repo: Path, explicit: Path | None) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     repo = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Run AArch64 kvm-unit-tests `.flat` images on gndli-sys.")
+    ap = argparse.ArgumentParser(description="Run AArch64 kvm-unit-tests `.flat` images on gndli-system.")
     ap.add_argument("--kut-dir", type=Path, default=None, help="Path to kvm-unit-tests checkout (or set GONDELI_KUT_DIR).")
     ap.add_argument("--sys-boot-bin", type=Path, default=None)
     ap.add_argument("--target-dir", type=Path, default=None)
@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             [
                 "cargo", "build", "--release", "--offline", "--quiet",
                 "--manifest-path", str(repo / "Cargo.toml"),
-                "-p", "gndli-sys", "--example", "sys_boot",
+                "-p", "gndli-system", "--example", "sys_boot",
             ],
             env=env,
             check=True,

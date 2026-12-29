@@ -21,9 +21,9 @@ use gndli_jit::{
 use gndli_jit::{WASM_TLB_ENTRIES, WasmTlbEntry, wasm_ctx_off};
 #[cfg(any(target_arch = "wasm32", test))]
 use gndli_sleigh::IsaInfo;
-use gndli_sys::ChipId;
+use gndli_system::ChipId;
 #[cfg(any(target_arch = "wasm32", test))]
-use gndli_sys::SysExit;
+use gndli_system::SysExit;
 
 use crate::emu::WebEmuState;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -917,7 +917,7 @@ fn active_emu_mut<'a>(
             .machine
             .as_mut()
             .and_then(|m| m.chip_mut(ChipId(0)))
-            .map(gndli_sys::Chip::emu_mut),
+            .map(gndli_system::Chip::emu_mut),
         _ => None,
     }
 }

@@ -27,8 +27,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (deny print_stderr on lib/bins)
         run: cargo clippy --workspace --lib --bins -- -D clippy::print_stderr -D warnings
-      - name: Clippy (gndli-sys all-features)
-        run: cargo clippy -p gndli-sys --all-features --all-targets -- -D warnings
+      - name: Clippy (gndli-system all-features)
+        run: cargo clippy -p gndli-system --all-features --all-targets -- -D warnings
       - name: Clippy (optional features across loader, jit, lua, agent, cli, sys)
         run: |
           cargo clippy -p gndli-loader --all-features --all-targets -- -D warnings
@@ -38,7 +38,7 @@ jobs:
           cargo clippy -p gndli-agent -p gndli-cli --features lua --all-targets -- -D warnings
           cargo clippy -p gndli-agent -p gndli-cli --features lua-jit --all-targets -- -D warnings
           cargo clippy -p gndli-cli --features pdb --lib --bins -- -D warnings
-          cargo clippy -p gndli-sys -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets -- -D warnings
+          cargo clippy -p gndli-system -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets -- -D warnings
       - name: Check rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: Build workspace tests
@@ -59,7 +59,7 @@ jobs:
           --target wasm32-unknown-unknown
       - name: Check wasm32 feature-isolated & no_std crates
         run: |
-          cargo check -p gndli-sys --no-default-features --target wasm32-unknown-unknown
+          cargo check -p gndli-system --no-default-features --target wasm32-unknown-unknown
           cargo check -p gndli-jit --no-default-features --features cit-runtime --target wasm32-unknown-unknown
           cargo check -p gndli-lua --target wasm32-unknown-unknown
           cargo check -p gndli-lua --no-default-features --target wasm32-unknown-unknown

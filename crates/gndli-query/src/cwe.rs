@@ -23,7 +23,7 @@ pub enum FindingFidelity {
     F1,
     /// Precondition/bounds checked via abstract interpretation or SMT witness.
     F2,
-    /// Concrete witness reproduces target behavior in `gndli-emu` / `gndli-sys`.
+    /// Concrete witness reproduces target behavior in `gndli-emu` / `gndli-system`.
     F3,
     /// Witness replay confirmed deterministic under TTD (and sanitizer when applicable).
     F4,

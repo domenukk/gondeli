@@ -439,7 +439,7 @@ fn m10_sys_boot_validates_num_cpus_dtb_and_exec_mode() {
     let err_over = sess
         .sys_boot(SysBootRequest {
             board: "aarch64_virt_el2".to_string(),
-            num_cpus: Some(gndli_agent::gndli_sys::boot::MAX_AARCH64_SMP_CPUS + 1),
+            num_cpus: Some(gndli_agent::gndli_system::boot::MAX_AARCH64_SMP_CPUS + 1),
             quanta: 1,
             ..SysBootRequest::default()
         })

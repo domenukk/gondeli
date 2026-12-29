@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use gndli_emu::Emulator;
-use gndli_sys::fuzz::{
+use gndli_system::fuzz::{
     DEFAULT_COVERAGE_MAP_SIZE, FuzzDriver, FuzzOutcome, FuzzRunResult, InputTarget,
 };
 use serde::{Deserialize, Serialize};

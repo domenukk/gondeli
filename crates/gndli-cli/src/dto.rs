@@ -6,7 +6,7 @@
 #[cfg(feature = "lua")]
 use gndli_agent::LuaRunReport;
 use gndli_agent::gndli_sleigh::{DisasmDetail, PcodeInst};
-use gndli_agent::gndli_sys::sys_sanitizers::SysSanitizerReport;
+use gndli_agent::gndli_system::sys_sanitizers::SysSanitizerReport;
 use gndli_agent::{
     DisasmLine, EmuRunSummary, SourceMountEntry, SysBootSummary, session_gate::AuditSourcesExtDto,
     session_ir::LtraceEntryDto,

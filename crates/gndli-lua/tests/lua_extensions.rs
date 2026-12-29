@@ -21,7 +21,7 @@ use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef, RegisterMap,
     SleighError, SpaceDef, UserOpId,
 };
-use gndli_sys::{
+use gndli_system::{
     AccessKind, BusError, BusTxn, Chip, ChipConfig, ChipId, Peripheral, SecurityState,
 };
 

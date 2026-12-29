@@ -20,7 +20,7 @@ use gndli_fuzz::{
     FuzzError, FuzzReport, compare_ablation_reports, run_fuzzer, run_fuzzer_multicore,
     run_fuzzer_multicore_with_reset, run_fuzzer_with_reset,
 };
-use gndli_sys::fuzz::InputTarget;
+use gndli_system::fuzz::InputTarget;
 
 use crate::cli::{USAGE, parse_cli, validate_cli};
 use crate::loader::{load_ablation_series, load_isa, load_target_into_emulator};

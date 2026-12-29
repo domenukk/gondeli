@@ -245,7 +245,7 @@ impl JitEngine {
     /// Tier-0, Tier-1, and Tier-2 while preserving exact bit-for-bit architectural semantics.
     ///
     /// Note: callers that install a custom `UserOpHandler` directly via
-    /// `Emulator::set_user_op_handler` (beyond `DefaultUserOpHandler` and `gndli_sys`'s
+    /// `Emulator::set_user_op_handler` (beyond `DefaultUserOpHandler` and `gndli_system`'s
     /// `SysUserOpHandler`) must set [`crate::INTERCEPT_CALLOTHER`] via [`Self::set_intercept_mask`]
     /// or call [`Self::bump_callother_epoch`] so custom userop callbacks are never bypassed by
     /// inline barrier/hint/`DC_ZVA` lowering.

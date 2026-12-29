@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use gndli_agent::gndli_sleigh::Decoder;
-use gndli_agent::gndli_sys::{
+use gndli_agent::gndli_system::{
     ChipId, DEFAULT_RAM_SIZE, aarch64_virt, aarch64_virt_el2_with_ram, aarch64_virt_map, arm_virt,
     arm_virt_map, cortex_m33_map, cortex_m33_tz, dual_chip_soc, read_pl011_tx, read_uart16550_tx,
     read_x86_com1_tx, riscv64_virt, riscv64_virt_map, x86_64_pc, x86_64_pc_map,

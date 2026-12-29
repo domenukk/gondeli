@@ -638,7 +638,7 @@ use gndli_emu::{
 use gndli_jit::{JitConfig, JitEngine, TierPolicy, check_no_rwx};
 use gndli_loader::{LoadOptions, load_bytes};
 use gndli_sleigh::{CompiledIsa, IsaInfo, LanguageRegistry};
-use gndli_sys::{Chip, ChipConfig, ChipId, DEFAULT_COVERAGE_MAP_SIZE, FuzzDriver, InputTarget};
+use gndli_system::{Chip, ChipConfig, ChipId, DEFAULT_COVERAGE_MAP_SIZE, FuzzDriver, InputTarget};
 use serde::Serialize;
 
 struct SharedLinux(Arc<Mutex<LinuxUserEnv>>);
@@ -776,7 +776,7 @@ fn bench_x64_priv_trap(isa: Arc<CompiledIsa>, iters: u64) -> PrivRow {
         chip.set_priv_level(Some(0));
         done += 1; last = format!("{ex}");
         if chip.emu().pc().offset == 0x10005 { chip.emu_mut().set_pc(Address::new(sp, 0x10007)); }
-        if matches!(ex, gndli_sys::SysExit::Halted) { break; }
+        if matches!(ex, gndli_system::SysExit::Halted) { break; }
     }
     let dt = t0.elapsed().as_secs_f64().max(1e-9);
     PrivRow { name: "x86_64_cpl3_cpl0_int".to_string(), iters: done, elapsed_ms: dt * 1000.0, traps_per_sec: (done as f64) / dt, exit: last }
@@ -910,7 +910,7 @@ def build_runner(repo: Path, target_dir: Path, work: Path, prebuilt: Path | None
     (cdir / "src").mkdir(parents=True)
     if (repo / "Cargo.lock").is_file():
         shutil.copy2(repo / "Cargo.lock", cdir / "Cargo.lock")
-    crates = ["gndli-core", "gndli-loader", "gndli-sleigh", "gndli-lift", "gndli-emu", "gndli-sys"]
+    crates = ["gndli-core", "gndli-loader", "gndli-sleigh", "gndli-lift", "gndli-emu", "gndli-system"]
     deps = "\n".join(f'{c} = {{ path = "{(repo / "crates" / c).as_posix()}" }}' for c in crates)
     (cdir / "Cargo.toml").write_text(
         f'[package]\nname = "gndli-bench-realistic-runner"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n'

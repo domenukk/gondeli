@@ -1,6 +1,6 @@
 //! Autonomous, deterministic iterative firmware rehosting engine ([`RehostAgent`]).
 //!
-//! Runs a target image inside [`gndli_sys::Machine`], intercepts unmapped MMIO accesses via
+//! Runs a target image inside [`gndli_system::Machine`], intercepts unmapped MMIO accesses via
 //! [`MmioStubPolicy::Trap`], detects tight polling loops via [`PollingLoopDetector`],
 //! assigns and refines minimal [`MmioModel`] (re-export of [`MmioStubKind`]) models per
 //! register address using a deterministic coverage/output hillclimb, checkpoints via
@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gndli_sys::{
+use gndli_system::{
     ChipId, FidelityHit, Machine, MmioStubKind, MmioStubPolicy, SynthesizedPeripheral, SysExit,
     UnmappedMmioEvent,
 };
@@ -30,7 +30,7 @@ use crate::rehost_run::{
 
 /// Deterministic behavioral model assigned to a synthesized MMIO register.
 ///
-/// Re-exports [`gndli_sys::MmioStubKind`] (`Zero`, `Constant`, `Toggle`, `Counter`,
+/// Re-exports [`gndli_system::MmioStubKind`] (`Zero`, `Constant`, `Toggle`, `Counter`,
 /// `StatusReady`, `Fifo`, `FuzzFed`) so profiles replay directly on [`SynthesizedPeripheral`].
 pub type MmioModel = MmioStubKind;
 
@@ -225,7 +225,7 @@ pub struct StubbedRegisterSummary {
 /// Honest fidelity disclosure emitted alongside every [`RehostReport`].
 ///
 /// `valid_for_memory_corruption_poc` is **strictly `false`** whenever any MMIO register was
-/// stubbed or the underlying [`gndli_sys::FidelityReport`] contains stubbed/unmodeled paths.
+/// stubbed or the underlying [`gndli_system::FidelityReport`] contains stubbed/unmodeled paths.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RehostFidelityReport {
     /// `true` iff zero MMIO registers were stubbed AND the machine fidelity report is clean.
@@ -407,7 +407,7 @@ impl RehostAgent {
     /// Run iterative MMIO discovery and refinement on `machine` using a custom UART extractor.
     ///
     /// `machine` must already have its target firmware loaded and its initial PC configured.
-    /// A clean baseline [`gndli_sys::MachineSnapshot`] is captured before attaching any synthesized
+    /// A clean baseline [`gndli_system::MachineSnapshot`] is captured before attaching any synthesized
     /// peripherals, and on return `machine` is left in the winning configuration.
     pub fn run_with_uart<F>(
         machine: &mut Machine,
@@ -721,7 +721,7 @@ impl RehostAgent {
 
         let remaining_unmapped = machine
             .chip(chip_id)
-            .map(gndli_sys::Chip::unmapped_mmio_events)
+            .map(gndli_system::Chip::unmapped_mmio_events)
             .unwrap_or_default()
             .into_iter()
             .filter(|ev| !models.contains_key(&align_down(ev.addr, config.reg_align)))

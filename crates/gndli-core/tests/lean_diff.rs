@@ -4,7 +4,7 @@
 //! by the kernel-checked `Gondeli.*` Lean definitions) against Rust and asserts bit-for-bit
 //! equality. Rows modelling `gndli-core` call the real `gndli-core` public API. Rows modelling
 //! spans in other crates (`gndli-ir` masks, `gndli-emu` packed shadow cells, `gndli-jit` `0x84`
-//! smear lattice, `gndli-sys` KASAN granules) cannot be called from here, so they are replayed
+//! smear lattice, `gndli-system` KASAN granules) cannot be called from here, so they are replayed
 //! against hand-maintained, semantically equivalent copies of those spans in [`reference`].
 //! `formal/lean4/manifest.toml` pins every original span by BLAKE3 (`[[span]]`) and the
 //! [`reference`] module itself (`[[harness]]`), so `formal/verify_lean.py` fails if either the
@@ -121,7 +121,7 @@ mod reference {
         }
     }
 
-    /// `gndli-sys/src/sys_sanitizers.rs` `KasanShadowCheck::shadow_addr`.
+    /// `gndli-system/src/sys_sanitizers.rs` `KasanShadowCheck::shadow_addr`.
     pub const fn kasan_shadow_addr(addr: u64, offset: u64, scale: u8) -> u64 {
         (addr >> scale).wrapping_add(offset)
     }

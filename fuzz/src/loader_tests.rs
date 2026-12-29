@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gndli_core::Address;
 use gndli_emu::{Emulator, EmulatorConfig, PagePerm, SyscallKind};
 use gndli_fuzz::{FuzzError, FuzzStrategyConfig, IterationReset, run_fuzzer_with_reset};
-use gndli_sys::fuzz::InputTarget;
+use gndli_system::fuzz::InputTarget;
 
 use crate::cli::CliArgs;
 use crate::loader::load_target_into_emulator;

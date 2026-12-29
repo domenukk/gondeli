@@ -36,7 +36,7 @@ pub const WORLD_USAGE: &str = concat!(
 pub enum WorldCommand {
     /// Load a world specification, optionally restore/save a snapshot, and execute quanta.
     Run(WorldRunArgs),
-    /// Load a world specification and emit its initial [`gndli_agent::gndli_sys::WorldStatus`].
+    /// Load a world specification and emit its initial [`gndli_agent::gndli_system::WorldStatus`].
     Status(WorldStatusArgs),
     /// Validate a serialized `WorldSnapshot` file and print summary metadata.
     InspectSnapshot(WorldInspectSnapshotArgs),

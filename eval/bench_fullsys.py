@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Fail-closed full-system Linux boot & live `qemu-system-*` benchmark (`P2-11` / `P2-12`).
 
-Runs both `gndli-sys` (`examples/sys_boot`) and live `qemu-system-*` (TCG) side by side on
+Runs both `gndli-system` (`examples/sys_boot`) and live `qemu-system-*` (TCG) side by side on
 real staged open-source Linux kernel images (never cached QEMU baselines, never faked stubs).
 
 For each target, reports:
@@ -196,7 +196,7 @@ def target_root(repo: Path, env: dict[str, str]) -> Path:
 
 def ensure_sys_boot(repo: Path, env: dict[str, str], profile: str) -> Path:
     bin_path = target_root(repo, env) / profile / "examples" / "sys_boot"
-    cmd = ["cargo", "build", "-p", "gndli-sys", "--example", "sys_boot"]
+    cmd = ["cargo", "build", "-p", "gndli-system", "--example", "sys_boot"]
     if profile == "release":
         cmd.append("--release")
     res = subprocess.run(cmd, cwd=repo, env=env, text=True, capture_output=True)

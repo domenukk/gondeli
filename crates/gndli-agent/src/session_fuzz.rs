@@ -1,4 +1,4 @@
-//! Deterministic in-memory coverage-guided fuzzing harness backed by [`gndli_sys::FuzzDriver`].
+//! Deterministic in-memory coverage-guided fuzzing harness backed by [`gndli_system::FuzzDriver`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gndli_core::{Address, AddressSpaceId};
 use gndli_emu::{CpuState, EmuExit, Emulator, PAGE_MASK, PAGE_SIZE, PagePerm, ShadowCallStack};
 use gndli_jit::{JitConfig, JitEngine};
-use gndli_sys::{
+use gndli_system::{
     DEFAULT_CMPLOG_CAPACITY, DEFAULT_COVERAGE_MAP_SIZE, FuzzDriver, FuzzOutcome, InputTarget,
 };
 use serde::{Deserialize, Serialize};
@@ -279,7 +279,7 @@ pub(crate) fn run_fuzz(
         } else {
             let pick = rng.next_usize(corpus.len());
             buf.extend_from_slice(&corpus[pick]);
-            let cmplog_slice: &[gndli_sys::CmpLogEntry] = if req.enable_cmplog {
+            let cmplog_slice: &[gndli_system::CmpLogEntry] = if req.enable_cmplog {
                 driver.last_cmplog()
             } else {
                 &[]
@@ -361,7 +361,7 @@ pub(crate) fn run_fuzz(
 fn mutate_input(
     buf: &mut Vec<u8>,
     corpus: &[Vec<u8>],
-    cmplog: &[gndli_sys::CmpLogEntry],
+    cmplog: &[gndli_system::CmpLogEntry],
     enable_splice: bool,
     max_len: usize,
     rng: &mut Rng64,

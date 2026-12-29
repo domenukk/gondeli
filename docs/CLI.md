@@ -72,7 +72,7 @@ A single compiled `gndli` binary also acts as standalone drop-in tools when invo
 | `gndli-asm` | `gndli asm` | Standalone Keystone-style two-tier assembler |
 | `gndli-decomp`, `gndli-decompile` | `gndli decompile` | Direct C11/Rust decompiler |
 | `gndli-emu` | `gndli emu` | User-mode P-Code/JIT emulator |
-| `gndli-sys` | `gndli sys` | Full-system board emulator |
+| `gndli-system` | `gndli sys` | Full-system board emulator |
 | `gndli-world` | `gndli world` | Multi-machine deterministic world runner/server |
 | `gndli-mcp` | `gndli serve mcp` | Defaults to compact `v2` (16-tool) profile; pass `--profile full` or `ghidra-compat` to switch |
 | `gndli-diff` | `gndli diff` | BinDiff/BSim binary differ |

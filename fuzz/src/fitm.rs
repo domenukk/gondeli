@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use gndli_emu::{EmuSnapshot, Emulator};
-use gndli_sys::fuzz::FuzzOutcome;
+use gndli_system::fuzz::FuzzOutcome;
 use libafl::inputs::{BytesInput, HasTargetBytes, LastEntryMutator, ListInput, RandomEntryMutator};
 use libafl::mutators::{
     HavocScheduledMutator, MutationResult, Mutator, havoc_mutations_no_crossover,

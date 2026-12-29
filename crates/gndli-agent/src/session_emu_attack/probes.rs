@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gndli_core::Address;
 use gndli_emu::{CodeInjector, CpuState};
 use gndli_sleigh::{DecodedInst, PcodeInst, PcodeOp};
-use gndli_sys::{
+use gndli_system::{
     ChipId, CtTrace, DmaToctouDetector, RowhammerModel, RowhammerPattern, SpecTraceOp,
     SpeculationSim, StaleIotlbProbe, WeakMemEngine,
 };
@@ -73,7 +73,7 @@ impl RowhammerState {
         }
         self.last_row = Some(row);
         self.activations = self.activations.saturating_add(1);
-        if self.unique_rows.len() < gndli_sys::MAX_ROWHAMMER_ROWS {
+        if self.unique_rows.len() < gndli_system::MAX_ROWHAMMER_ROWS {
             let _ins = self.unique_rows.insert(row);
         }
         let _flips = self.model.activate(row, 1);
@@ -115,7 +115,7 @@ pub(crate) struct WeakMemState {
 
 impl WeakMemState {
     fn record_store(&mut self, addr: u64) {
-        if self.pending_depth >= gndli_sys::MAX_ATTACK_TRACKED_ENTRIES {
+        if self.pending_depth >= gndli_system::MAX_ATTACK_TRACKED_ENTRIES {
             return;
         }
         let chip = ChipId(0);
@@ -179,7 +179,7 @@ impl DmaToctouState {
 
     pub(crate) fn record_external_dma_write(&mut self, addr: u64) {
         self.dma_writes = self.dma_writes.saturating_add(1);
-        if self.dma_epoch.len() < gndli_sys::MAX_ATTACK_TRACKED_ENTRIES
+        if self.dma_epoch.len() < gndli_system::MAX_ATTACK_TRACKED_ENTRIES
             || self.dma_epoch.contains_key(&addr)
         {
             let entry = self.dma_epoch.entry(addr).or_insert(0);

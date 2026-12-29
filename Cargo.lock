@@ -1821,7 +1821,7 @@ dependencies = [
  "gndli-query",
  "gndli-sleigh",
  "gndli-specs",
- "gndli-sys",
+ "gndli-system",
  "jj-lib",
  "llm-tool",
  "llm-tool-mcp",
@@ -1983,7 +1983,7 @@ dependencies = [
  "gndli-emu",
  "gndli-jit",
  "gndli-sleigh",
- "gndli-sys",
+ "gndli-system",
  "serde",
  "thiserror 2.0.24",
 ]
@@ -2034,7 +2034,7 @@ name = "gndli-specs"
 version = "0.1.0-dev"
 
 [[package]]
-name = "gndli-sys"
+name = "gndli-system"
 version = "0.1.0-dev"
 dependencies = [
  "bitflags 2.13.2",
@@ -2066,7 +2066,7 @@ dependencies = [
  "gndli-loader",
  "gndli-query",
  "gndli-sleigh",
- "gndli-sys",
+ "gndli-system",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

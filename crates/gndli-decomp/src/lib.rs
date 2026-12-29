@@ -3,7 +3,7 @@
 //!
 //! `gndli-decomp` is strictly deterministic (`BTreeMap`/`BTreeSet` only — 100% byte-identical
 //! output across consecutive runs), forbids `unsafe` code, and never depends on Layer 3
-//! crates (`gndli-emu`, `gndli-jit`, `gndli-sys`).
+//! crates (`gndli-emu`, `gndli-jit`, `gndli-system`).
 
 #![forbid(unsafe_code)]
 

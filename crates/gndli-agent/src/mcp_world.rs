@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gndli_sys::{NetLinkProfile, WorldStatus};
+use gndli_system::{NetLinkProfile, WorldStatus};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -831,9 +831,11 @@ mod tests {
         }
     }
 
-    fn build_uart_world(payload: &[u8]) -> gndli_sys::WorldRuntime {
-        use gndli_sys::trust::{AccessKind, BusTxn, SecurityState};
-        use gndli_sys::{Chip, ChipConfig, ChipId, Machine, Peripheral, Pl011Uart, WorldRuntime};
+    fn build_uart_world(payload: &[u8]) -> gndli_system::WorldRuntime {
+        use gndli_system::trust::{AccessKind, BusTxn, SecurityState};
+        use gndli_system::{
+            Chip, ChipConfig, ChipId, Machine, Peripheral, Pl011Uart, WorldRuntime,
+        };
         use std::sync::Arc;
         const UART_BASE: u64 = 0x0900_0000;
         const UART_IRQ: u32 = 33;

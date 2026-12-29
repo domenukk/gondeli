@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Interactive slice-by-slice full-system boot helpers (display, input, and serial streaming).
 
-use gndli_sys::{
+use gndli_system::{
     ChipId, DEFAULT_RAM_SIZE, Machine, SimpleFbConfig, SysExit, VirtioInput, aarch64_virt_map,
     arm_virt_map, attach_virtio_gpu, attach_virtio_input, cortex_m33_map, read_simplefb_rgba,
     riscv64_virt_map, x86_64_pc_map,

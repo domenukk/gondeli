@@ -7,7 +7,7 @@ Mechanizes invariants from:
 - `crates/gndli-jit/src/abi.rs` (`TLB_INVALID_TAG`)
 - `crates/gndli-core/src/types.rs` (`align_up`) and `bytes.rs` (`align_up_saturating`)
 - `crates/gndli-core/src/id.rs` (`AddrRange`)
-- `crates/gndli-sys/src/sys_sanitizers.rs` (`KasanShadowCheck`)
+- `crates/gndli-system/src/sys_sanitizers.rs` (`KasanShadowCheck`)
 -/
 
 namespace Gondeli.Memory

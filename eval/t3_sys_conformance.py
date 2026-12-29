@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""T3 system conformance, security-boundary, determinism, and latency runner for `gndli-sys`.
+"""T3 system conformance, security-boundary, determinism, and latency runner for `gndli-system`.
 
-Builds a standalone release harness against the local `gndli-sys` workspace crate covering:
+Builds a standalone release harness against the local `gndli-system` workspace crate covering:
   1. MMU & trust domains (`x86_paging`, `aarch64_vmsa`, `riscv_sv`+`Pmp`, `armv8m_sau`+`MPU`,
      `x86_smm`, `aarch64_el3`), including cross-world TLB isolation & Round 1 regressions.
   2. `SmmuV3` IOMMU rogue DMA, atomic page-straddle rejection, `TLBI_NH_ALL`, bounded `EventQueue`.
@@ -164,12 +164,12 @@ fn main() {
 
 RUST_MMU = r"""
 use std::collections::BTreeMap;
-use gndli_sys::mmu::aarch64_vmsa::{encode_tcr_el1, encode_vtcr_el2};
-use gndli_sys::mmu::armv8m_sau::{MPU_CTRL_ENABLE, MPU_CTRL_PRIVDEFENA, SAU_CTRL_ALLNS, SAU_CTRL_ENABLE};
-use gndli_sys::mmu::riscv_sv::{PMP_L, PMP_R, PMP_W, PMP_X};
-use gndli_sys::mmu::x86_paging::{CR0_WP, CR4_LA57, CR4_PAE, CR4_PGE, CR4_SMAP, CR4_SMEP, EFER_NXE, PTE_G, PTE_NX, PTE_P, PTE_PS, PTE_U, PTE_W};
-use gndli_sys::mmu::*;
-use gndli_sys::trust::{AccessKind as AK, SecurityState as SS};
+use gndli_system::mmu::aarch64_vmsa::{encode_tcr_el1, encode_vtcr_el2};
+use gndli_system::mmu::armv8m_sau::{MPU_CTRL_ENABLE, MPU_CTRL_PRIVDEFENA, SAU_CTRL_ALLNS, SAU_CTRL_ENABLE};
+use gndli_system::mmu::riscv_sv::{PMP_L, PMP_R, PMP_W, PMP_X};
+use gndli_system::mmu::x86_paging::{CR0_WP, CR4_LA57, CR4_PAE, CR4_PGE, CR4_SMAP, CR4_SMEP, EFER_NXE, PTE_G, PTE_NX, PTE_P, PTE_PS, PTE_U, PTE_W};
+use gndli_system::mmu::*;
+use gndli_system::trust::{AccessKind as AK, SecurityState as SS};
 use crate::Runner;
 use TranslationFaultKind as TFK;
 
@@ -428,8 +428,8 @@ use std::time::Instant;
 use gndli_core::Address;
 use gndli_emu::{Emulator, PagePerm};
 use gndli_sleigh::CompiledIsa;
-use gndli_sys::*;
-use gndli_sys::trust::{AccessKind as AK, SecurityState as SS};
+use gndli_system::*;
+use gndli_system::trust::{AccessKind as AK, SecurityState as SS};
 use crate::Runner;
 use crate::mmu::a64_map4k;
 
@@ -851,7 +851,7 @@ def validate_target_xml_python(xml_dir: Path) -> list[dict[str, object]]:
 
 def main(argv: list[str] | None = None) -> int:
     repo = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="T3 system conformance runner for gndli-sys.")
+    ap = argparse.ArgumentParser(description="T3 system conformance runner for gndli-system.")
     ap.add_argument("--sleigh-dir", type=Path, default=None, help="Path to SLEIGH Processors directory.")
     ap.add_argument("--isa-cache-dir", type=Path, default=None, help="Directory for cached .gndli-isa files.")
     ap.add_argument("--target-dir", type=Path, default=None, help="Cargo target directory.")
@@ -879,7 +879,7 @@ gndli-core = {{ path = "{(repo / 'crates/gndli-core').as_posix()}" }}
 gndli-sleigh = {{ path = "{(repo / 'crates/gndli-sleigh').as_posix()}" }}
 gndli-emu = {{ path = "{(repo / 'crates/gndli-emu').as_posix()}" }}
 gndli-jit = {{ path = "{(repo / 'crates/gndli-jit').as_posix()}" }}
-gndli-sys = {{ path = "{(repo / 'crates/gndli-sys').as_posix()}", features = ["gdb", "jit", "dynamic-plugins"] }}
+gndli-system = {{ path = "{(repo / 'crates/gndli-system').as_posix()}", features = ["gdb", "jit", "dynamic-plugins"] }}
 roxmltree = "0.21"
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"

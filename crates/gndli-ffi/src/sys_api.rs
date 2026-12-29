@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use gndli_agent::gndli_sleigh::ExecutionFidelity;
-use gndli_agent::gndli_sys::{BusError, BusTxn, Peripheral};
+use gndli_agent::gndli_system::{BusError, BusTxn, Peripheral};
 
 use crate::api::{map_handle_error, prepare_out_and_opt_cstr};
 use crate::emu::validate_mem_range;

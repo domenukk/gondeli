@@ -20,7 +20,7 @@ default = ["bundled-specs"]
 bundled-specs = ["dep:gndli-specs"]
 polyglot = ["gndli-loader/polyglot"]
 vcs-jj = ["dep:jj-lib", "dep:redb", "dep:toml", "dep:uuid"]
-dynamic-plugins = ["gndli-sys/dynamic-plugins"]
+dynamic-plugins = ["gndli-system/dynamic-plugins"]
 lua = ["dep:gndli-lua"]
 lua-jit = ["lua", "gndli-lua/jit"]
 
@@ -34,7 +34,7 @@ gndli-ir.workspace = true
 gndli-decomp.workspace = true
 gndli-emu.workspace = true
 gndli-jit = { workspace = true, features = ["cit-runtime", "cranelift"] }
-gndli-sys.workspace = true
+gndli-system.workspace = true
 gndli-query.workspace = true
 gndli-lua = { workspace = true, optional = true }
 serde.workspace = true

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use gndli_sys::{NetLinkProfile, WorldRunReport, WorldSpec, WorldStatus};
+use gndli_system::{NetLinkProfile, WorldRunReport, WorldSpec, WorldStatus};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::rpc_types::{AddrInput, U128Input};

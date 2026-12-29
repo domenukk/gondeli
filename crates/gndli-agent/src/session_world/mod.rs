@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gndli_sys::{
+use gndli_system::{
     ChipId, ChipSnapshot, ClusterSnapshot, MachineSnapshot, NetLinkProfile, NetPortId,
     WorldRuntime, WorldSnapshot, WorldSpec, WorldStatus,
 };

@@ -13,7 +13,7 @@ use gndli_core::{Address, ArchId};
 use gndli_emu::PagePerm;
 use gndli_jit::{JitExitReason, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC};
 use gndli_sleigh::{CompileConfig, CompiledIsa, LanguageRegistry};
-use gndli_sys::{ChipId, aarch64_virt_map, cortex_m33_map};
+use gndli_system::{ChipId, aarch64_virt_map, cortex_m33_map};
 use serde_json::{Value, json};
 
 use crate::abi;

@@ -62,7 +62,7 @@ pub const DIRECT_DEPS: &[&str] = &[
     gndli_sleigh::CRATE_NAME,
     gndli_emu::CRATE_NAME,
     gndli_jit::CRATE_NAME,
-    gndli_sys::CRATE_NAME,
+    gndli_system::CRATE_NAME,
 ];
 
 /// Return the crate package version string.

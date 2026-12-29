@@ -165,7 +165,7 @@ impl SysBoard {
         }
     }
 
-    /// Return the canonical board identifier expected by `gndli-agent` / `gndli-sys`.
+    /// Return the canonical board identifier expected by `gndli-agent` / `gndli-system`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

@@ -19,7 +19,7 @@ use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef, RegisterMap,
     SleighError, SpaceDef, UserOpId,
 };
-use gndli_sys::fuzz::InputTarget;
+use gndli_system::fuzz::InputTarget;
 
 use crate::cli::{parse_cli, resolve_processors_dir_from, validate_cli};
 

@@ -24,6 +24,6 @@ gndli-core.workspace = true
 gndli-emu.workspace = true
 gndli-jit = { workspace = true, default-features = false }
 gndli-sleigh.workspace = true
-gndli-sys = { workspace = true, default-features = false }
+gndli-system = { workspace = true, default-features = false }
 serde.workspace = true
 thiserror.workspace = true

@@ -12,14 +12,14 @@ use gndli_emu::LinuxUserEnv;
 use gndli_emu::PagePerm;
 use gndli_sleigh::Decoder;
 #[cfg(not(all(feature = "dynamic-plugins", not(target_family = "wasm"))))]
-use gndli_sys::GNDLI_PLUGIN_ABI_V1;
+use gndli_system::GNDLI_PLUGIN_ABI_V1;
 #[cfg(all(feature = "dynamic-plugins", not(target_family = "wasm")))]
-use gndli_sys::Peripheral;
-use gndli_sys::boot::load_aarch64_linux_smp;
+use gndli_system::Peripheral;
+use gndli_system::boot::load_aarch64_linux_smp;
 #[cfg(all(feature = "dynamic-plugins", not(target_family = "wasm")))]
-use gndli_sys::load_trusted_dynamic_plugin;
-use gndli_sys::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
-use gndli_sys::{
+use gndli_system::load_trusted_dynamic_plugin;
+use gndli_system::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
+use gndli_system::{
     Aarch64El3, ArmGenericTimer, Chip, ChipConfig, ChipId, DEFAULT_MAX_STREAM_ID, DEFAULT_RAM_SIZE,
     DEFAULT_SHARED_SRAM_SIZE, ExceptionLevel, GicV3, Machine, Nvic, PhysRange, Pl011Uart,
     RiscvClint, Sau, SecurityState, SharedSmmu, SharedSram, SmmuV3, Uart16550, WorldRuntime,
@@ -29,7 +29,7 @@ use gndli_sys::{
     riscv64_virt, riscv64_virt_map, x86_64_pc, x86_64_pc_map,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use gndli_sys::{GdbServer, GdbXmlMode, TcpGdbServer, gdb::MonitorHandler};
+use gndli_system::{GdbServer, GdbXmlMode, TcpGdbServer, gdb::MonitorHandler};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
@@ -449,10 +449,10 @@ pub(crate) fn validate_sys_boot_request(req: &SysBootRequest) -> Result<bool, Ag
     let has_kernel = req.kernel.as_deref().is_some_and(|b| !b.is_empty());
     let has_dtb = req.dtb.as_deref().is_some_and(|b| !b.is_empty());
     if let Some(n) = req.num_cpus {
-        if n == 0 || n > gndli_sys::boot::MAX_AARCH64_SMP_CPUS {
+        if n == 0 || n > gndli_system::boot::MAX_AARCH64_SMP_CPUS {
             return Err(AgentError::InvalidArgument(format!(
                 "num_cpus {n} out of range 1..={}",
-                gndli_sys::boot::MAX_AARCH64_SMP_CPUS
+                gndli_system::boot::MAX_AARCH64_SMP_CPUS
             )));
         }
         let is_a64 = matches!(

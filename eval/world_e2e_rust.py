@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use gndli_core::Address;
 use gndli_emu::{Emulator, EmulatorConfig, PagePerm, SharedRamRegion};
 use gndli_sleigh::{CompiledIsa, Decoder, LanguageRegistry};
-use gndli_sys::{
+use gndli_system::{
     AccessKind, AccessPerms, BusFirewall, BusTxn, Chip, ChipCluster, ChipConfig, ChipId, ClusterKind, FirewallAction,
     FirewallPolicy, FirewallRule, Machine, NetLinkProfile, NetPortId, NullModemEndpoint,
     NullModemLink, PeerFrame, RouterPort, SecurityState, SharedFabricFirewall, SharedIommu,
@@ -888,7 +888,7 @@ gndli-core = {{ path = "{(repo / 'crates/gndli-core').as_posix()}" }}
 gndli-sleigh = {{ path = "{(repo / 'crates/gndli-sleigh').as_posix()}" }}
 gndli-emu = {{ path = "{(repo / 'crates/gndli-emu').as_posix()}" }}
 gndli-jit = {{ path = "{(repo / 'crates/gndli-jit').as_posix()}", default-features = false, features = ["cit-runtime", "cranelift"] }}
-gndli-sys = {{ path = "{(repo / 'crates/gndli-sys').as_posix()}" }}
+gndli-system = {{ path = "{(repo / 'crates/gndli-system').as_posix()}" }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
 [patch.crates-io]

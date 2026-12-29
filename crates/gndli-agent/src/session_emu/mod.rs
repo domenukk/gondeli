@@ -840,15 +840,17 @@ fn default_virtio_gpu_base(board: &str) -> u64 {
     }
 }
 
-/// Read the latest [`gndli_sys::VirtioGpu`] framebuffer attached to `chip_id` of `machine`, if any.
+/// Read the latest [`gndli_system::VirtioGpu`] framebuffer attached to `chip_id` of `machine`, if any.
 pub(crate) fn read_chip_virtio_gpu(
-    machine: &gndli_sys::Machine,
-    chip_id: gndli_sys::ChipId,
+    machine: &gndli_system::Machine,
+    chip_id: gndli_system::ChipId,
 ) -> Option<GpuFrame> {
     let chip = machine.chip(chip_id)?;
     for mapping in chip.bus().mappings_info() {
-        if let Some(mmio) = chip.bus().device_as::<gndli_sys::VirtioMmio>(mapping.base)
-            && let Some(gpu) = mmio.device_as::<gndli_sys::VirtioGpu>()
+        if let Some(mmio) = chip
+            .bus()
+            .device_as::<gndli_system::VirtioMmio>(mapping.base)
+            && let Some(gpu) = mmio.device_as::<gndli_system::VirtioGpu>()
         {
             return Some(GpuFrame {
                 width: gpu.width(),
@@ -860,16 +862,18 @@ pub(crate) fn read_chip_virtio_gpu(
     None
 }
 
-/// Read the latest [`gndli_sys::VirtioGpu`] framebuffer attached to `ChipId(0)` of `machine`, if any.
-pub(crate) fn read_machine_virtio_gpu(machine: &gndli_sys::Machine) -> Option<GpuFrame> {
-    read_chip_virtio_gpu(machine, gndli_sys::ChipId(0))
+/// Read the latest [`gndli_system::VirtioGpu`] framebuffer attached to `ChipId(0)` of `machine`, if any.
+pub(crate) fn read_machine_virtio_gpu(machine: &gndli_system::Machine) -> Option<GpuFrame> {
+    read_chip_virtio_gpu(machine, gndli_system::ChipId(0))
 }
 
-pub(crate) fn read_machine_virtio_gpu_flush_count(machine: &gndli_sys::Machine) -> Option<u64> {
-    let chip = machine.chip(gndli_sys::ChipId(0))?;
+pub(crate) fn read_machine_virtio_gpu_flush_count(machine: &gndli_system::Machine) -> Option<u64> {
+    let chip = machine.chip(gndli_system::ChipId(0))?;
     for mapping in chip.bus().mappings_info() {
-        if let Some(mmio) = chip.bus().device_as::<gndli_sys::VirtioMmio>(mapping.base)
-            && let Some(gpu) = mmio.device_as::<gndli_sys::VirtioGpu>()
+        if let Some(mmio) = chip
+            .bus()
+            .device_as::<gndli_system::VirtioMmio>(mapping.base)
+            && let Some(gpu) = mmio.device_as::<gndli_system::VirtioGpu>()
         {
             return Some(gpu.flush_count());
         }
@@ -882,9 +886,9 @@ pub(crate) fn finalize_sys_boot(
     inner: &mut SessionInner,
     board: String,
     use_jit: bool,
-    machine: gndli_sys::Machine,
+    machine: gndli_system::Machine,
     plugins_loaded: Vec<String>,
-    report: &gndli_sys::RunReport,
+    report: &gndli_system::RunReport,
 ) -> SysBootSummary {
     let (uart, coproc_uart) = collect_board_uart(&machine, &board);
 
@@ -959,9 +963,9 @@ where
         let base = spec
             .mmio_base
             .unwrap_or_else(|| default_virtio_gpu_base(&req.board));
-        gndli_sys::attach_virtio_gpu(
+        gndli_system::attach_virtio_gpu(
             &mut machine,
-            gndli_sys::ChipId(0),
+            gndli_system::ChipId(0),
             base,
             slots.gpu_irq,
             spec.width.max(1),
@@ -981,7 +985,7 @@ where
         let mut executed = 0u64;
         let mut last_rep = machine.run_quanta(1)?;
         executed = executed.saturating_add(last_rep.quanta_executed.max(1));
-        let mut check_flush = |m: &gndli_sys::Machine, last: &mut u64| {
+        let mut check_flush = |m: &gndli_system::Machine, last: &mut u64| {
             if let Some(fc) = read_machine_virtio_gpu_flush_count(m)
                 && fc > *last
                 && let Some(frame) = read_machine_virtio_gpu(m)
@@ -991,7 +995,7 @@ where
             }
         };
         check_flush(&machine, &mut last_flush);
-        while executed < quanta && matches!(last_rep.exit, gndli_sys::SysExit::QuantumLimit) {
+        while executed < quanta && matches!(last_rep.exit, gndli_system::SysExit::QuantumLimit) {
             let step = machine.run_quanta(1)?;
             executed = executed.saturating_add(step.quanta_executed.max(1));
             for (cid, &n) in &step.chip_insns {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gndli_core::{Address, ArchId};
 use gndli_sleigh::{CompiledIsa, Decoder};
-use gndli_sys::{
+use gndli_system::{
     ChipId, ChipSnapshot, ClusterSnapshot, Machine, MachineSnapshot, NetPortId, SysError,
     VirtioGpu, VirtioMmio, WorldExit, WorldRuntime, WorldSnapshot, WorldSpec,
 };

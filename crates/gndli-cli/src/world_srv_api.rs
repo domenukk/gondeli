@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use gndli_agent::gndli_sys::{
+use gndli_agent::gndli_system::{
     ChipId, NetLinkProfile, NetPortId, SysError, WorldRuntime, WorldSnapshot,
 };
 use gndli_agent::session_world::{

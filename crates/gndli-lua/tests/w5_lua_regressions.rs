@@ -18,7 +18,7 @@ use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, ExecutionFidelity, IsaInfo, PcodeInst, PcodeOp,
     RegisterDef, RegisterMap, SleighError, SpaceDef, UserOpId,
 };
-use gndli_sys::{Chip, ChipConfig, ChipId, SecurityState, SysExit};
+use gndli_system::{Chip, ChipConfig, ChipId, SecurityState, SysExit};
 
 const RAM: AddressSpaceId = AddressSpaceId(0);
 const CONST: AddressSpaceId = AddressSpaceId(1);

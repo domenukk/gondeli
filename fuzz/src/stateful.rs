@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 use gndli_core::{FastMap, new_fast_map};
 use gndli_emu::{EmuExit, EmuSnapshot, Emulator};
-use gndli_sys::fuzz::FuzzOutcome;
+use gndli_system::fuzz::FuzzOutcome;
 use libafl::inputs::{BytesInput, HasTargetBytes, Keyed, ListInput, MultipartInput};
 use serde::{Deserialize, Serialize};
 
@@ -395,7 +395,7 @@ fn chain_message_hash(prev: &[u8; 32], channel: &ChannelId, payload: &[u8]) -> [
     *hasher.finalize().as_bytes()
 }
 
-/// Map `gndli_emu::EmuExit` onto `gndli_sys::fuzz::FuzzOutcome`.
+/// Map `gndli_emu::EmuExit` onto `gndli_system::fuzz::FuzzOutcome`.
 #[must_use]
 pub fn classify_emu_exit(exit: EmuExit) -> FuzzOutcome {
     match exit {

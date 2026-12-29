@@ -12,7 +12,7 @@ The workspace is split into 17 focused crates so you can embed just the pieces y
   Analysis &     gndli-query (GNDQL, SAT, CPG)   gndli-lua (Lua 5.4 hooks & peripherals)
   Scripting               /              \             |
   Static         gndli-decomp             \            v
-  Pipeline       gndli-ir                  +---->  gndli-sys  (boards, MMU/IOMMU, GDB, worlds)
+  Pipeline       gndli-ir                  +---->  gndli-system  (boards, MMU/IOMMU, GDB, worlds)
                     \                     /        gndli-jit  (W^X cit + Cranelift + Wasm JIT)
                      \                   /         gndli-emu  (interpreter, SoftMMU, TTD, Linux)
                       v                 v             /
@@ -22,7 +22,7 @@ The workspace is split into 17 focused crates so you can embed just the pieces y
                      gndli-core     (#![no_std] + alloc ProgramDb, types, symbols, patterns)
 ```
 
-Static decompilation (`gndli-ir`, `gndli-decomp`) and dynamic emulation (`gndli-emu`, `gndli-jit`, `gndli-sys`) do not depend on each other directly. Instead, both read from the shared SLEIGH/P-Code frontend and exchange discovered facts (indirect call targets, stack heights, symbols, memory maps) through transactional `ProgramDb` snapshots in `gndli-core`.
+Static decompilation (`gndli-ir`, `gndli-decomp`) and dynamic emulation (`gndli-emu`, `gndli-jit`, `gndli-system`) do not depend on each other directly. Instead, both read from the shared SLEIGH/P-Code frontend and exchange discovered facts (indirect call targets, stack heights, symbols, memory maps) through transactional `ProgramDb` snapshots in `gndli-core`.
 
 ## Memory Safety & W^X JIT Isolation
 
@@ -34,7 +34,7 @@ The remaining 5 crates isolate `unsafe` to narrow OS and FFI boundaries:
 - **`gndli-ffi`:** the C11 `extern "C"` ABI boundary (`gondeli.h`), catching panics and exposing opaque generational handles rather than raw pointers.
 - **`gndli-sandbox-launch`:** OS sandbox syscalls (Linux Landlock/`seccomp-BPF`, macOS Seatbelt, Windows AppContainer/Job Objects, FreeBSD Capsicum, OpenBSD `pledge`/`unveil`).
 - **`gndli-web`:** the WebAssembly linear-memory ABI shim (`abi.rs` only).
-- **`gndli-sys`:** optional native `cdylib` peripheral loading (`plugin.rs` only, when built with `--features dynamic-plugins`).
+- **`gndli-system`:** optional native `cdylib` peripheral loading (`plugin.rs` only, when built with `--features dynamic-plugins`).
 
 ## Equivalence Verification (`gndli verify`)
 

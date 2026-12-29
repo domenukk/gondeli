@@ -31,7 +31,7 @@ pub const DEFAULT_TLB_ENTRIES: usize = 512;
 /// barriers, hints, and `DC_ZVA`.
 ///
 /// Callers that install a custom `UserOpHandler` directly via `Emulator::set_user_op_handler`
-/// (beyond `DefaultUserOpHandler` and `gndli_sys`'s `SysUserOpHandler`) MUST set
+/// (beyond `DefaultUserOpHandler` and `gndli_system`'s `SysUserOpHandler`) MUST set
 /// `INTERCEPT_CALLOTHER` via `JitEngine::set_intercept_mask` so custom userop callbacks are never
 /// bypassed, and call `JitEngine::bump_callother_epoch` when replacing a handler so cached block
 /// keys stay isolated. Clearing `INTERCEPT_CALLOTHER` restores inline lowering for newly compiled

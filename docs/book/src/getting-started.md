@@ -46,7 +46,7 @@ Common command links:
 | `gndli-asm` | `gndli asm` |
 | `gndli-decompile` | `gndli decompile` |
 | `gndli-run` | `gndli run` |
-| `gndli-emu` / `gndli-sys` / `gndli-world` | `gndli emu` / `gndli sys` / `gndli world` |
+| `gndli-emu` / `gndli-system` / `gndli-world` | `gndli emu` / `gndli sys` / `gndli world` |
 | `gndli-mcp` | `gndli serve mcp` |
 
 ## Adding All 137+ Ghidra Processor Specs

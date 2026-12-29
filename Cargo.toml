@@ -15,7 +15,7 @@ members = [
     # Layer 3 — Execution, JIT & System Emulation
     "crates/gndli-emu",
     "crates/gndli-jit",
-    "crates/gndli-sys",
+    "crates/gndli-system",
     # Layer 4 — Query & Verification
     "crates/gndli-query",
     "crates/gndli-lua",
@@ -47,7 +47,7 @@ gndli-ir = { path = "crates/gndli-ir", version = "0.1.0-dev" }
 gndli-decomp = { path = "crates/gndli-decomp", version = "0.1.0-dev" }
 gndli-emu = { path = "crates/gndli-emu", version = "0.1.0-dev" }
 gndli-jit = { path = "crates/gndli-jit", version = "0.1.0-dev", default-features = false }
-gndli-sys = { path = "crates/gndli-sys", version = "0.1.0-dev" }
+gndli-system = { path = "crates/gndli-system", version = "0.1.0-dev" }
 gndli-query = { path = "crates/gndli-query", version = "0.1.0-dev" }
 gndli-lua = { path = "crates/gndli-lua", version = "0.1.0-dev", default-features = false }
 gndli-agent = { path = "crates/gndli-agent", version = "0.1.0-dev" }

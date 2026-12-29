@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gndli_agent::gndli_sleigh::Decoder;
-use gndli_agent::gndli_sys::{
+use gndli_agent::gndli_system::{
     ChipId, ChipSnapshot, ClusterSnapshot, DEFAULT_QUANTUM_PS, MachineSnapshot, NetLinkProfile,
     NetPortId, SysError, WorldExit, WorldRunReport, WorldRuntime, WorldSnapshot, WorldSpec,
     WorldTtdSession,

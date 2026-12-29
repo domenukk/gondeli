@@ -58,7 +58,7 @@ pub const DIRECT_DEPS: &[&str] = &[
     gndli_decomp::CRATE_NAME,
     gndli_emu::CRATE_NAME,
     gndli_jit::CRATE_NAME,
-    gndli_sys::CRATE_NAME,
+    gndli_system::CRATE_NAME,
     gndli_query::CRATE_NAME,
 ];
 

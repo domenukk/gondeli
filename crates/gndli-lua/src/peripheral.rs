@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Custom MMIO peripheral ([`LuaPeripheral`]) implementing `gndli_sys::Peripheral` in Lua 5.4.
+//! Custom MMIO peripheral ([`LuaPeripheral`]) implementing `gndli_system::Peripheral` in Lua 5.4.
 
 use core::any::Any;
 use core::fmt;
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use cit_lua::{LuaBytes, LuaMultiValue, LuaValue};
 use gndli_sleigh::ExecutionFidelity;
-use gndli_sys::{BusError, BusTxn, Peripheral};
+use gndli_system::{BusError, BusTxn, Peripheral};
 
 use crate::runtime::{
     LuaConfig, LuaEngine, LuaError, MAX_STRING_BYTES_CAP, lua_int_to_u64, u64_to_lua_int,

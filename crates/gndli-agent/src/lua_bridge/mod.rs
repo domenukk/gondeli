@@ -27,7 +27,7 @@ pub use gndli_lua::{
     LuaTelemetry, LuaUserOpHandler, LuaValue, MAX_TRANSFORM_BYTES, apply_chain,
     configure_jit_for_lua_userops,
 };
-use gndli_sys::Peripheral;
+use gndli_system::Peripheral;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, SANDBOX_VIOLATION_PREFIX};

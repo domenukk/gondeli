@@ -16,7 +16,7 @@ use gndli_core::{ArchId, Endianness};
 #[cfg(not(target_arch = "wasm32"))]
 use gndli_sleigh::LanguageRegistry;
 use gndli_sleigh::{CompiledIsa, Decoder};
-use gndli_sys::{ChipId, Machine, SysError, WorldRuntime, WorldSpec};
+use gndli_system::{ChipId, Machine, SysError, WorldRuntime, WorldSpec};
 
 use super::MAX_WORLD_SPEC_BYTES;
 use crate::codec::infer_language_id;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gndli_emu::DefaultUserOpHandler;
 use gndli_jit::{JitConfig, JitEngine};
 use gndli_lua::{LuaErrorSlot, install_lua_userop_overlay};
-use gndli_sys::ChipId;
+use gndli_system::ChipId;
 
 use crate::codec::format_hex_addr;
 use crate::error::AgentError;

@@ -188,7 +188,7 @@ mod lua_enabled {
         ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef, RegisterMap,
         SleighError, SpaceDef, UserOpId,
     };
-    use gndli_agent::gndli_sys::{AccessKind, BusTxn, ChipId, Peripheral, SecurityState};
+    use gndli_agent::gndli_system::{AccessKind, BusTxn, ChipId, Peripheral, SecurityState};
     #[cfg(not(feature = "lua-jit"))]
     use gndli_agent::lua_bridge::ExecutionMode;
     use gndli_agent::lua_bridge::{

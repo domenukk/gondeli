@@ -1,6 +1,6 @@
 # Dynamic Emulation, Multi-Tier JIT, and Full-System Rehosting Audit
 
-- **Scope:** Wave 0 technical audit and Wave 3 integration blueprint for `gndli-emu`, `gndli-jit`, and `gndli-sys`.
+- **Scope:** Wave 0 technical audit and Wave 3 integration blueprint for `gndli-emu`, `gndli-jit`, and `gndli-system`.
 - **License Policy:** Gondeli is dual-licensed `MIT OR Apache-2.0`. All findings on copyleft projects (`QEMU`, `Unicorn`, `Qiling`, `PANDA`) are strictly conceptual / black-box; zero source code is copied or linked.
 - **Related Docs:** [CONTRACT_W1.md](../CONTRACT_W1.md), [HILLCLIMB.md](../HILLCLIMB.md), [qemu_tcg_vs_sleigh.md](../audit/qemu_tcg_vs_sleigh.md), [0001_architecture_and_learnings.md](../adr/0001_architecture_and_learnings.md).
 
@@ -12,7 +12,7 @@ Gondeli's dynamic stack (Layer 3) separates **semantic truth**, **code generatio
 
 1. **`gndli-emu`** runs the Tier-0 P-Code oracle interpreter directly over `gndli-sleigh::PcodeInst`, owns the split-TLB byte-permissioned SoftMMU, `< 1 ms` copy-on-write (CoW) snapshots, deterministic time-travel debugging (TTD), and inline sanitizers.
 2. **`gndli-jit`** uses **`domenukk/cit`** (`0.1.0`, `MIT OR Apache-2.0`) as the **sole** executable-memory, live-patching, PC-map, QSBR, forward-edge CFI, and dynamic Wasm JIT runtime. Tier-1 uses hermetic copy-and-patch stencils (modeled on `cit-js`), Tier-2 uses `cranelift-codegen` + `cranelift-frontend` + `cranelift-native` (`0.138`, **never** `cranelift-jit`) emitting raw bytes directly into `cit::JitPageArena`, and `wasm32` uses `cit::wasm::WasmJitModuleBuilder`.
-3. **`gndli-sys`** provides Renode-inspired deterministic multi-chip virtual time, bus routing, MMU/IOMMU/SMMUv3 translation, security/trust domains, honest `ExecutionFidelity` accounting, a `#[repr(C)]` `cdylib` plugin ABI, GDB RSP with reverse execution, and an optional `LibAFL` (`0.16.1`, `MIT OR Apache-2.0`) fuzzing bridge.
+3. **`gndli-system`** provides Renode-inspired deterministic multi-chip virtual time, bus routing, MMU/IOMMU/SMMUv3 translation, security/trust domains, honest `ExecutionFidelity` accounting, a `#[repr(C)]` `cdylib` plugin ABI, GDB RSP with reverse execution, and an optional `LibAFL` (`0.16.1`, `MIT OR Apache-2.0`) fuzzing bridge.
 
 ---
 
@@ -120,7 +120,7 @@ Gondeli's dynamic stack (Layer 3) separates **semantic truth**, **code generatio
 | **PANDA** | GPL-2.0 (QEMU-derived) | Black-box / paper-level only | Whole-system record/replay (RRv2), `savevm` checkpoints, dynamic taint & plugin callbacks | Copyleft, heavy `savevm` snapshots, tied to QEMU internals | Event-log + sparse checkpoint TTD model for full-system replay |
 | **`rr`** | MIT | Permissive; reference only (C++, Linux) | Fast `reverse-continue`/`reverse-step` via syscall/schedule log + instruction-tick counter + checkpoints | Linux user-space only; relies on host HW PMCs | `(icount)` cursor + checkpoint-and-replay reverse stepping & watchpoints |
 | **Unicorn** | GPL-2.0 (QEMU-derived; LGPL headers) | Black-box / reference only | Simple embeddable CPU API, `UC_HOOK_*`, context save/restore | Copyleft; `UC_HOOK_CODE`/`BLOCK` breaks TB chains and incurs heavy callback overhead; no full system | Zero-overhead patchable hooks (`cit`) + P-Code injection instead of per-insn callbacks |
-| **Qiling** | GPL-2.0 (Unicorn-based) | Black-box / reference only | OS-level syscall/FS emulation and quick scriptable hooks | Copyleft; Python overhead; weak determinism | Clean separation of OS/ABI shim (in `gndli-sys`) from CPU core |
+| **Qiling** | GPL-2.0 (Unicorn-based) | Black-box / reference only | OS-level syscall/FS emulation and quick scriptable hooks | Copyleft; Python overhead; weak determinism | Clean separation of OS/ABI shim (in `gndli-system`) from CPU core |
 | **LibAFL** | `MIT OR Apache-2.0` (`0.16.1`, commit `64eb0ca`, MSRV `1.93.1`) | Permissive; optional dep (`libafl`, `libafl_bolts` only) | Modular `Executor` / `HasObservers` / `MapObserver` / `CmpLogObserver` / `Feedback` / `EmulatorDriver` | `libafl_qemu`/`libafl_unicorn` pull in GPL-2.0 targets (must NOT be enabled) | Direct Rust `Executor` + `MapObserver` + `CmpLogObserver` bridge driving `gndli-emu`/`gndli-jit` |
 
 ---
@@ -200,7 +200,7 @@ Gondeli's dynamic stack (Layer 3) separates **semantic truth**, **code generatio
   - Uses explicit inline SoftMMU TLB checks (no `SIGSEGV` recovery on `wasm32`) and `V128_BSWAP*` / `emit_v128_swizzle_mask` for big-endian guest SIMD lanes.
   - Compiles via `JS_HOST_BRIDGE_ESM` (`createCitWasmBridge()`) in browsers/Node/Deno/Bun or a custom `WasmHostCompiler` for Wasmtime; if `!is_wasm_jit_available()`, executes on `gndli-emu` Tier-0.
 
-### 5.3 `gndli-sys` (Layer 3) — Multi-Chip Fabric, MMU/IOMMU, Trust, Plugins, GDB, LibAFL
+### 5.3 `gndli-system` (Layer 3) — Multi-Chip Fabric, MMU/IOMMU, Trust, Plugins, GDB, LibAFL
 
 - **Deterministic Multi-Chip Virtual Time (Renode-inspired):**
   - `VirtualTimeDomain` tracks `SimTime(u128)` in picoseconds and advances in discrete `Quantum` increments (default `10_000 ns` = `10 us`, or explicit instruction budget per chip clock frequency).

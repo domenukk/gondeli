@@ -133,7 +133,7 @@ pub use gndli_query::{
 pub use gndli_sleigh;
 pub use gndli_sleigh::SpecModel;
 /// Re-exported Layer 3 full-system emulation crate (for `gndli-ffi` / thin consumers).
-pub use gndli_sys;
+pub use gndli_system;
 pub use ground::{
     DEFAULT_FINDING_JACCARD_THRESHOLD, FindingDedupReport, deduplicate_findings, finding_tokens,
     ground_finding_identifiers, jaccard_similarity,
@@ -289,7 +289,7 @@ pub const DIRECT_DEPS: &[&str] = &[
     gndli_decomp::CRATE_NAME,
     gndli_emu::CRATE_NAME,
     gndli_jit::CRATE_NAME,
-    gndli_sys::CRATE_NAME,
+    gndli_system::CRATE_NAME,
     gndli_query::CRATE_NAME,
 ];
 
@@ -317,7 +317,7 @@ mod tests {
         assert!(!gndli_decomp::CRATE_NAME.is_empty());
         assert!(!gndli_emu::CRATE_NAME.is_empty());
         assert!(!gndli_jit::CRATE_NAME.is_empty());
-        assert!(!gndli_sys::CRATE_NAME.is_empty());
+        assert!(!gndli_system::CRATE_NAME.is_empty());
         assert!(!gndli_query::CRATE_NAME.is_empty());
     }
 }

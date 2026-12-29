@@ -1,6 +1,6 @@
 //! Strongly-typed DTO structs for [`crate::session_world`].
 
-use gndli_sys::{RunReport, SysExit, WorldRunReport, WorldStatus};
+use gndli_system::{RunReport, SysExit, WorldRunReport, WorldStatus};
 use serde::{Deserialize, Serialize};
 
 /// Machine snapshot bookmark entry inside [`WorldBookmarksListDto`].

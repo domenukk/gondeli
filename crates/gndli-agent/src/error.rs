@@ -135,9 +135,9 @@ pub enum AgentError {
     #[error("emu error: {0}")]
     Emu(#[from] gndli_emu::EmuError),
 
-    /// Underlying `gndli-sys` error.
+    /// Underlying `gndli-system` error.
     #[error("sys error: {0}")]
-    Sys(#[from] gndli_sys::SysError),
+    Sys(#[from] gndli_system::SysError),
 
     /// Underlying `gndli-query` error.
     #[error("query error: {0}")]
@@ -179,7 +179,7 @@ impl AgentError {
             Self::Ir(_) => "ir_error",
             Self::Decomp(_) => "decomp_error",
             Self::Emu(_) => "emu_error",
-            Self::Sys(gndli_sys::SysError::Jit(_)) => "jit_error",
+            Self::Sys(gndli_system::SysError::Jit(_)) => "jit_error",
             Self::Sys(_) => "sys_error",
             Self::Query(_) => "query_error",
         }
@@ -398,7 +398,7 @@ impl AgentError {
             Self::Emu(_) => {
                 "Verify the entry address, mapped segments, stack/register setup, and `max_insns` bound for emulation."
             }
-            Self::Sys(gndli_sys::SysError::Jit(_)) => {
+            Self::Sys(gndli_system::SysError::Jit(_)) => {
                 "Retry with `use_jit: false` to run on the deterministic Tier-0 interpreter, or check `--secure`."
             }
             Self::Sys(_) => {
@@ -432,6 +432,6 @@ const fn is_sandbox_violation_bytes(a: &[u8]) -> bool {
 
 impl From<gndli_jit::JitError> for AgentError {
     fn from(err: gndli_jit::JitError) -> Self {
-        Self::Sys(gndli_sys::SysError::Jit(err))
+        Self::Sys(gndli_system::SysError::Jit(err))
     }
 }

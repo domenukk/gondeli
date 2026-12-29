@@ -15,7 +15,7 @@ use gndli_agent::gndli_decomp::synth_dwarf::{
     SynthArch, SynthElfType, SynthEndian, SynthFuncRange, SynthTarget,
 };
 use gndli_agent::gndli_sleigh::Decoder;
-use gndli_agent::gndli_sys::gdb::MonitorHandler;
+use gndli_agent::gndli_system::gdb::MonitorHandler;
 use gndli_agent::{DecompilePolicy, ProjectSession, SandboxMode};
 use gndli_core::{Address, ArchId, Endianness, FuncId, Perms};
 
@@ -286,7 +286,7 @@ pub(crate) struct BoardDefaultLoad {
 /// Primary CPU architecture and default RAM load address for a [`SysBoard`] preset (used to
 /// populate a [`ProjectSession`] when `gndli sys` serves `--gdb` or emits `--gdb-source`).
 pub(crate) const fn sys_board_default_load(board: SysBoard) -> BoardDefaultLoad {
-    use gndli_agent::gndli_sys::{
+    use gndli_agent::gndli_system::{
         aarch64_virt_map, arm_virt_map, cortex_m33_map, riscv64_virt_map, x86_64_pc_map,
     };
     let (arch, base) = match board {

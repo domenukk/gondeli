@@ -64,7 +64,7 @@ use std::time::Instant;
 use gndli_core::Address;
 use gndli_emu::{FilterSpan, PagePerm, SanitizerFastFilter, SharedRamRegion};
 use gndli_sleigh::{CompiledIsa, Decoder, LanguageRegistry};
-use gndli_sys::{
+use gndli_system::{
     Chip, ChipConfig, ChipId, Machine, NetPortId, ParallelMttcg, SimTime, VcpuState,
     VirtualNetSwitch, WorldRuntime, WorldSharedRamLink, WorldSnapshot, riscv64_virt_map,
     riscv64_virt_with_ram,
@@ -845,7 +845,7 @@ gndli-core = {{ path = "{(repo / 'crates/gndli-core').as_posix()}" }}
 gndli-sleigh = {{ path = "{(repo / 'crates/gndli-sleigh').as_posix()}" }}
 gndli-emu = {{ path = "{(repo / 'crates/gndli-emu').as_posix()}" }}
 gndli-jit = {{ path = "{(repo / 'crates/gndli-jit').as_posix()}", default-features = false, features = ["cit-runtime", "cranelift"] }}
-gndli-sys = {{ path = "{(repo / 'crates/gndli-sys').as_posix()}" }}
+gndli-system = {{ path = "{(repo / 'crates/gndli-system').as_posix()}" }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
 [patch.crates-io]

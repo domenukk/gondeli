@@ -213,7 +213,7 @@ pub enum ExecutionFidelity {
 }
 ```
 
-- Every `CALLOTHER` userop, privileged sysreg/CSR, trap, and cache/barrier instruction used by `gndli-emu` / `gndli-sys` MUST be declared in a `SystemOverlaySpec` entry with an explicit `ExecutionFidelity` tag. Unregistered `CALLOTHER` ops default to `ExecutionFidelity::Unmodeled` (never silently ignored).
+- Every `CALLOTHER` userop, privileged sysreg/CSR, trap, and cache/barrier instruction used by `gndli-emu` / `gndli-system` MUST be declared in a `SystemOverlaySpec` entry with an explicit `ExecutionFidelity` tag. Unregistered `CALLOTHER` ops default to `ExecutionFidelity::Unmodeled` (never silently ignored).
 
 ---
 

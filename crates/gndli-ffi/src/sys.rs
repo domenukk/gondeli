@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gndli_agent::gndli_sleigh::{CompiledIsa, Decoder};
-use gndli_agent::gndli_sys::boot::{MAX_AARCH64_SMP_CPUS, load_aarch64_linux_smp};
-use gndli_agent::gndli_sys::{
+use gndli_agent::gndli_system::boot::{MAX_AARCH64_SMP_CPUS, load_aarch64_linux_smp};
+use gndli_agent::gndli_system::{
     Chip, ChipConfig, ChipId, CoreResetOptions, DEFAULT_QUANTUM_PS, DEFAULT_RAM_SIZE,
     KmemleakTracker, MAX_KMEMLEAK_ALLOCS, Machine, MachineSnapshot, MachineTtdSession, Peripheral,
     PhysRange, RegInit, RunReport, SecurityState, SimTime, SysError, SysExit, aarch64_virt,
@@ -532,7 +532,7 @@ impl FfiMachine {
         })
     }
 
-    /// Collect structured [`gndli_agent::gndli_sys::CoreIntrospection`] for `chip_id`.
+    /// Collect structured [`gndli_agent::gndli_system::CoreIntrospection`] for `chip_id`.
     pub(crate) fn chip_introspect_json(
         &self,
         chip_id: u32,

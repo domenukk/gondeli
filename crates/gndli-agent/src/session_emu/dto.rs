@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use gndli_core::ArchId;
-use gndli_sys::{FidelityHit, StubOverride};
+use gndli_system::{FidelityHit, StubOverride};
 use serde::{Deserialize, Serialize};
 // HYGIENE: compat wrapper removed in w13-mcp-typed
 use serde_json::Value;
@@ -311,7 +311,7 @@ const fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Request parameters for attaching a [`gndli_sys::VirtioGpu`] display to a `sys_boot` board.
+/// Request parameters for attaching a [`gndli_system::VirtioGpu`] display to a `sys_boot` board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SysGpuSpec {
     /// Scanout width in pixels.
@@ -323,7 +323,7 @@ pub struct SysGpuSpec {
     pub mmio_base: Option<u64>,
 }
 
-/// Snapshot of a flushed [`gndli_sys::VirtioGpu`] RGBA8888 scanout framebuffer.
+/// Snapshot of a flushed [`gndli_system::VirtioGpu`] RGBA8888 scanout framebuffer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuFrame {
     /// Scanout width in pixels.

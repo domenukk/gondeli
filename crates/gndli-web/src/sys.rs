@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gndli_core::Address;
 use gndli_emu::PAGE_MASK;
 use gndli_sleigh::Decoder;
-use gndli_sys::{
+use gndli_system::{
     BoardFdtExtras, ChipId, EventKind, Machine, PhysRange, PrivGuard, SbiConsoleLog,
     SimpleFbConfig, SimpleFbFormat, SysExit, VirtioGpu, VirtioInput, VirtioMmio, VirtualTimeDomain,
     aarch64_virt_with_ram, arm_virt_with_ram, attach_virtio_gpu, attach_virtio_input,
@@ -705,7 +705,7 @@ impl Workbench {
                 // Drive the single-chip quantum loop directly via public helpers to avoid
                 // `Machine::run_quanta`'s full-RAM BLAKE3 `state_digest` on every interactive slice.
                 if let Some(reason) = machine.poison_reason() {
-                    return Err(WebError::Sys(gndli_sys::SysError::Poisoned(
+                    return Err(WebError::Sys(gndli_system::SysError::Poisoned(
                         reason.to_string(),
                     )));
                 }
@@ -730,7 +730,7 @@ impl Workbench {
                     if let Some(chip) = machine.chip_mut(ChipId(0)) {
                         chip.bus_mut()
                             .tick_all(now)
-                            .map_err(gndli_sys::SysError::Bus)?;
+                            .map_err(gndli_system::SysError::Bus)?;
                     }
                     if machine.is_halted() {
                         last_exit = "halted".to_string();

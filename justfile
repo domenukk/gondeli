@@ -13,8 +13,8 @@ default:
 # Fast type-check across the workspace, optional features, and C11 FFI header.
 check:
     cargo check --workspace --all-targets
-    cargo check -p gndli-sys --all-features --all-targets
-    cargo check -p gndli-sys -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets
+    cargo check -p gndli-system --all-features --all-targets
+    cargo check -p gndli-system -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets
     cargo check -p gndli-agent -p gndli-cli --features lua-jit --all-targets
     cc -std=c11 -Werror -pedantic -Wall -Wextra -fsyntax-only -x c crates/gndli-ffi/include/gondeli.h
 
@@ -24,13 +24,13 @@ clippy:
     cargo clippy --workspace --lib --bins -- -D clippy::print_stderr -D warnings
     cargo clippy -p gndli-loader --all-features --all-targets -- -D warnings
     cargo clippy -p gndli-jit --no-default-features --features cit-runtime --all-targets -- -D warnings
-    cargo clippy -p gndli-sys --all-features --all-targets -- -D warnings
+    cargo clippy -p gndli-system --all-features --all-targets -- -D warnings
     cargo clippy -p gndli-lua --no-default-features --all-targets -- -D warnings
     cargo clippy -p gndli-agent --features vcs-jj,lua,polyglot --all-targets -- -D warnings
     cargo clippy -p gndli-agent -p gndli-cli --features lua --all-targets -- -D warnings
     cargo clippy -p gndli-agent -p gndli-cli --features lua-jit --all-targets -- -D warnings
     cargo clippy -p gndli-cli --features pdb --lib --bins -- -D warnings
-    cargo clippy -p gndli-sys -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets -- -D warnings
+    cargo clippy -p gndli-system -p gndli-agent -p gndli-cli --features dynamic-plugins --all-targets -- -D warnings
 
 # Build workspace API documentation with `-D warnings`.
 doc:
@@ -54,7 +54,7 @@ test-sleigh:
 # Verify wasm32 / wasip1 / wasip2 / thumbv7em portability and `gndli-core` no_std + alloc.
 wasm:
     cargo check {{wasm_crates}} --target wasm32-unknown-unknown
-    cargo check -p gndli-sys --no-default-features --target wasm32-unknown-unknown
+    cargo check -p gndli-system --no-default-features --target wasm32-unknown-unknown
     cargo check -p gndli-jit --no-default-features --features cit-runtime --target wasm32-unknown-unknown
     cargo check -p gndli-lua --target wasm32-unknown-unknown
     cargo check -p gndli-lua --no-default-features --target wasm32-unknown-unknown

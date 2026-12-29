@@ -843,7 +843,7 @@ fn assert_gdfb_dims(body: &[u8], width: u32, height: u32) {
 
 #[test]
 fn world_server_frame_routes_to_requested_chip() {
-    use gndli_agent::gndli_sys::{
+    use gndli_agent::gndli_system::{
         Chip, ChipConfig, ChipId, Machine, WorldRuntime, attach_virtio_gpu,
     };
     use std::sync::Arc;

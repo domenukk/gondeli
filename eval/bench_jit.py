@@ -403,7 +403,7 @@ fn vm_hwm_mib() -> f64 {
 #[cfg(feature = "sys")]
 fn bench_system(isa: Arc<CompiledIsa>) -> Vec<SysRow> {
     use gndli_sleigh::Decoder;
-    use gndli_sys::{Chip, ChipConfig, ChipId};
+    use gndli_system::{Chip, ChipConfig, ChipId};
     // Bare-metal x86_64 tight loop: add rax, rbx; sub rcx, 1; jne -9; hlt
     let code: [u8; 10] = [0x48, 0x01, 0xd8, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf7, 0xf4];
     let mut rows = Vec::new();
@@ -627,13 +627,13 @@ def main(argv: list[str] | None = None) -> int:
         crate_dir = tdp / "runner"
         (crate_dir / "src").mkdir(parents=True)
         sys_dep = (
-            f'gndli-sys = {{ path = "{(repo / "crates/gndli-sys").as_posix()}" }}\n'
+            f'gndli-system = {{ path = "{(repo / "crates/gndli-system").as_posix()}" }}\n'
             if args.system_mode
             else ""
         )
-        feat_blk = "[features]\nsys = [\"dep:gndli-sys\"]\n" if args.system_mode else "[features]\nsys = []\n"
+        feat_blk = "[features]\nsys = [\"dep:gndli-system\"]\n" if args.system_mode else "[features]\nsys = []\n"
         if args.system_mode:
-            sys_dep = f'gndli-sys = {{ path = "{(repo / "crates/gndli-sys").as_posix()}", optional = true }}\n'
+            sys_dep = f'gndli-system = {{ path = "{(repo / "crates/gndli-system").as_posix()}", optional = true }}\n'
         (crate_dir / "Cargo.toml").write_text(
             f"""[package]
 name = "gndli-bench-jit-runner"
@@ -709,7 +709,7 @@ wazabin-sleigh = {{ path = "{(repo / 'third_party/wazabin-sleigh').as_posix()}" 
                 ok = False
 
             if rep["sys_rows"]:
-                print("\n=== System-Mode Chip (gndli-sys tight loop) ===")
+                print("\n=== System-Mode Chip (gndli-system tight loop) ===")
                 for sr in rep["sys_rows"]:
                     print(f"  {sr['mode']:<14} insns={sr['insns']:>12d}  ms={sr['elapsed_ms']:>8.2f}  MIPS={sr['mips']:>9.2f}")
 

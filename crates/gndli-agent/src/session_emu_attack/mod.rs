@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Clean-room `G19` attack-mode wiring backed strictly by `gndli-sys` deterministic engines
+//! Clean-room `G19` attack-mode wiring backed strictly by `gndli-system` deterministic engines
 //! (`RowhammerModel`, `WeakMemEngine`, `CtVerify`, `SnapshotGlitchSweep`, `DmaToctouDetector`,
 //! `StaleIotlbProbe`, `SpeculationSim`, and `RevizorMrt`).
 
@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use gndli_core::{Address, ArchId};
 use gndli_emu::{EmuExit, Emulator, LinuxUserEnv};
 use gndli_sleigh::CompiledIsa;
-use gndli_sys::{ChipId, CtTrace, CtVerify, GlitchKind, Machine, RevizorMrt, SnapshotGlitchSweep};
+use gndli_system::{
+    ChipId, CtTrace, CtVerify, GlitchKind, Machine, RevizorMrt, SnapshotGlitchSweep,
+};
 
 pub(crate) use dto::AttackReportDto;
 use dto::EmuGlitchHitDto;
@@ -558,7 +560,7 @@ struct SysStepOutcome {
 fn record_sys_baseline_horizon(
     machine: &mut Machine,
     board: &str,
-    pre_snap: &gndli_sys::MachineSnapshot,
+    pre_snap: &gndli_system::MachineSnapshot,
     horizon: usize,
 ) -> Result<Vec<SysStepOutcome>, AgentError> {
     machine.restore(pre_snap)?;
@@ -603,7 +605,7 @@ fn primary_secret_reg_for_board(board: &str) -> &'static str {
 pub(crate) fn run_sys_attack_if_enabled(
     attack_mode: Option<SysAttackMode>,
     probe: Option<&EmuAttackProbe>,
-    pre_snap: Option<&gndli_sys::MachineSnapshot>,
+    pre_snap: Option<&gndli_system::MachineSnapshot>,
     machine: &mut Machine,
     board: &str,
     quanta: u64,
@@ -677,7 +679,7 @@ pub(crate) fn run_sys_attack_if_enabled(
 fn run_sys_glitch_sweep(
     machine: &mut Machine,
     board: &str,
-    pre_snap: &gndli_sys::MachineSnapshot,
+    pre_snap: &gndli_system::MachineSnapshot,
     quanta: u64,
 ) -> Result<AttackReportDto, AgentError> {
     let faults: Vec<GlitchKind> = match board {

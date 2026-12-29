@@ -29,7 +29,7 @@ use gndli_sleigh::{
     CompileConfig, ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, RegisterDef,
     RegisterMap, SleighError, SpaceDef, UserOpId,
 };
-use gndli_sys::{Chip, ChipConfig, ChipId, Machine, Pl011Uart, read_pl011_tx};
+use gndli_system::{Chip, ChipConfig, ChipId, Machine, Pl011Uart, read_pl011_tx};
 use serde_json::{Value, json};
 
 const TINY_SLASPEC: &str = r#"

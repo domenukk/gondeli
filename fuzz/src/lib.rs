@@ -3,7 +3,7 @@
 //!
 //! Keeps the `LibAFL` dependency tree outside the lean 17-crate root workspace
 //! (including `gndli-specs`, `gndli-lua`, and `gndli-sandbox-launch`) while
-//! reusing `gndli-emu`, `gndli-jit`, `gndli-sleigh`, `gndli-loader`, and `gndli-sys`.
+//! reusing `gndli-emu`, `gndli-jit`, `gndli-sleigh`, `gndli-loader`, and `gndli-system`.
 //! All transitive dependencies are strictly permissive (`0` GPL/LGPL/AGPL/MPL-only;
 //! `libafl_qemu` and `libafl_unicorn` are never depended upon).
 

@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use gndli_sys::{aarch64_virt_map, arm_virt_map, cortex_m33_map, riscv64_virt_map, x86_64_pc_map};
+use gndli_system::{
+    aarch64_virt_map, arm_virt_map, cortex_m33_map, riscv64_virt_map, x86_64_pc_map,
+};
 
 use crate::engine::MAX_INPUT_BYTES;
 use crate::error::WebError;

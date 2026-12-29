@@ -32,7 +32,7 @@ The workspace is structured as 12 architectural boxes mapped to **16 Cargo crate
                                                                                ▼      ▼     │      ir/decomp/emu/jit/sys/query)
   L4                                                      [10a: gndli-query*]  [10b: gndli-lua*]
                                                             │            │            │     │
-  L2  [6: gndli-decomp*] ◄──────────────────────────────────┘            │  L3 [9: gndli-sys] ◄┘
+  L2  [6: gndli-decomp*] ◄──────────────────────────────────┘            │  L3 [9: gndli-system] ◄┘
          │                                                               │       │       │
          ▼                                                               │       ▼       │
       [5: gndli-ir*]                                                     │  [8: gndli-jit*]
@@ -58,17 +58,17 @@ The workspace is structured as 12 architectural boxes mapped to **16 Cargo crate
 | 6 | L2 | `gndli-decomp` | SAILR + layered region structurer (`CollapseStructure` + recursive region + bounded comb fallback), call-graph ABI, C/Rust printer (`wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-lift`, `gndli-ir` |
 | 7 | L3 | `gndli-emu` | Tier-0 P-Code oracle interpreter, SoftMMU, CoW snapshots, TTD, sanitizers (`wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-lift` |
 | 8 | L3 | `gndli-jit` | Multi-tier JIT on `cit` (Tier-1 stencils, Tier-2 Cranelift, Wasm JIT; `wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-lift`, `gndli-emu` |
-| 9 | L3 | `gndli-sys` | Multi-chip virtual time, bus fabric, MMU/IOMMU, trust, plugins, GDB, `WorldRuntime` (`wasm32` w/ `--no-default-features`) | `gndli-core`, `gndli-sleigh`, `gndli-emu`, `gndli-jit` |
+| 9 | L3 | `gndli-system` | Multi-chip virtual time, bus fabric, MMU/IOMMU, trust, plugins, GDB, `WorldRuntime` (`wasm32` w/ `--no-default-features`) | `gndli-core`, `gndli-sleigh`, `gndli-emu`, `gndli-jit` |
 | 10a | L4 | `gndli-query` | Clean-room stratified-Datalog GNDQL engine, CDG/`CpgSlice`, bounded concolic symbex, F0–F5 verifier (`wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-lift`, `gndli-ir`, `gndli-decomp`, `gndli-emu` |
-| 10b | L4 | `gndli-lua` | Sandboxed Lua 5.4 scripting engine (`cit-lua`) with fuel caps and hook/user-op/MMIO bridges (`wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-emu`, `gndli-jit`, `gndli-sys` |
-| 11 | L5 | `gndli-agent` | Compact MCP v2, `jj-lib` VCS, source overlay, loader/rehost/spec-synth/deobf agents | All L0–L4 crates (incl. `gndli-jit`, `gndli-sys`, `gndli-lua`) |
+| 10b | L4 | `gndli-lua` | Sandboxed Lua 5.4 scripting engine (`cit-lua`) with fuel caps and hook/user-op/MMIO bridges (`wasm32`) | `gndli-core`, `gndli-sleigh`, `gndli-emu`, `gndli-jit`, `gndli-system` |
+| 11 | L5 | `gndli-agent` | Compact MCP v2, `jj-lib` VCS, source overlay, loader/rehost/spec-synth/deobf agents | All L0–L4 crates (incl. `gndli-jit`, `gndli-system`, `gndli-lua`) |
 | 12a | L5 | `gndli-cli` | Thin CLI binary, static web server, and collaboration WebSocket relay | `gndli-core`, `gndli-loader`, `gndli-agent`, `gndli-sandbox-launch` |
-| 12b | L5 | `gndli-web` | Zero-import WebAssembly workbench bridge (`wasm32`, live `gndli-emu`, embedded `gndli-jit` Wasm-JIT, `gndli-sys` full-system & `WorldRuntime`, TTD) | `gndli-core`, `gndli-loader`, `gndli-sleigh`, `gndli-lift`, `gndli-ir`, `gndli-decomp`, `gndli-emu`, `gndli-jit`, `gndli-sys`, `gndli-query` |
+| 12b | L5 | `gndli-web` | Zero-import WebAssembly workbench bridge (`wasm32`, live `gndli-emu`, embedded `gndli-jit` Wasm-JIT, `gndli-system` full-system & `WorldRuntime`, TTD) | `gndli-core`, `gndli-loader`, `gndli-sleigh`, `gndli-lift`, `gndli-ir`, `gndli-decomp`, `gndli-emu`, `gndli-jit`, `gndli-system`, `gndli-query` |
 | 12c | L5 | `gndli-ffi` | Thin C11 ABI bindings with opaque generational handles | `gndli-core`, `gndli-agent` |
 | 12d | L5 | `gndli-sandbox-launch` | Pure-Rust Linux Landlock and seccomp-BPF fail-closed sandbox launcher (`wasm32` fail-closed stub) | *(none)* |
 
-**Why decouple L2 (`gndli-decomp`) and L3 (`gndli-emu`/`gndli-jit`/`gndli-sys`)?**
-Static analysis and dynamic execution share **L0/L1** (`ProgramDb`, `gndli-sleigh`, `gndli-lift`) and exchange discoveries (resolved indirect targets, unpacked code pages, inferred stack types) strictly through transactional `ProgramDb` revisions with explicit `Provenance`. This prevents circular compile dependencies, keeps `gndli-decomp` fast and deterministic without execution side effects, and lets `gndli-web` embed L0–L3 (including `gndli-emu`, `gndli-jit` Wasm-JIT, and `gndli-sys` `WorldRuntime`) plus `gndli-query` cleanly on `wasm32` without host OS dependencies.
+**Why decouple L2 (`gndli-decomp`) and L3 (`gndli-emu`/`gndli-jit`/`gndli-system`)?**
+Static analysis and dynamic execution share **L0/L1** (`ProgramDb`, `gndli-sleigh`, `gndli-lift`) and exchange discoveries (resolved indirect targets, unpacked code pages, inferred stack types) strictly through transactional `ProgramDb` revisions with explicit `Provenance`. This prevents circular compile dependencies, keeps `gndli-decomp` fast and deterministic without execution side effects, and lets `gndli-web` embed L0–L3 (including `gndli-emu`, `gndli-jit` Wasm-JIT, and `gndli-system` `WorldRuntime`) plus `gndli-query` cleanly on `wasm32` without host OS dependencies.
 
 *(Note: `gndli-ir` depends on `gndli-lift` -> `gndli-loader`, so any host-only filesystem/persistence code in `gndli-loader` or `gndli-lift` is gated behind `#[cfg(not(target_arch = "wasm32"))]` or an optional Cargo feature per [CONTRACT_W1.md](../CONTRACT_W1.md) §1.)*
 

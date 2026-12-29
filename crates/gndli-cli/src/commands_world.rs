@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use gndli_agent::gndli_sys::{WorldRunReport, WorldSnapshot, WorldStatus};
+use gndli_agent::gndli_system::{WorldRunReport, WorldSnapshot, WorldStatus};
 use gndli_agent::session_world::{WorldIsaCache, load_world_from_spec_with_cache};
 use gndli_agent::{MAX_LOAD_BYTES, SandboxMode};
 use serde::Serialize;

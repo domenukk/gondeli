@@ -270,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     sleigh_dir = resolve_sleigh_dir(args.sleigh_dir)
     target_dir = Path(args.target_dir).expanduser().resolve()
     emu_bin = ensure_binary(args.emu_run_bin, "gndli-emu", "emu_run", target_dir)
-    gdb_bin = None if args.skip_gdb else ensure_binary(args.gdb_probe_bin, "gndli-sys", "gdb_tcp_probe", target_dir)
+    gdb_bin = None if args.skip_gdb else ensure_binary(args.gdb_probe_bin, "gndli-system", "gdb_tcp_probe", target_dir)
 
     with tempfile.TemporaryDirectory(prefix="gndli-static-eval-") as td:
         work = Path(td)

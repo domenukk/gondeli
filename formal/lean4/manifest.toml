@@ -233,7 +233,7 @@ blake3 = "43ed8e8e07f63866c42bdd89b9d509e277ef08a82815893c941ebbff3c171426"
 
 [[span]]
 lean_module = "Gondeli.Memory"
-rust_file = "crates/gndli-sys/src/sys_sanitizers.rs"
+rust_file = "crates/gndli-system/src/sys_sanitizers.rs"
 symbol = "KasanShadowCheck::new (scale clamp)"
 anchor = "pub fn new(mut config: KasanConfig)"
 coverage = "reference"
@@ -241,7 +241,7 @@ blake3 = "5c4ab9d23966a3657f8a0c2e9ca91b977057f73b4d108336cc8759f0ba176fa3"
 
 [[span]]
 lean_module = "Gondeli.Memory"
-rust_file = "crates/gndli-sys/src/sys_sanitizers.rs"
+rust_file = "crates/gndli-system/src/sys_sanitizers.rs"
 symbol = "KasanShadowCheck::shadow_addr"
 anchor = "pub const fn shadow_addr(&self, addr: u64)"
 coverage = "reference"
@@ -249,7 +249,7 @@ blake3 = "ffd465a9f8152a0653caf87bacccef54203d0d9e8580a3b9956c3646802998d8"
 
 [[span]]
 lean_module = "Gondeli.Memory"
-rust_file = "crates/gndli-sys/src/sys_sanitizers.rs"
+rust_file = "crates/gndli-system/src/sys_sanitizers.rs"
 symbol = "check_kasan_span"
 anchor = "fn check_kasan_span<F>("
 coverage = "reference"

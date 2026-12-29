@@ -28,7 +28,7 @@ use gndli_lift::{CfgEdgeKind, LiftCache, LiftedFunction, Lifter, LruLiftCache, l
 use gndli_loader::{LoadOptions, LoadReport, load_bytes};
 use gndli_query::{FactStore, Finding, SourceMountRegistry, extract_facts_with_isa};
 use gndli_sleigh::{CompileConfig, CompiledIsa};
-use gndli_sys::Machine;
+use gndli_system::Machine;
 // HYGIENE: compat wrapper removed in w13-mcp-typed
 use serde_json::Value;
 

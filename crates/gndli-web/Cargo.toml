@@ -25,7 +25,7 @@ gndli-ir.workspace = true
 gndli-decomp.workspace = true
 gndli-emu.workspace = true
 gndli-jit = { workspace = true, default-features = false, features = ["cit-runtime"] }
-gndli-sys = { workspace = true, default-features = false }
+gndli-system = { workspace = true, default-features = false }
 gndli-query.workspace = true
 serde.workspace = true
 serde_json.workspace = true

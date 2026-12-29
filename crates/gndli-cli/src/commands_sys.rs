@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "lua")]
 use gndli_agent::LuaRunReport;
-use gndli_agent::gndli_sys::SimpleFbConfig;
-use gndli_agent::gndli_sys::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
+use gndli_agent::gndli_system::SimpleFbConfig;
+use gndli_agent::gndli_system::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
 use gndli_agent::{
     GpuFrame, MAX_LOAD_BYTES, ProjectSession, SysBootRequest, SysGpuSpec, SysInputBatch,
     SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent, SysPointerKind,
@@ -187,7 +187,7 @@ fn prepare_workbench(
             .map_or(0u128, |d| d.as_nanos());
         let seq = SYS_WS_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            ".gndli-sys-ws-{}-{seq}-{nanos}",
+            ".gndli-system-ws-{}-{seq}-{nanos}",
             std::process::id()
         ));
         create_dir_private(&p)?;

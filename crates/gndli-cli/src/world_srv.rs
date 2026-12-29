@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gndli_agent::SandboxMode;
-use gndli_agent::gndli_sys::{
+use gndli_agent::gndli_system::{
     ChipId, ChipSnapshot, ClusterSnapshot, MachineSnapshot, WorldExit, WorldRuntime, WorldSnapshot,
 };
 use gndli_agent::session_world::{WorldIsaCache, load_world_from_spec_with_cache};

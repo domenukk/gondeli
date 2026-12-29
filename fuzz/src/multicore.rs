@@ -15,7 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gndli_emu::Emulator;
 use gndli_jit::{JitConfig, JitEngine};
-use gndli_sys::fuzz::InputTarget;
+use gndli_system::fuzz::InputTarget;
 use libafl::corpus::{
     CachedOnDiskCorpus, Corpus, EnableDisableCorpus, InMemoryCorpus, OnDiskCorpus,
 };

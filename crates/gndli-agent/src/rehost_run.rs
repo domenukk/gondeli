@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gndli_core::{ArchId, Endianness};
-use gndli_sys::{
+use gndli_system::{
     ChipId, Machine, MachineSnapshot, MmioStubPolicy, SynthesizedPeripheral, SysExit,
     aarch64_virt_map, arm_virt_map, cortex_m33_map, read_pl011_tx, read_uart16550_tx,
     read_x86_com1_tx, riscv64_virt_map, x86_64_pc_map,

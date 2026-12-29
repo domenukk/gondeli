@@ -21,8 +21,8 @@ use gndli_query::{
     RungOutcome, RungStatus, SymTarget, VerifyReport, promote_cwe_findings, run_cwe_suite,
     scan_func_api_hashes_with, verify_f0, verify_f1, verify_f2, verify_f5,
 };
-use gndli_sys::gdb::MonitorHandler;
-use gndli_sys::sys_sanitizers::SysSanitizerConfig;
+use gndli_system::gdb::MonitorHandler;
+use gndli_system::sys_sanitizers::SysSanitizerConfig;
 use serde::{Deserialize, Serialize};
 // HYGIENE: compat wrapper removed in w13-mcp-typed
 use serde_json::Value;
@@ -798,7 +798,7 @@ impl ProjectSession {
         Ok(res)
     }
 
-    /// Run multiple named full-system board presets inside a shared [`gndli_sys::WorldRuntime`],
+    /// Run multiple named full-system board presets inside a shared [`gndli_system::WorldRuntime`],
     /// returning a strongly-typed [`WorldRunDto`].
     pub fn world_run_dto(
         &self,
@@ -809,7 +809,7 @@ impl ProjectSession {
         run_world_machines_dto(&mut inner, nodes, quanta)
     }
 
-    /// Run multiple named full-system board presets inside a shared [`gndli_sys::WorldRuntime`].
+    /// Run multiple named full-system board presets inside a shared [`gndli_system::WorldRuntime`].
     // HYGIENE: compat wrapper removed in w13-mcp-typed
     pub fn world_run(
         &self,
@@ -856,7 +856,7 @@ impl ProjectSession {
     }
 
     /// Boot a full-system board preset with kernel sanitizers enabled and execute `req.quanta`
-    /// quanta, returning both the boot summary and structured [`gndli_sys::sys_sanitizers::SysSanitizerReport`].
+    /// quanta, returning both the boot summary and structured [`gndli_system::sys_sanitizers::SysSanitizerReport`].
     pub fn sys_boot_with_sanitizers(
         &self,
         req: SysBootRequest,

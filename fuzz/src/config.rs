@@ -68,9 +68,9 @@ pub enum FuzzError {
     /// Error emitted by `LibAFL` / `libafl_bolts`.
     #[error("LibAFL error: {0}")]
     LibAfl(String),
-    /// Error emitted by `gndli-sys`.
+    /// Error emitted by `gndli-system`.
     #[error("system error: {0}")]
-    Sys(#[from] gndli_sys::SysError),
+    Sys(#[from] gndli_system::SysError),
     /// Error emitted by `gndli-emu`.
     #[error("emulator error: {0}")]
     Emu(#[from] gndli_emu::EmuError),

@@ -93,9 +93,9 @@ pub enum WebError {
     #[error("jit error: {0}")]
     Jit(#[from] gndli_jit::JitError),
 
-    /// Error propagated from `gndli-sys`.
+    /// Error propagated from `gndli-system`.
     #[error("system emulator error: {0}")]
-    Sys(#[from] gndli_sys::SysError),
+    Sys(#[from] gndli_system::SysError),
 
     /// Error propagated from `gndli-query`.
     #[error("query error: {0}")]

@@ -12,7 +12,7 @@ use cit_lua::{Lua, LuaHostCall, LuaTable, LuaValue, MAX_HOST_STRING_BYTES};
 use gndli_core::{Address, AddressSpaceId, Endianness, FastMap, Varnode, new_fast_map};
 use gndli_emu::{CpuState, Emulator, MemSnapshot, SoftMmu, Value, read_call_arg, return_from_hook};
 use gndli_sleigh::IsaInfo;
-use gndli_sys::{Chip, CoreIntrospection, CoreResetOptions, RegInit, SecurityState};
+use gndli_system::{Chip, CoreIntrospection, CoreResetOptions, RegInit, SecurityState};
 
 pub(crate) use crate::bridge_codec::{SnapReader, write_len_prefixed_str, write_optional_bytes};
 use crate::runtime::{LuaError, lua_int_to_u64, map_cit_error, u64_to_lua_int};

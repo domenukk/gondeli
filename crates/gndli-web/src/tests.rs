@@ -67,7 +67,7 @@ fn smoke_metadata_gndli_web() {
     assert!(DIRECT_DEPS.contains(&"gndli-decomp"));
     assert!(DIRECT_DEPS.contains(&"gndli-emu"));
     assert!(DIRECT_DEPS.contains(&"gndli-jit"));
-    assert!(DIRECT_DEPS.contains(&"gndli-sys"));
+    assert!(DIRECT_DEPS.contains(&"gndli-system"));
     assert!(DIRECT_DEPS.contains(&"gndli-query"));
 }
 
