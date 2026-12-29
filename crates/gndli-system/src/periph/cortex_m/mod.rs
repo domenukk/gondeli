@@ -33,6 +33,7 @@ use crate::smp::{AtomicExclusiveMonitor, ExclusiveToken};
 use crate::time::SimTime;
 use crate::trust::BusTxn;
 
+mod decode_helpers;
 pub mod decoder;
 mod runtime;
 pub mod scs;

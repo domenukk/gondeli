@@ -659,9 +659,102 @@ pub(crate) fn single_guard_skip_idx(ops: &[OptOp]) -> Option<usize> {
     found
 }
 
-/// Returns `Some(guard_idx)` when `ops` contains strictly one branch op, at `guard_idx`, and it
-/// is a conditional skip to instruction end (`inst_next` or `ops.len()`), such as a Thumb-2 `IT`
-/// block predicate guard.
+/// Lowers the condition of a guarded-trap pair into `[BoolNegate, BailIfNonZero]`.
+pub(crate) fn lower_guarded_trap_cond(
+    cond: OptOperand,
+    uniq_end: &mut usize,
+) -> Result<[OptOp; 2], &'static str> {
+    let bail_dst = crate::direct_ram::simd_callother::alloc_unique_slot(uniq_end, 1)?;
+    Ok([
+        OptOp::Alu {
+            op: PcodeOp::BoolNegate,
+            dst: bail_dst,
+            lhs: cond,
+            rhs: None,
+        },
+        OptOp::BailIfNonZero {
+            cond: bail_dst.as_operand(),
+        },
+    ])
+}
+
+/// Returns `true` when `ops[idx..=idx+1]` is a guarded-trap pair: a `CBranch` skipping over a
+/// single side-effecting `CallOther` (either via constant relative `+2` or via a terminal jump to
+/// `inst_next`) with no other branch targeting `idx` or `idx + 1`.
+#[must_use]
+pub(crate) fn is_guarded_trap_pair(
+    ops: &[PcodeInst],
+    idx: usize,
+    isa: &IsaInfo,
+    code_space: gndli_core::AddressSpaceId,
+    inst_next: u64,
+    addr_mask: u64,
+) -> bool {
+    if idx + 1 >= ops.len() {
+        return false;
+    }
+    let br = &ops[idx];
+    let co = &ops[idx + 1];
+    if br.op != PcodeOp::CBranch || br.inputs.len() != 2 {
+        return false;
+    }
+    if co.op != PcodeOp::CallOther || co.output.is_some() {
+        return false;
+    }
+    let target = br.inputs[0];
+    let skips_callother = if target.space == isa.const_space
+        || isa
+            .space(target.space)
+            .is_some_and(|sp| sp.kind == AddressSpaceKind::Constant)
+    {
+        let bits = target.size.clamp(1, 8) * 8;
+        let delta = if bits == 64 {
+            target.offset as i64
+        } else {
+            let sh = 64 - bits;
+            ((target.offset << sh) as i64) >> sh
+        };
+        delta == 2
+    } else {
+        idx + 2 == ops.len()
+            && target.space == code_space
+            && (target.offset & addr_mask) == inst_next
+    };
+    if !skips_callother {
+        return false;
+    }
+    // Reject if any other intra-op branch lands on `idx` or `idx + 1`.
+    for (other_idx, op) in ops.iter().enumerate() {
+        if other_idx == idx || !matches!(op.op, PcodeOp::Branch | PcodeOp::CBranch) {
+            continue;
+        }
+        let Some(&t) = op.inputs.first() else {
+            continue;
+        };
+        if t.space == isa.const_space
+            || isa
+                .space(t.space)
+                .is_some_and(|sp| sp.kind == AddressSpaceKind::Constant)
+        {
+            let bits = t.size.clamp(1, 8) * 8;
+            let delta = if bits == 64 {
+                t.offset as i64
+            } else {
+                let sh = 64 - bits;
+                ((t.offset << sh) as i64) >> sh
+            };
+            let dest = i128::from(other_idx as u64) + i128::from(delta);
+            if dest == i128::from(idx as u64) || dest == i128::from((idx + 1) as u64) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `Some(guard_idx)` when `ops` contains strictly one non-trap branch op, at `guard_idx`,
+/// and it is a conditional skip to instruction end (`inst_next` or `ops.len()`), such as a
+/// Thumb-2 `IT` block predicate guard.
 #[must_use]
 pub(crate) fn single_leading_skip_branch_idx(
     ops: &[PcodeInst],
@@ -669,10 +762,16 @@ pub(crate) fn single_leading_skip_branch_idx(
     code_space: gndli_core::AddressSpaceId,
     inst_next: u64,
     addr_mask: u64,
+    ignore_guarded_traps: bool,
 ) -> Option<usize> {
     let mut found: Option<usize> = None;
     let op_count = ops.len();
     for (idx, op) in ops.iter().enumerate() {
+        if ignore_guarded_traps
+            && is_guarded_trap_pair(ops, idx, isa, code_space, inst_next, addr_mask)
+        {
+            continue;
+        }
         match op.op {
             PcodeOp::CBranch if found.is_none() => {
                 let target = *op.inputs.first()?;

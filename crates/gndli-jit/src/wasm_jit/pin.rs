@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::pcode_opt::{OptBlock, OptDest, OptInstKind, OptOp, OptOperand};
+use crate::pcode_opt::{BranchTarget, OptBlock, OptDest, OptInstKind, OptOp, OptOperand};
 
 use super::emit::is_inst_supported;
 
@@ -289,6 +289,19 @@ pub(super) fn assign_inst_uniques(
     if cap == 0 || ops.is_empty() {
         return Vec::new();
     }
+    if ops.iter().any(|op| {
+        matches!(
+            op,
+            OptOp::Branch {
+                target: BranchTarget::IntraOp(_)
+            } | OptOp::CBranch {
+                target: BranchTarget::IntraOp(_),
+                ..
+            }
+        )
+    }) {
+        return Vec::new();
+    }
     let mut seen: Vec<(u32, u8, bool)> = Vec::new(); // (off, size, first_was_write)
     let mut record = |off: u32, sz: u8, is_write: bool| {
         if !seen.iter().any(|&(o, s, _)| o == off && s == sz) {
@@ -318,16 +331,68 @@ pub(super) fn assign_inst_uniques(
 }
 
 fn visit_op_slots(op: OptOp, want_unique: bool, f: &mut impl FnMut(u32, u8, bool)) {
-    let (reads, dst): ([Option<OptOperand>; 2], Option<OptDest>) = match op {
-        OptOp::Alu { dst, lhs, rhs, .. } => ([Some(lhs), rhs], Some(dst)),
-        OptOp::SubPiece { dst, src, .. } => ([Some(src), None], Some(dst)),
-        OptOp::LoadRam { dst, addr } => ([Some(addr), None], Some(dst)),
-        OptOp::StoreRam { addr, val } => ([Some(addr), Some(val)], None),
-        OptOp::DivRem { dst, lhs, rhs, .. } => ([Some(lhs), Some(rhs)], Some(dst)),
-        OptOp::CBranch { cond, .. } => ([Some(cond), None], None),
-        OptOp::BranchInd { target } => ([Some(target), None], None),
-        _ => ([None, None], None),
-    };
+    let mut reads: [Option<OptOperand>; 3] = [None, None, None];
+    let mut dsts: [Option<OptDest>; 2] = [None, None];
+    match op {
+        OptOp::Alu { dst, lhs, rhs, .. } | OptOp::Float { dst, lhs, rhs, .. } => {
+            reads[0] = Some(lhs);
+            reads[1] = rhs;
+            dsts[0] = Some(dst);
+        }
+        OptOp::SubPiece { dst, src, .. } => {
+            reads[0] = Some(src);
+            dsts[0] = Some(dst);
+        }
+        OptOp::LoadRam { dst, addr } => {
+            reads[0] = Some(addr);
+            dsts[0] = Some(dst);
+        }
+        OptOp::LoadRamPair {
+            dst_lo,
+            dst_hi,
+            addr,
+        } => {
+            reads[0] = Some(addr);
+            dsts[0] = Some(dst_lo);
+            dsts[1] = Some(dst_hi);
+        }
+        OptOp::StoreRam { addr, val } => {
+            reads[0] = Some(addr);
+            reads[1] = Some(val);
+        }
+        OptOp::StoreRamPair { addr, lo, hi } => {
+            reads[0] = Some(addr);
+            reads[1] = Some(lo);
+            reads[2] = Some(hi);
+        }
+        OptOp::StoreRamSpan {
+            addr,
+            src_unique,
+            byte_len,
+        } => {
+            reads[0] = Some(addr);
+            if want_unique && byte_len > 0 {
+                // Force every unique slot overlapping the span buffer to stay in linear memory.
+                f(src_unique, byte_len, false);
+            }
+        }
+        OptOp::DivRem { dst, lhs, rhs, .. } => {
+            reads[0] = Some(lhs);
+            reads[1] = Some(rhs);
+            dsts[0] = Some(dst);
+        }
+        OptOp::CBranch { cond, .. } | OptOp::BailIfNonZero { cond } => {
+            reads[0] = Some(cond);
+        }
+        OptOp::BranchInd { target } => {
+            reads[0] = Some(target);
+        }
+        OptOp::ArmBranchInd { target, tmode, .. } => {
+            reads[0] = Some(target);
+            reads[1] = Some(tmode);
+        }
+        _ => {}
+    }
     for r in reads.into_iter().flatten() {
         match (want_unique, r) {
             (false, OptOperand::Reg { offset, size })
@@ -335,7 +400,7 @@ fn visit_op_slots(op: OptOp, want_unique: bool, f: &mut impl FnMut(u32, u8, bool
             _ => {}
         }
     }
-    if let Some(d) = dst {
+    for d in dsts.into_iter().flatten() {
         match (want_unique, d) {
             (false, OptDest::Reg { offset, size }) | (true, OptDest::Unique { offset, size }) => {
                 f(offset, size, true);

@@ -6,7 +6,8 @@
 use cit::wasm::{BlockType, Instruction, mem_arg_unaligned};
 
 use super::emit::{
-    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A, LOC_VAL,
+    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A, LOC_TMP_B,
+    LOC_UNIQ_BASE, LOC_VAL,
 };
 use super::wasm_ctx_off;
 
@@ -162,6 +163,105 @@ where
             }
         },
         emit_slow,
+    );
+}
+
+/// Emits an inline TLB-accelerated 16-byte load from `LOC_ADDR` into `(LOC_TMP_A, LOC_TMP_B)`,
+/// invoking `emit_miss` on any TLB miss or cross-page access.
+pub(super) fn emit_load_ram_pair_tlb<F>(state: &mut EmitState, emit_miss: F)
+where
+    F: FnOnce(&mut EmitState),
+{
+    emit_tlb_guard_and_hit(
+        state,
+        16,
+        WASM_TLB_PERM_READ,
+        |s| {
+            emit_effective_addr(s);
+            s.insn(&Instruction::LocalTee(LOC_TLB_SLOT));
+            s.insn(&Instruction::I64Load(mem_arg_unaligned(0)));
+            s.insn(&Instruction::LocalSet(LOC_TMP_A));
+            s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+            s.insn(&Instruction::I64Load(mem_arg_unaligned(8)));
+            s.insn(&Instruction::LocalSet(LOC_TMP_B));
+        },
+        emit_miss,
+    );
+}
+
+/// Emits an inline TLB-accelerated 16-byte store of `(LOC_VAL, LOC_TMP_B)` to `LOC_ADDR`,
+/// invoking `emit_miss` on any TLB miss, cross-page, read-only, or code-cache access.
+pub(super) fn emit_store_ram_pair_tlb<F>(state: &mut EmitState, emit_miss: F)
+where
+    F: FnOnce(&mut EmitState),
+{
+    emit_tlb_guard_and_hit(
+        state,
+        16,
+        WASM_TLB_PERM_WRITE,
+        |s| {
+            emit_effective_addr(s);
+            s.insn(&Instruction::LocalTee(LOC_TLB_SLOT));
+            s.insn(&Instruction::LocalGet(LOC_VAL));
+            s.insn(&Instruction::I64Store(mem_arg_unaligned(0)));
+            s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+            s.insn(&Instruction::LocalGet(LOC_TMP_B));
+            s.insn(&Instruction::I64Store(mem_arg_unaligned(8)));
+        },
+        emit_miss,
+    );
+}
+
+/// Emits an inline TLB-accelerated contiguous `byte_len`-byte store from `LOC_UNIQ_BASE +
+/// src_unique` to `LOC_ADDR`, invoking `emit_miss` on any TLB miss, cross-page, read-only, or
+/// code-cache access (used for ARM `push`/`stmdb`/`vpush` spans).
+pub(super) fn emit_store_ram_span_tlb<F>(
+    state: &mut EmitState,
+    src_unique: u32,
+    byte_len: u8,
+    emit_miss: F,
+) where
+    F: FnOnce(&mut EmitState),
+{
+    emit_tlb_guard_and_hit(
+        state,
+        byte_len,
+        WASM_TLB_PERM_WRITE,
+        |s| {
+            emit_effective_addr(s);
+            s.insn(&Instruction::LocalSet(LOC_TLB_SLOT));
+            let mut off = 0u64;
+            let total = u64::from(byte_len);
+            let src_base = u64::from(src_unique);
+            while off + 8 <= total {
+                s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+                s.insn(&Instruction::LocalGet(LOC_UNIQ_BASE));
+                s.insn(&Instruction::I64Load(mem_arg_unaligned(src_base + off)));
+                s.insn(&Instruction::I64Store(mem_arg_unaligned(off)));
+                off += 8;
+            }
+            if off + 4 <= total {
+                s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+                s.insn(&Instruction::LocalGet(LOC_UNIQ_BASE));
+                s.insn(&Instruction::I32Load(mem_arg_unaligned(src_base + off)));
+                s.insn(&Instruction::I32Store(mem_arg_unaligned(off)));
+                off += 4;
+            }
+            if off + 2 <= total {
+                s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+                s.insn(&Instruction::LocalGet(LOC_UNIQ_BASE));
+                s.insn(&Instruction::I32Load16U(mem_arg_unaligned(src_base + off)));
+                s.insn(&Instruction::I32Store16(mem_arg_unaligned(off)));
+                off += 2;
+            }
+            if off < total {
+                s.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
+                s.insn(&Instruction::LocalGet(LOC_UNIQ_BASE));
+                s.insn(&Instruction::I32Load8U(mem_arg_unaligned(src_base + off)));
+                s.insn(&Instruction::I32Store8(mem_arg_unaligned(off)));
+            }
+        },
+        emit_miss,
     );
 }
 

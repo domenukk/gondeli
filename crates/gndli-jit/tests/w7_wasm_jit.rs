@@ -29,6 +29,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const R0: u32 = 0;
 const R1: u32 = 8;
 const R2: u32 = 16;
+const R3: u32 = 24;
 const RW: u32 = WASM_TLB_PERM_READ | WASM_TLB_PERM_WRITE;
 const F_LOOP: u8 = 1;
 const F_TLB: u8 = 2;
@@ -242,10 +243,10 @@ fn options_determinism_and_error_cases() {
         [1, 64]
     );
     let fast = WasmCompileOptions::fast();
-    assert!(fast.enable_tlb && fast.enable_self_loop);
+    assert!(fast.enable_tlb && fast.enable_self_loop && fast.enable_extensions);
     assert_eq!(
         [fast.max_superblock_blocks, fast.max_superblock_insns],
-        [16, 128]
+        [32, 256]
     );
 
     let blk = add_blk(0x4000, 4);
@@ -340,7 +341,7 @@ fn superblock_metadata_ranges_exits_and_ctx_filtering() {
             .block_count,
         1
     );
-    let many: Vec<OptBlock> = (0u64..24).map(|i| add_blk(0x8000 + i * 4, 4)).collect();
+    let many: Vec<OptBlock> = (0u64..40).map(|i| add_blk(0x8000 + i * 4, 4)).collect();
     let c64 = WasmCompileOptions {
         max_superblock_blocks: 64,
         ..fast
@@ -349,7 +350,7 @@ fn superblock_metadata_ranges_exits_and_ctx_filtering() {
         compile_opt_unit_for_host(&many, c64)
             .expect("c64")
             .block_count,
-        16
+        32
     );
 }
 
@@ -994,4 +995,169 @@ fn real_five_isa_host_compile_and_parity() {
     let sb = compile_superblock_to_wasm(&[bb0, bb1], rv.info(), opts).expect("sb");
     assert!(sb.wasm_bytes.starts_with(b"\0asm\x01\x00\x00\x00"));
     fs::remove_dir_all(&cache).expect("rm cache");
+}
+
+#[test]
+fn node_extensions_float_intra_arm_bail_span_and_pair() {
+    if !has_node() {
+        return;
+    }
+    let opts = WasmCompileOptions {
+        strict_fp: false,
+        ..WasmCompileOptions::fast()
+    };
+
+    // 1) Scalar IEEE-754 f32 arithmetic + conversions + comparison.
+    let fp_ops = vec![
+        OptOp::Float {
+            op: PcodeOp::FloatInt2Float,
+            dst: dreg(R1, 4),
+            lhs: reg(R0, 4),
+            rhs: None,
+        },
+        OptOp::Float {
+            op: PcodeOp::FloatMult,
+            dst: dreg(R1, 4),
+            lhs: reg(R1, 4),
+            rhs: Some(imm(u64::from(1.5f32.to_bits()), 4)),
+        },
+        OptOp::Float {
+            op: PcodeOp::FloatAdd,
+            dst: dreg(R1, 4),
+            lhs: reg(R1, 4),
+            rhs: Some(imm(u64::from(2.25f32.to_bits()), 4)),
+        },
+        OptOp::Float {
+            op: PcodeOp::FloatTrunc,
+            dst: dreg(R2, 4),
+            lhs: reg(R1, 4),
+            rhs: None,
+        },
+        OptOp::Float {
+            op: PcodeOp::FloatLess,
+            dst: dreg(R3, 1),
+            lhs: reg(R1, 4),
+            rhs: Some(imm(u64::from(20.0f32.to_bits()), 4)),
+        },
+    ];
+    let fp_m =
+        compile_opt_block_with_options(&mk_blk(0x4000, vec![iops(0x4000, 4, 0, fp_ops)]), opts)
+            .expect("fp");
+    let fp_res = run_node(&fp_m.wasm_bytes, |c| {
+        c.reg(R0, 10);
+    });
+    assert_eq!(fp_res.rc, 0);
+    assert_eq!(fp_res.r64(R1) as u32, 17.25f32.to_bits());
+    assert_eq!(fp_res.r64(R2) as u32, 17);
+    assert_eq!(fp_res.r64(R3) & 0xff, 1);
+
+    // 2) IntraOp forward conditional skip + BailIfNonZero (pass & trap with undo).
+    let intra_ops = vec![
+        OptOp::CBranch {
+            target: BranchTarget::IntraOp(2),
+            cond: reg(R0, 8),
+        },
+        mov_i(R1, 0x55),
+        OptOp::BailIfNonZero { cond: reg(R2, 8) },
+        mov_i(R3, 0xaa),
+    ];
+    let mut intra_inst = iops(0x4000, 4, 0, intra_ops);
+    if let OptInstKind::Ops { undo_slots, .. } = &mut intra_inst.kind {
+        undo_slots.push(UndoSlot {
+            reg_offset: R1,
+            size: 8,
+        });
+    }
+    let intra_m =
+        compile_opt_block_with_options(&mk_blk(0x4000, vec![intra_inst]), opts).expect("intra");
+    let pass_skip = run_node(&intra_m.wasm_bytes, |c| {
+        c.reg(R0, 1);
+        c.reg(R1, 7);
+        c.reg(R2, 0);
+    });
+    assert_eq!(pass_skip.rc, 0);
+    assert_eq!([pass_skip.r64(R1), pass_skip.r64(R3)], [7, 0xaa]);
+    let bail_undo = run_node(&intra_m.wasm_bytes, |c| {
+        c.reg(R0, 0);
+        c.reg(R1, 7);
+        c.reg(R2, 1);
+    });
+    assert_eq!(bail_undo.rc, JitExitReason::BailoutToInterp as i32);
+    assert_eq!([bail_undo.r64(R1), bail_undo.r64(R3)], [7, 0]);
+
+    // 3) ArmBranchInd interworking clears bit 0 and updates `tmode_bit` mask in `next_ctx_w0`.
+    let tmode_mask = 1u32 << 26;
+    let arm_br = OptOp::ArmBranchInd {
+        target: reg(R0, 4),
+        tmode: reg(R1, 1),
+        tmode_bit: tmode_mask,
+    };
+    let mut arm_blk = mk_blk(0x4000, vec![i1(0x4000, 2, 0, arm_br)]);
+    arm_blk.addr_mask = 0xffff_ffff;
+    let arm_m = compile_opt_block_with_options(&arm_blk, opts).expect("arm_br");
+    let thumb_ret = run_node(&arm_m.wasm_bytes, |c| {
+        c.reg(R0, 0x8005);
+        c.reg(R1, 1);
+    });
+    assert_eq!(thumb_ret.rc, 0);
+    assert_eq!(thumb_ret.next_pc, 0x8004);
+    assert_eq!(thumb_ret.next_ctx_w0, tmode_mask);
+    let arm_ret = run_node(&arm_m.wasm_bytes, |c| {
+        c.ctx_w0 = tmode_mask;
+        c.reg(R0, 0x8008);
+        c.reg(R1, 0);
+    });
+    assert_eq!(arm_ret.rc, 0);
+    assert_eq!(arm_ret.next_pc, 0x8008);
+    assert_eq!(arm_ret.next_ctx_w0, 0);
+
+    // 4) StoreRamSpan (12-byte unrolled TLB write) + StoreRamPair / LoadRamPair roundtrip.
+    let span_ops = vec![
+        OptOp::Alu {
+            op: PcodeOp::Copy,
+            dst: OptDest::Unique { offset: 0, size: 4 },
+            lhs: imm(0x1122_3344, 4),
+            rhs: None,
+        },
+        OptOp::Alu {
+            op: PcodeOp::Copy,
+            dst: OptDest::Unique { offset: 4, size: 4 },
+            lhs: imm(0x5566_7788, 4),
+            rhs: None,
+        },
+        OptOp::Alu {
+            op: PcodeOp::Copy,
+            dst: OptDest::Unique { offset: 8, size: 4 },
+            lhs: imm(0x99aa_bbcc, 4),
+            rhs: None,
+        },
+        OptOp::StoreRamSpan {
+            addr: imm(0x1_0000, 8),
+            src_unique: 0,
+            byte_len: 12,
+        },
+        OptOp::StoreRamPair {
+            addr: imm(0x1_0010, 8),
+            lo: imm(0x0102_0304_0506_0708, 8),
+            hi: imm(0x1112_1314_1516_1718, 8),
+        },
+        OptOp::LoadRamPair {
+            dst_lo: dreg(R0, 8),
+            dst_hi: dreg(R1, 8),
+            addr: imm(0x1_0010, 8),
+        },
+    ];
+    let span_m =
+        compile_opt_block_with_options(&mk_blk(0x4000, vec![iops(0x4000, 4, 0, span_ops)]), opts)
+            .expect("span");
+    let span_res = run_node(&span_m.wasm_bytes, |c| {
+        c.map_tlb(0x10, 0x3_0000, RW, vec![0; 4096], 32);
+    });
+    assert_eq!(span_res.rc, 0);
+    assert_eq!([span_res.load_calls, span_res.store_calls], [0, 0]);
+    assert_eq!(&span_res.host[0][0..4], &0x1122_3344u32.to_le_bytes());
+    assert_eq!(&span_res.host[0][4..8], &0x5566_7788u32.to_le_bytes());
+    assert_eq!(&span_res.host[0][8..12], &0x99aa_bbccu32.to_le_bytes());
+    assert_eq!(span_res.r64(R0), 0x0102_0304_0506_0708);
+    assert_eq!(span_res.r64(R1), 0x1112_1314_1516_1718);
 }

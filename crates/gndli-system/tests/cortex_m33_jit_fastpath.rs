@@ -614,3 +614,162 @@ fn cortex_m33_ssat16_usat16_t0_vs_jit_parity_and_it_blocks() {
         "non-saturating and skipped IT SSAT16/USAT16 must preserve Rd and Q=0"
     );
 }
+
+#[test]
+fn cortex_m33_msplim_stack_limit_jit_native_and_pre_store_trap() {
+    let Some(procs) = find_ghidra_procs() else {
+        return;
+    };
+    let cache = std::env::temp_dir().join("gndli_m33_test_isa_cache");
+    let isa = LanguageRegistry::load_or_refresh_cached_with_options(
+        &procs,
+        &cache,
+        "ARM:LE:32:v8-m",
+        None,
+        RegistryLoadOptions::fast_exec(),
+    )
+    .expect("load ARM:LE:32:v8-m");
+    // Enable MSPLIM/PSPLIM hardware stack-limit checking!
+    let dec = CortexMSysDecoder::wrap_with_options(Arc::new(isa), true, true);
+
+    // Loop 40 times exercising `push {r4, lr}`, `push.w {r4-r7}`, `sub sp, #16`, `add sp, #16`,
+    // `pop.w {r4-r7}`, and `pop {r4, r5}` above MSPLIM, then verify zero JIT bailouts AND exact
+    // pre-store STKOF trapping when SP drops below MSPLIM.
+    let loop_code = encode_thumb(&[
+        0xf380, 0x880a, // 0x00: msr msplim, r0
+        0x2128, //         0x04: movs r1, #40
+        // loop (0x06):
+        0xb510, //         0x06: push {r4, lr}
+        0xe92d, 0x00f0, // 0x08: push.w {r4, r5, r6, r7}
+        0xb084, //         0x0c: sub sp, #16
+        0xb004, //         0x0e: add sp, #16
+        0xe8bd, 0x00f0, // 0x10: pop.w {r4, r5, r6, r7}
+        0xbc30, //         0x14: pop {r4, r5}
+        0x3901, //         0x16: subs r1, #1
+        0xd1f5, //         0x18: bne loop (0x06)
+        0xbf00, //         0x1a: nop (sentinel end)
+    ]);
+
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33-msplim-jit");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        chip.map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm");
+        chip.load_phys(u64::from(CODE_BASE), &loop_code)
+            .expect("code");
+        chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+            .expect("boot");
+        chip.emu_mut()
+            .set_reg("r0", u128::from(INIT_SP - 0x100))
+            .expect("r0");
+        chip.emu_mut().set_reg("r4", 0x1122_3344).expect("r4");
+        chip.emu_mut().set_reg("lr", 0x5566_7788).expect("lr");
+
+        let space = chip.emu().isa_info().default_space;
+        if use_jit {
+            for (name, off) in [
+                ("push {r4, lr}", 0x06u32),
+                ("push.w {r4-r7}", 0x08u32),
+                ("sub sp, #16", 0x0cu32),
+                ("add sp, #16", 0x0eu32),
+            ] {
+                let diag =
+                    chip.diagnose_jit_inst(Address::new(space, u64::from(CODE_BASE + off)), 1);
+                assert!(
+                    diag.contains("OK("),
+                    "{name} with check_stack_limit=true must lower natively: {diag}"
+                );
+            }
+        }
+        let end_pc = u64::from(CODE_BASE + 0x1a);
+        chip.emu_mut().add_breakpoint(Address::new(space, end_pc));
+        let exit = chip.run_instructions(2_000).expect("run");
+        assert!(
+            matches!(exit, SysExit::Breakpoint { addr, .. } if addr.offset == end_pc),
+            "use_jit={use_jit}: expected breakpoint at end_pc, got {exit:?}"
+        );
+        assert_eq!(reg_u32(&chip, "sp"), INIT_SP);
+        assert_eq!(reg_u32(&chip, "r5"), 0x5566_7788);
+    }
+
+    // Overflow case: warm up JIT on safe pushes, then drop SP past MSPLIM and verify both
+    // STKOF trap and untouched guard word below MSPLIM.
+    let overflow_code = encode_thumb(&[
+        0xf380, 0x880a, // 0x00: msr msplim, r0
+        0x2128, //         0x04: movs r1, #40
+        // warm loop (0x06):
+        0xb403, //         0x06: push {r0, r1}
+        0xbc03, //         0x08: pop {r0, r1}
+        0x3901, //         0x0a: subs r1, #1
+        0xd1fb, //         0x0c: bne warm (0x06)
+        // now lower SP to MSPLIM + 4 and push {r0, r1} -> overflows to MSPLIM - 4!
+        0xb081, //         0x0e: sub sp, #4 (still >= MSPLIM)
+        0xb403, //         0x10: push {r0, r1} -> STKOF!
+    ]);
+    let limit: u32 = 0x2000_2000;
+    let guard_addr = u64::from(limit - 4);
+    let sentinel: u32 = 0xdead_beef;
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33-msplim-ovf");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        chip.map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm");
+        chip.load_phys(u64::from(CODE_BASE), &overflow_code)
+            .expect("code");
+        chip.load_phys(guard_addr, &sentinel.to_le_bytes())
+            .expect("guard");
+        chip.cortex_m_boot_core(VTOR_BASE, limit + 8, CODE_BASE | 1)
+            .expect("boot");
+        chip.emu_mut().set_reg("r0", u128::from(limit)).expect("r0");
+
+        let exit = chip.run_instructions(2_000).expect("run ovf");
+        match exit {
+            SysExit::HostTrap { reason, .. } => {
+                assert!(
+                    reason.contains("STKOF"),
+                    "use_jit={use_jit}: expected STKOF, got {reason}"
+                );
+            }
+            other => panic!("use_jit={use_jit}: expected STKOF HostTrap, got {other:?}"),
+        }
+        assert_eq!(
+            read_u32(&chip, guard_addr),
+            sentinel,
+            "use_jit={use_jit}: STKOF must trap BEFORE clobbering memory below MSPLIM"
+        );
+    }
+}

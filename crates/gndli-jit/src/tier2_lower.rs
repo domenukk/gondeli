@@ -466,7 +466,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 env.flush_reg_cache(b);
             }
             OptOp::BailIfNonZero { cond } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let bail_blk = *bail_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);

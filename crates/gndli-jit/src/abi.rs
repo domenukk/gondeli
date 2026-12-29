@@ -710,6 +710,23 @@ pub struct JitStats {
     pub host_simd_tier: &'static str,
 }
 
+/// Optional synchronous callback servicing single-scalar, non-straddling MMIO accesses directly
+/// from JIT memory helpers without exiting back to the outer chip loop.
+///
+/// Implementations must return `None` / `false` whenever the access should fall back to the full
+/// watchpoint exit path (for example, user watchpoints, straddling accesses, VirtIO notify,
+/// guarded-level checks, or peripherals requiring immediate IRQ/privilege re-evaluation).
+/// `try_read` executes while cooperative `SharedRamRegion` direct guards may be held and must not
+/// synchronously acquire blocking `SharedRamRegion` locks on the same thread; `try_write` runs
+/// with direct guards released so DMA-triggering register writes may safely access shared RAM.
+pub trait JitMmioHook {
+    /// Attempt to read `size` (`1 | 2 | 4 | 8`) little-endian bytes from physical MMIO `addr`.
+    fn try_read(&mut self, addr: u64, size: u32) -> Option<u64>;
+
+    /// Attempt to write `size` (`1 | 2 | 4 | 8`) little-endian bytes from `value` to physical MMIO `addr`.
+    fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool;
+}
+
 impl Default for JitStats {
     fn default() -> Self {
         Self {

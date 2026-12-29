@@ -554,7 +554,7 @@ fn set_mmio_watchpoint(
 
 /// Fast synchronous MMIO hook bypassing full JIT exit / watchpoint toggling for simple
 /// single-scalar reads and writes on non-VirtIO, non-PPB peripherals.
-#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+#[cfg(any(feature = "jit", feature = "wasm-jit"))]
 pub(crate) struct ChipFastMmio<'a> {
     pub(crate) chip_id: crate::ChipId,
     pub(crate) bus: &'a mut crate::bus::BusRouter,
@@ -564,7 +564,7 @@ pub(crate) struct ChipFastMmio<'a> {
     pub(crate) has_virtio: bool,
 }
 
-#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+#[cfg(any(feature = "jit", feature = "wasm-jit"))]
 impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     fn try_read(&mut self, addr: u64, size: u32) -> Option<u64> {
         if self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
@@ -622,12 +622,12 @@ impl Chip {
     /// user watchpoints, user code injectors, stub overrides, VirtIO, and guarded extensions are
     /// inactive.
     pub(crate) fn run_jit_slice(&mut self, max_insns: u64) -> Result<EmuExit, SysError> {
-        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        #[cfg(any(feature = "jit", feature = "wasm-jit"))]
         let priv_lvl = self.priv_level();
         let Some(jit) = self.jit.as_mut() else {
             return Ok(self.emu.run(max_insns));
         };
-        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        #[cfg(any(feature = "jit", feature = "wasm-jit"))]
         if !self.has_user_code_injector
             && !self.has_virtio_device
             && self.user_watchpoints.is_empty()

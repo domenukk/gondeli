@@ -16,6 +16,8 @@ use gndli_emu::{EmuExit, Emulator};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use gndli_sleigh::{ContextState, IsaInfo};
 
+#[cfg(feature = "cit-runtime")]
+use crate::abi::JitMmioHook;
 use crate::abi::JitStats;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::abi::{
@@ -26,11 +28,10 @@ use crate::code_paging::{CodePageTracker, VerifyCtx};
 use crate::error::JitError;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::helpers::{
-    JIT_HELPERS, JitHostState, JitMmioHook, NativeShadowTlb, NativeTlb, SharedDirectState,
-    SharedTlbToken, collect_shared_slots, helper_breakpoint_hook, helper_mem_load_pair,
-    helper_mem_store_pair, helper_mem_store_quad, helper_mem_store_span, helper_sdiv128,
-    helper_shadow_load, helper_shadow_store, helper_udiv128, helper_zero_cache_line,
-    pa_helpers_ptr,
+    JIT_HELPERS, JitHostState, NativeShadowTlb, NativeTlb, SharedDirectState, SharedTlbToken,
+    collect_shared_slots, helper_breakpoint_hook, helper_mem_load_pair, helper_mem_store_pair,
+    helper_mem_store_quad, helper_mem_store_span, helper_sdiv128, helper_shadow_load,
+    helper_shadow_store, helper_udiv128, helper_zero_cache_line, pa_helpers_ptr,
 };
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::l1::{
@@ -51,6 +52,8 @@ use crate::tiering::ExecTier;
 use crate::tiering::{JitConfig, TierController};
 #[cfg(feature = "cit-runtime")]
 use crate::wasm_jit::WasmJitBackend;
+#[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+use crate::wasm_jit::exec::WasmJitExec;
 
 /// Multi-tier JIT execution engine paired with a [`gndli_emu::Emulator`].
 ///
@@ -123,6 +126,8 @@ pub struct JitEngine {
     cranelift: Option<CraneliftCompiler>,
     #[cfg(feature = "cit-runtime")]
     pub(crate) wasm: WasmJitBackend,
+    #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+    pub(crate) wasm_exec: WasmJitExec,
 }
 
 impl JitEngine {
@@ -216,6 +221,8 @@ impl JitEngine {
             cranelift,
             #[cfg(feature = "cit-runtime")]
             wasm: WasmJitBackend::new(),
+            #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+            wasm_exec: WasmJitExec::new(),
         })
     }
 
@@ -257,7 +264,11 @@ impl JitEngine {
         {
             self.run_inner(emu, max_insns, None)
         }
-        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+        {
+            self.run_wasm_inner(emu, max_insns, None)
+        }
+        #[cfg(not(feature = "cit-runtime"))]
         {
             if max_insns == 0 {
                 return Ok(EmuExit::StepLimit);
@@ -271,14 +282,46 @@ impl JitEngine {
 
     /// Variant of [`Self::run`] supplying an optional [`JitMmioHook`] for direct single-scalar
     /// MMIO servicing from inside JIT memory helpers.
-    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    #[cfg(feature = "cit-runtime")]
     pub fn run_with_mmio<'m>(
         &mut self,
         emu: &mut Emulator,
         max_insns: u64,
         mmio: &mut (dyn JitMmioHook + 'm),
     ) -> Result<EmuExit, JitError> {
-        self.run_inner(emu, max_insns, Some(mmio))
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.run_inner(emu, max_insns, Some(mmio))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.run_wasm_inner(emu, max_insns, Some(mmio))
+        }
+    }
+
+    #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+    fn run_wasm_inner<'m>(
+        &mut self,
+        emu: &mut Emulator,
+        max_insns: u64,
+        mmio: Option<&mut (dyn JitMmioHook + 'm)>,
+    ) -> Result<EmuExit, JitError> {
+        if max_insns == 0 {
+            return Ok(EmuExit::StepLimit);
+        }
+        if emu.cpu().halted {
+            return Ok(EmuExit::Halted);
+        }
+        if emu.config().sanitizers.shadow_call_stack {
+            return self.run_tier0_only(emu, max_insns);
+        }
+        if let Some(exit) =
+            self.wasm_exec
+                .run(emu, max_insns, &self.config, mmio, &mut self.stats)?
+        {
+            return Ok(exit);
+        }
+        self.run_tier0_only(emu, max_insns)
     }
 
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]

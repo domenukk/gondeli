@@ -317,7 +317,11 @@ impl JitEngine {
                 Ok(0)
             }
         }
-        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+        {
+            Ok(self.wasm_exec.invalidate_range(start, len, &mut self.stats))
+        }
+        #[cfg(not(feature = "cit-runtime"))]
         {
             let _ignored = (start, len);
             Ok(0)
@@ -367,7 +371,13 @@ impl JitEngine {
             };
             self.code_pages.revalidate_after_tlb_flush(emu, &mut vctx)
         }
-        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+        {
+            self.wasm_exec.invalidate_all_tlb();
+            let _ignored = emu;
+            Ok(0)
+        }
+        #[cfg(not(feature = "cit-runtime"))]
         {
             let _ignored = emu;
             Ok(0)
@@ -399,7 +409,11 @@ impl JitEngine {
                 Ok(0)
             }
         }
-        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+        {
+            Ok(self.wasm_exec.flush_all(&mut self.stats))
+        }
+        #[cfg(not(feature = "cit-runtime"))]
         {
             Ok(0)
         }

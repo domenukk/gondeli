@@ -17,6 +17,7 @@ workspace = true
 default = ["gdb", "jit"]
 gdb = ["dep:gdbstub"]
 jit = ["gndli-jit/cit-runtime", "gndli-jit/cranelift"]
+wasm-jit = ["gndli-jit/cit-runtime"]
 dynamic-plugins = ["dep:libloading"]
 
 [dependencies]

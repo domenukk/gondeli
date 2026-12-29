@@ -7,7 +7,11 @@
 
 #![cfg(feature = "cit-runtime")]
 
+mod alu;
 mod emit;
+#[cfg(target_family = "wasm")]
+pub(crate) mod exec;
+mod float;
 mod pin;
 mod superblock;
 mod tlb;
@@ -78,9 +82,14 @@ pub struct WasmCompileOptions {
     pub enable_tlb: bool,
     /// Emit in-Wasm backward branches (`loop`/`br_if` and superblock back edges) with budget checks.
     pub enable_self_loop: bool,
-    /// Maximum basic blocks included in a compiled superblock (clamped to `1..=16`).
+    /// Enable extended lowering (scalar IEEE-754 float ops, ARM interworking returns, inline
+    /// safe `CALLOTHER`s, `StoreRamSpan`/`StoreRamPair`, and guarded-trap `BailIfNonZero`).
+    pub enable_extensions: bool,
+    /// When `true`, emit NaN bailouts on float arithmetic/comparisons for exact softfloat flags.
+    pub strict_fp: bool,
+    /// Maximum basic blocks included in a compiled superblock (clamped to `1..=32`).
     pub max_superblock_blocks: usize,
-    /// Maximum cumulative guest instructions traced into a superblock (clamped to `1..=128`).
+    /// Maximum cumulative guest instructions traced into a superblock (clamped to `1..=256`).
     pub max_superblock_insns: usize,
 }
 
@@ -90,6 +99,8 @@ impl Default for WasmCompileOptions {
             helpers: WasmHelperIndices::default(),
             enable_tlb: false,
             enable_self_loop: false,
+            enable_extensions: false,
+            strict_fp: true,
             max_superblock_blocks: 1,
             max_superblock_insns: 64,
         }
@@ -97,8 +108,9 @@ impl Default for WasmCompileOptions {
 }
 
 impl WasmCompileOptions {
-    /// Returns high-throughput options enabling the inline TLB, self-loops, and `16`-block /
-    /// `128`-instruction superblocks (requires a `48`-byte `WasmJitCtx`).
+    /// Returns high-throughput options enabling the inline TLB, self-loops, extended float/ARM
+    /// lowering, and `32`-block / `256`-instruction superblocks (requires a `48`-byte
+    /// `WasmJitCtx`).
     #[inline]
     #[must_use]
     pub const fn fast() -> Self {
@@ -110,8 +122,10 @@ impl WasmCompileOptions {
             },
             enable_tlb: true,
             enable_self_loop: true,
-            max_superblock_blocks: 16,
-            max_superblock_insns: 128,
+            enable_extensions: true,
+            strict_fp: true,
+            max_superblock_blocks: 32,
+            max_superblock_insns: 256,
         }
     }
 }

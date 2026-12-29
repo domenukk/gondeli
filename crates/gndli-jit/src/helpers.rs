@@ -13,13 +13,11 @@ use gndli_core::{Address, AddressSpaceId};
 use gndli_emu::{EmuExit, MemAccessFault, ShadowState, SoftMmu};
 
 use crate::abi::{
-    GUEST_PAGE_TAG_MASK, JitContext, JitExitReason, JitHelpers, NativeTlbEntry, STORE_STATUS_ABORT,
-    STORE_STATUS_OK, STORE_STATUS_SMC,
+    GUEST_PAGE_TAG_MASK, JitContext, JitExitReason, JitHelpers, JitMmioHook, NativeTlbEntry,
+    STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC,
 };
 
-pub(crate) use crate::helpers_direct::{
-    JitMmioHook, SharedDirectState, SharedTlbToken, collect_shared_slots,
-};
+pub(crate) use crate::helpers_direct::{SharedDirectState, SharedTlbToken, collect_shared_slots};
 pub(crate) use crate::helpers_tlb::{
     NativeShadowTlb, NativeTlb, ShadowPins, invalidate_shadow_pfn, update_shadow_slot,
 };

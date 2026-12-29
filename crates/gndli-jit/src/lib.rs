@@ -16,7 +16,7 @@ mod engine_ctrl;
 pub mod error;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod helpers;
-#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[cfg(feature = "cit-runtime")]
 mod helpers_direct;
 #[cfg(all(
     feature = "cit-runtime",
@@ -109,13 +109,11 @@ pub use abi::ShadowJitFrame;
 pub use abi::{
     BlockKey, CompactBlockKey, DEFAULT_TLB_ENTRIES, GUEST_PAGE_OFFSET_MASK, GUEST_PAGE_SIZE,
     GUEST_PAGE_TAG_MASK, INTERCEPT_CALLOTHER, JitContext, JitEntryFn, JitExitReason, JitHelpers,
-    JitStats, NativeTlbEntry, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC,
+    JitMmioHook, JitStats, NativeTlbEntry, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC,
     TLB_INVALID_TAG,
 };
 pub use engine::JitEngine;
 pub use error::JitError;
-#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-pub use helpers_direct::JitMmioHook;
 pub use pcode_opt::{
     BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand,
     OptOptions, UndoSlot, eval_const_alu, is_scalar_size, optimize_block, sext_to_i64, width_mask,

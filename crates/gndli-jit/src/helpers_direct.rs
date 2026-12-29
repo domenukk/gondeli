@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cooperative direct-RAM TLB leases and optional direct MMIO hook for native JIT slices.
 
+#[cfg(not(target_family = "wasm"))]
 use std::ptr;
 
 use gndli_core::AddressSpaceId;
 use gndli_emu::{SharedDirectPage, SharedRamDirectGuard, SharedRamRegion, SoftMmu};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::abi::{GUEST_PAGE_TAG_MASK, NativeTlbEntry};
+#[cfg(not(target_family = "wasm"))]
 use crate::helpers::JitHostState;
 
 /// FNV-1a 64-bit offset basis used to fingerprint attached shared-RAM slot layouts and epochs.
@@ -18,23 +21,6 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 #[inline]
 const fn mix_u64(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(FNV_PRIME)
-}
-
-/// Optional synchronous callback servicing single-scalar, non-straddling MMIO accesses directly
-/// from JIT memory helpers without exiting back to the outer chip loop.
-///
-/// Implementations must return `None` / `false` whenever the access should fall back to the full
-/// watchpoint exit path (for example, user watchpoints, straddling accesses, VirtIO notify,
-/// guarded-level checks, or peripherals requiring immediate IRQ/privilege re-evaluation).
-/// `try_read` executes while cooperative `SharedRamRegion` direct guards may be held and must not
-/// synchronously acquire blocking `SharedRamRegion` locks on the same thread; `try_write` runs
-/// with direct guards released so DMA-triggering register writes may safely access shared RAM.
-pub trait JitMmioHook {
-    /// Attempt to read `size` (`1 | 2 | 4 | 8`) little-endian bytes from physical MMIO `addr`.
-    fn try_read(&mut self, addr: u64, size: u32) -> Option<u64>;
-
-    /// Attempt to write `size` (`1 | 2 | 4 | 8`) little-endian bytes from `value` to physical MMIO `addr`.
-    fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool;
 }
 
 /// Coherence token certifying that persistent `NativeTlb` entries pointing into attached
@@ -321,6 +307,7 @@ impl<'r> SharedDirectState<'r> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl JitHostState<'_, '_, '_> {
     #[inline]
     pub(crate) fn try_shared_load_and_fill(

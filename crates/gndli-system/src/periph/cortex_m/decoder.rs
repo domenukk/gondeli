@@ -16,6 +16,10 @@ use gndli_sleigh::{
 use crate::arm_sys_dec::ARM_SYS_USEROP_NAME;
 
 use super::cm_shadow_regs;
+use super::decode_helpers::{
+    ExclusiveKind, classify_thumb32_exclusive, ensure_userop, has_relative_branch_to_end,
+    is_thumb32_logical_s, is_vcmp_f, is_vcvt_f32_to_i32, is_vfp_thumb32, trace_sp_const_delta,
+};
 
 /// Synthetic `CALLOTHER` userop dispatched by [`CortexMSysDecoder`] for M-profile ops.
 pub(crate) const CM_SYS_USEROP_NAME: &str = "__gndli_cm_sys";
@@ -143,7 +147,7 @@ impl CortexMSysDecoder {
             isa.unique_base.wrapping_add(UNIQ_PATCH_BASE_OFFSET)
         };
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gndli-cortex-m-sys-dec-v4\0");
+        hasher.update(b"gndli-cortex-m-sys-dec-v5\0");
         hasher.update(&[u8::from(fp_enabled), u8::from(check_stack_limit)]);
         hasher.update(&inner.spec_digest());
         let digest = *hasher.finalize().as_bytes();
@@ -504,7 +508,42 @@ impl CortexMSysDecoder {
         });
     }
 
-    fn append_stack_limit_guard(&self, d: &mut DecodedInst) {
+    fn emit_stkof_guard_ops(
+        &self,
+        checked_sp: Varnode,
+        use_rel_skip: bool,
+        next_off: u64,
+    ) -> [PcodeInst; 3] {
+        let ok = self.u(51, 1);
+        let target = if use_rel_skip {
+            self.c(2, 4)
+        } else {
+            Varnode {
+                space: self.ram_space,
+                offset: next_off,
+                size: 4,
+            }
+        };
+        [
+            PcodeInst {
+                op: PcodeOp::IntLessEqual,
+                output: Some(ok),
+                inputs: vec![self.splim_vn, checked_sp],
+                target_space: None,
+                user_op: None,
+            },
+            PcodeInst {
+                op: PcodeOp::CBranch,
+                output: None,
+                inputs: vec![target, ok],
+                target_space: None,
+                user_op: None,
+            },
+            self.callother_op(CM_OP_STKOF, 0, 0),
+        ]
+    }
+
+    fn append_stack_limit_guard(&self, d: &mut DecodedInst, entry_ctx: ContextState) {
         if !self.check_stack_limit {
             return;
         }
@@ -528,30 +567,48 @@ impl CortexMSysDecoder {
         }) {
             return;
         }
-        let ok = self.u(6, 1);
         let next_off = d.addr.offset.wrapping_add(u64::from(d.len));
-        d.ops.push(PcodeInst {
-            op: PcodeOp::IntLessEqual,
-            output: Some(ok),
-            inputs: vec![self.splim_vn, sp_vn],
-            target_space: None,
-            user_op: None,
+        let prefix = self.leading_it_prefix_len(d, entry_ctx);
+        let body = &d.ops[prefix..];
+        let first_store = body.iter().position(|o| o.op == PcodeOp::Store);
+        let Some(store_rel) = first_store else {
+            d.ops
+                .extend(self.emit_stkof_guard_ops(sp_vn, true, next_off));
+            return;
+        };
+        let has_rel_branch = body.iter().any(|o| {
+            matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch)
+                && o.inputs
+                    .first()
+                    .is_some_and(|v| v.space == self.const_space)
         });
-        d.ops.push(PcodeInst {
-            op: PcodeOp::CBranch,
-            output: None,
-            inputs: vec![
-                Varnode {
-                    space: self.ram_space,
-                    offset: next_off,
-                    size: 4,
-                },
-                ok,
-            ],
-            target_space: None,
-            user_op: None,
-        });
-        d.ops.push(self.callother_op(CM_OP_STKOF, 0, 0));
+        if !has_rel_branch {
+            let sp_written_after = body[store_rel..].iter().any(|o| o.output == Some(sp_vn));
+            if !sp_written_after {
+                let guard = self.emit_stkof_guard_ops(sp_vn, true, next_off);
+                let ins_at = prefix + store_rel;
+                d.ops.splice(ins_at..ins_at, guard);
+                return;
+            }
+            if let Some(delta) = trace_sp_const_delta(body, sp_vn, self.const_space)
+                && delta < 0
+            {
+                let cand_sp = self.u(50, 4);
+                let sub_op = PcodeInst {
+                    op: PcodeOp::IntSub,
+                    output: Some(cand_sp),
+                    inputs: vec![sp_vn, self.c(delta.unsigned_abs(), 4)],
+                    target_space: None,
+                    user_op: None,
+                };
+                let [cmp_op, br_op, trap_op] = self.emit_stkof_guard_ops(cand_sp, true, next_off);
+                d.ops
+                    .splice(prefix..prefix, [sub_op, cmp_op, br_op, trap_op]);
+                return;
+            }
+        }
+        d.ops
+            .extend(self.emit_stkof_guard_ops(sp_vn, false, next_off));
     }
 
     fn decode_thumb16(&self, d: &mut DecodedInst, h: u16, entry_ctx: ContextState) {
@@ -1011,149 +1068,7 @@ impl Decoder for CortexMSysDecoder {
         } else if d.len == 2 {
             self.decode_thumb16(&mut d, hw1, ctx);
         }
-        self.append_stack_limit_guard(&mut d);
+        self.append_stack_limit_guard(&mut d, ctx);
         Ok(d)
     }
-}
-
-fn ensure_userop(isa: &mut IsaInfo, name: &str) -> UserOpId {
-    let idx = isa
-        .user_ops
-        .iter()
-        .position(|existing| existing == name)
-        .unwrap_or_else(|| {
-            let next = isa.user_ops.len();
-            isa.user_ops.push(name.to_string());
-            next
-        });
-    UserOpId(idx as u32)
-}
-
-fn has_relative_branch_to_end(d: &DecodedInst, const_space: AddressSpaceId) -> bool {
-    let orig_len = d.ops.len() as i64;
-    for (idx, op) in d.ops.iter().enumerate() {
-        if matches!(op.op, PcodeOp::Branch | PcodeOp::CBranch)
-            && let Some(target) = op.inputs.first()
-            && target.space == const_space
-        {
-            let rel = target.offset as i64;
-            if (idx as i64).wrapping_add(rel) >= orig_len {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-const fn is_thumb32_logical_s(hw1: u16, hw2: u16) -> bool {
-    if (hw2 & 0x8000) != 0 || (hw1 & 0x0010) == 0 {
-        return false;
-    }
-    let op = (hw1 >> 5) & 0xf;
-    let is_mod_imm = (hw1 & 0xfa00) == 0xf000;
-    let is_shifted_reg = (hw1 & 0xfe00) == 0xea00;
-    (is_mod_imm || is_shifted_reg) && op <= 4
-}
-
-#[derive(Clone, Copy)]
-enum ExclusiveKind {
-    Load,
-    Store,
-    StoreRelease,
-}
-
-#[derive(Clone, Copy)]
-struct ExclusiveInfo {
-    is_store: ExclusiveKind,
-    rn: u8,
-    extra: u64,
-}
-
-const fn classify_thumb32_exclusive(hw1: u16, hw2: u16) -> Option<ExclusiveInfo> {
-    let rn = (hw1 & 0xf) as u8;
-    let rn64 = rn as u64;
-    let hi = hw1 >> 4;
-    let op2 = (hw2 >> 4) & 0xf;
-    match hi {
-        // `LDREX Rt, [Rn, #imm8*4]`
-        0xe85 if (hw2 & 0x0f00) == 0x0f00 => {
-            let imm8 = (hw2 & 0xff) as u64;
-            let rt = ((hw2 >> 12) & 0xf) as u64;
-            Some(ExclusiveInfo {
-                is_store: ExclusiveKind::Load,
-                rn,
-                extra: 4 | (rn64 << 4) | (rt << 8) | ((imm8 << 2) << 16),
-            })
-        }
-        // `STREX Rd, Rt, [Rn, #imm8*4]`
-        0xe84 => {
-            let imm8 = (hw2 & 0xff) as u64;
-            let rt = ((hw2 >> 12) & 0xf) as u64;
-            let rd = ((hw2 >> 8) & 0xf) as u64;
-            Some(ExclusiveInfo {
-                is_store: ExclusiveKind::Store,
-                rn,
-                extra: 4 | (rn64 << 4) | (rt << 8) | (rd << 12) | ((imm8 << 2) << 16),
-            })
-        }
-        // `LDREXB`/`LDREXH`/`LDAEXB`/`LDAEXH`/`LDAEX`
-        0xe8d if (hw2 & 0x0f0f) == 0x0f0f => {
-            let width = match op2 {
-                0x4 | 0xc => 1u64,
-                0x5 | 0xd => 2u64,
-                0xe => 4u64,
-                _ => return None,
-            };
-            let rt = ((hw2 >> 12) & 0xf) as u64;
-            Some(ExclusiveInfo {
-                is_store: ExclusiveKind::Load,
-                rn,
-                extra: width | (rn64 << 4) | (rt << 8),
-            })
-        }
-        // `STREXB`/`STREXH`/`STLEXB`/`STLEXH`/`STLEX` and `STLB`/`STLH`/`STL`
-        0xe8c if (hw2 & 0x0f00) == 0x0f00 => {
-            if matches!(op2, 0x8..=0xa) && (hw2 & 0xf) == 0xf {
-                return Some(ExclusiveInfo {
-                    is_store: ExclusiveKind::StoreRelease,
-                    rn,
-                    extra: 0,
-                });
-            }
-            let width = match op2 {
-                0x4 | 0xc => 1u64,
-                0x5 | 0xd => 2u64,
-                0xe => 4u64,
-                _ => return None,
-            };
-            let rt = ((hw2 >> 12) & 0xf) as u64;
-            let rd = (hw2 & 0xf) as u64;
-            Some(ExclusiveInfo {
-                is_store: ExclusiveKind::Store,
-                rn,
-                extra: width | (rn64 << 4) | (rt << 8) | (rd << 12),
-            })
-        }
-        _ => None,
-    }
-}
-
-const fn is_vfp_thumb32(hw1: u16, hw2: u16) -> bool {
-    let cp = (hw2 >> 8) & 0xf;
-    if cp != 0xa && cp != 0xb {
-        return false;
-    }
-    matches!(hw1 >> 8, 0xec..=0xef | 0xfc..=0xff)
-}
-
-const fn is_vcmp_f(hw1: u16, hw2: u16) -> bool {
-    let is_reg = (hw1 & 0xffbf) == 0xeeb4 && (hw2 & 0x0e50) == 0x0a40;
-    let is_zero = (hw1 & 0xffbf) == 0xeeb5 && (hw2 & 0x0e7f) == 0x0a40;
-    is_reg || is_zero
-}
-
-const fn is_vcvt_f32_to_i32(hw1: u16, hw2: u16) -> bool {
-    let std_cvt = (hw1 & 0xffbe) == 0xeebc && (hw2 & 0x0f50) == 0x0a40;
-    let dir_cvt = (hw1 & 0xffbc) == 0xfebc && (hw2 & 0x0f50) == 0x0a40;
-    std_cvt || dir_cvt
 }

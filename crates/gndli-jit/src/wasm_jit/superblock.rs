@@ -20,10 +20,10 @@ use crate::pcode_opt::{
 use super::emit::is_inst_supported;
 use super::{BuiltUnitModule, WasmCompileOptions, build_wasm_unit_module};
 
-const MAX_BLOCKS_CAP: usize = 16;
-const MAX_INSNS_CAP: usize = 128;
+const MAX_BLOCKS_CAP: usize = 32;
+const MAX_INSNS_CAP: usize = 256;
 const MAX_TRACE_DISTANCE: u64 = 1024 * 1024;
-const MAX_INST_SPAN: usize = 32;
+const MAX_INST_SPAN: usize = 64;
 
 /// Contiguous guest virtual-address byte range covered by a compiled Wasm unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +149,14 @@ pub fn compile_opt_unit_for_host(
     Ok(assemble_compiled_unit(&selected, built, opts.enable_tlb))
 }
 
+/// Compiled host module pairing the `cit` [`BuiltWasmJitModule`] (ready for
+/// `WasmJitArena::publish`) with its decoded [`WasmCompiledUnit`] metadata.
+#[cfg(target_family = "wasm")]
+pub(crate) struct CompiledHostModule {
+    pub(crate) module: BuiltWasmJitModule,
+    pub(crate) unit: WasmCompiledUnit,
+}
+
 /// Traces up to `opts.max_superblock_blocks` / `opts.max_superblock_insns` starting at
 /// `(entry_pc, ctx_w0)` via deterministic BFS over `emu`'s shared decode cache (stopping at
 /// breakpoints, indirect branches, calls/returns, context changes, and decode failures) and
@@ -166,6 +174,94 @@ pub fn compile_block_for_host(
     ctx_w0: u32,
     opts: WasmCompileOptions,
 ) -> Result<WasmCompiledUnit, JitError> {
+    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts)?;
+    Ok(finalize_compiled_unit(
+        selected_meta,
+        built,
+        opts.enable_tlb,
+    ))
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn compile_built_unit_for_host(
+    emu: &mut Emulator,
+    entry_pc: u64,
+    ctx_w0: u32,
+    opts: WasmCompileOptions,
+) -> Result<CompiledHostModule, JitError> {
+    let (selected_meta, built) = compile_traced_unit(emu, entry_pc, ctx_w0, opts)?;
+    let module = built.module.clone();
+    let unit = finalize_compiled_unit(selected_meta, built, opts.enable_tlb);
+    Ok(CompiledHostModule { module, unit })
+}
+
+struct SelectedUnitMeta {
+    entry_pc: u64,
+    ctx_w0: u32,
+    insn_count: u32,
+    min_regs_bytes: u32,
+    min_unique_bytes: u32,
+    covered_ranges: Vec<WasmCodeRange>,
+    block_count: u32,
+}
+
+fn collect_selected_meta(selected: &[&OptBlock]) -> SelectedUnitMeta {
+    let first = selected[0];
+    let mut insn_count = 0usize;
+    let mut min_regs_bytes = 0usize;
+    let mut min_unique_bytes = 0usize;
+    let mut raw_ranges = Vec::new();
+    for blk in selected {
+        insn_count = insn_count.saturating_add(blk.insts.len());
+        min_regs_bytes = min_regs_bytes.max(blk.min_regs_bytes);
+        min_unique_bytes = min_unique_bytes.max(blk.min_unique_bytes);
+        for inst in &blk.insts {
+            let len = inst.fallthrough_pc.wrapping_sub(inst.pc) & blk.addr_mask;
+            if len > 0 {
+                raw_ranges.push(WasmCodeRange {
+                    start: inst.pc,
+                    len,
+                });
+            }
+        }
+    }
+    SelectedUnitMeta {
+        entry_pc: first.entry_pc,
+        ctx_w0: first.entry_ctx.words[0],
+        insn_count: u32::try_from(insn_count).unwrap_or(u32::MAX),
+        min_regs_bytes: u32::try_from(min_regs_bytes).unwrap_or(u32::MAX),
+        min_unique_bytes: u32::try_from(min_unique_bytes).unwrap_or(u32::MAX),
+        covered_ranges: merge_code_ranges(raw_ranges),
+        block_count: selected.len() as u32,
+    }
+}
+
+fn finalize_compiled_unit(
+    meta: SelectedUnitMeta,
+    built: BuiltUnitModule,
+    uses_tlb: bool,
+) -> WasmCompiledUnit {
+    WasmCompiledUnit {
+        entry_pc: meta.entry_pc,
+        ctx_w0: meta.ctx_w0,
+        wasm_bytes: built.module.wasm_bytes,
+        insn_count: meta.insn_count,
+        min_regs_bytes: meta.min_regs_bytes,
+        min_unique_bytes: meta.min_unique_bytes,
+        covered_ranges: meta.covered_ranges,
+        exit_targets: built.exit_targets,
+        block_count: meta.block_count,
+        has_self_loop: built.has_self_loop,
+        uses_tlb,
+    }
+}
+
+fn compile_traced_unit(
+    emu: &mut Emulator,
+    entry_pc: u64,
+    ctx_w0: u32,
+    opts: WasmCompileOptions,
+) -> Result<(SelectedUnitMeta, BuiltUnitModule), JitError> {
     let info = emu.isa_info();
     let default_space = info.default_space;
     let const_space = info.const_space;
@@ -207,9 +303,31 @@ pub fn compile_block_for_host(
     };
 
     let traced = trace_blocks_bfs(emu, &meta, opts)?;
+    let fp_cfg = emu.cpu().fp;
+    let strict_fp = fp_cfg.strict_softfloat && opts.strict_fp;
+    let fp_allowed = matches!(
+        fp_cfg.rounding_mode,
+        gndli_emu::RoundingMode::NearestTiesToEven
+    ) && !fp_cfg.ftz
+        && !fp_cfg.daz
+        && !fp_cfg.default_nan
+        && !strict_fp;
+    let mut emit_opts = opts;
+    emit_opts.strict_fp = strict_fp;
     let isa = emu.isa_info();
     let opt_cfg = OptOptions::default();
-    let policy = LowerPolicy::default();
+    let policy = if emit_opts.enable_extensions {
+        LowerPolicy {
+            inline_safe_callothers: true,
+            single_vcpu: true,
+            allow_wide_store: emit_opts.enable_tlb,
+            allow_tier2_ext: true,
+            allow_float: fp_allowed,
+            strict_fp,
+        }
+    } else {
+        LowerPolicy::default()
+    };
     let mut opt_blocks = Vec::with_capacity(traced.len());
     for (idx, blk) in traced.iter().enumerate() {
         let span = blk.end.wrapping_sub(blk.start) & addr_mask;
@@ -238,7 +356,10 @@ pub fn compile_block_for_host(
         }
         opt_blocks.push(opt);
     }
-    compile_opt_unit_for_host(&opt_blocks, opts)
+    let selected = select_opt_blocks(&opt_blocks, emit_opts)?;
+    let meta = collect_selected_meta(&selected);
+    let built = build_wasm_unit_module(&selected, emit_opts)?;
+    Ok((meta, built))
 }
 
 fn select_opt_blocks(

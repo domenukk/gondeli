@@ -683,6 +683,7 @@ pub(crate) fn coalesce_contiguous_store_spans(
                 writes.push((dst, next_ver));
                 next_ver = next_ver.saturating_add(1);
             }
+            OptOp::BailIfNonZero { .. } if stores.is_empty() => {}
             _ => {
                 saw_other_mem_or_ctrl = true;
                 break;

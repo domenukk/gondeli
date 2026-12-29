@@ -16,8 +16,8 @@ pub(crate) use crate::pcode_passes::UniqueComponent;
 pub use crate::pcode_passes::eval_const_alu;
 use crate::pcode_passes::{
     InstLowerCtx, apply_x86_shift_of_fixup, collect_undo_slots, eliminate_dead_stores,
-    fold_unique_constants, lower_one_op, map_unique, pack_unique_offsets_into, reads_undef_pc,
-    single_leading_skip_branch_idx,
+    fold_unique_constants, is_guarded_trap_pair, lower_guarded_trap_cond, lower_one_op, map_unique,
+    pack_unique_offsets_into, reads_undef_pc, single_leading_skip_branch_idx,
 };
 use crate::tier2_float::float_may_bail_for;
 
@@ -596,8 +596,15 @@ fn lower_inst(
     let mut has_intra_branch = false;
     let mut may_fault_any = false;
     let is_arm = matches!(isa.arch, ArchId::Arm | ArchId::Thumb);
-    let dec_skip =
-        single_leading_skip_branch_idx(&dec.ops, isa, dec.addr.space, inst_next, addr_mask);
+    let allow_guarded_trap = policy.inline_safe_callothers && policy.allow_tier2_ext;
+    let dec_skip = single_leading_skip_branch_idx(
+        &dec.ops,
+        isa,
+        dec.addr.space,
+        inst_next,
+        addr_mask,
+        allow_guarded_trap,
+    );
     if reads_undef_pc(&dec.ops, scratch.pc_vn, dec_skip) {
         return bail("direct pc register read");
     }
@@ -636,16 +643,49 @@ fn lower_inst(
         policy,
         zero_regs,
     };
-    let has_raw_branch = raw_ops
-        .iter()
-        .any(|o| matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch));
+    let has_raw_branch = raw_ops.iter().enumerate().any(|(i, o)| {
+        matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch)
+            && !(allow_guarded_trap
+                && is_guarded_trap_pair(&raw_ops, i, isa, dec.addr.space, inst_next, addr_mask))
+    });
     let raw_skip = has_raw_branch
         .then(|| {
-            single_leading_skip_branch_idx(&raw_ops, isa, dec.addr.space, inst_next, addr_mask)
+            single_leading_skip_branch_idx(
+                &raw_ops,
+                isa,
+                dec.addr.space,
+                inst_next,
+                addr_mask,
+                allow_guarded_trap,
+            )
         })
         .flatten();
+    let mut skip_next_op = false;
     for (op_idx, pinst) in raw_ops.iter().enumerate() {
+        if skip_next_op {
+            skip_next_op = false;
+            continue;
+        }
         let allow_co = !has_raw_branch || raw_skip.is_some_and(|g| op_idx > g);
+        if allow_guarded_trap
+            && allow_co
+            && is_guarded_trap_pair(&raw_ops, op_idx, isa, dec.addr.space, inst_next, addr_mask)
+        {
+            let cond = match map_operand(pinst.inputs[1], isa, comps, &mut min_regs) {
+                Ok(c) => c,
+                Err(reason) => return bail(reason),
+            };
+            let pair = match lower_guarded_trap_cond(cond, &mut uniq_end) {
+                Ok(pair) => pair,
+                Err(reason) => return bail(reason),
+            };
+            ops.extend(pair);
+            has_mem_after_store |= store_count > 0;
+            may_fault_any = true;
+            last_const_copy = None;
+            skip_next_op = true;
+            continue;
+        }
         if pinst.op == PcodeOp::CallOther
             && policy.inline_safe_callothers
             && pinst.output.is_none()
