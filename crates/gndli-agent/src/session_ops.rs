@@ -692,7 +692,7 @@ impl ProjectSession {
     where
         F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
     {
-        let mut inner = self.lock()?;
+        let inner = self.lock()?;
         if inner.sandbox_mode.is_secure() {
             return Err(AgentError::InvalidArgument(format!(
                 "{SANDBOX_VIOLATION_PREFIX}GDB TCP server (emu_serve_gdb) is forbidden in --secure mode"
@@ -713,6 +713,7 @@ impl ProjectSession {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let mut inner = inner;
             let prepared = prepare_emu_gdb(&mut inner, req, bind_addr, enable_ttd)?;
             drop(inner);
             prepared.serve(monitor, on_bound)
@@ -907,7 +908,7 @@ impl ProjectSession {
     where
         F: FnOnce(SocketAddr, bool) -> Result<(), AgentError>,
     {
-        let mut inner = self.lock()?;
+        let inner = self.lock()?;
         if inner.sandbox_mode.is_secure() {
             return Err(AgentError::InvalidArgument(format!(
                 "{SANDBOX_VIOLATION_PREFIX}GDB TCP server (sys_serve_gdb) is forbidden in --secure mode"
@@ -925,6 +926,7 @@ impl ProjectSession {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let mut inner = inner;
             let prepared = prepare_sys_gdb(&mut inner, req, bind_addr, san_cfg)?;
             drop(inner);
             prepared.serve(monitor, on_bound)

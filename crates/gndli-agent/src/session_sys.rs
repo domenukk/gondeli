@@ -1,8 +1,7 @@
 //! Full-system board builders (with optional `use_jit`) and GDB RSP TCP server helpers.
 
-use std::net::SocketAddr;
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
@@ -37,7 +36,9 @@ use crate::error::AgentError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::SANDBOX_VIOLATION_PREFIX;
 use crate::session::{SessionInner, load_isa_into_cache};
-use crate::session_emu::{EmuRunRequest, SysBootRequest};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::session_emu::EmuRunRequest;
+use crate::session_emu::SysBootRequest;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::session_emu::{populate_emu_from_request, resolve_emu_isa};
 pub use crate::session_sys_interactive::{

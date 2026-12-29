@@ -258,16 +258,38 @@ class TestGndliBindings(unittest.TestCase):
             elf = Path(td) / "hello.elf"
             src.write_text('#include <stdio.h>\nint main(int argc, char **argv){printf("hi:%d:%s\\n", argc, argv[1]); return 7;}\n', encoding="utf-8")
             subprocess.run([gcc, "-O2", "-static", str(src), "-o", str(elf)], check=True)
+            elf_bytes = elf.read_bytes()
             cache = Path(td) / "cache"
             with Emulator("x86_64", sleigh_dir=sd, cache_dir=cache) as emu:
-                info = emu.load_elf(elf.read_bytes(), argv=["hello", "gondeli"])
+                info = emu.load_elf(elf_bytes, argv=["hello", "gondeli"])
                 self.assertIn("entry", info)
                 emu.set_jit(True)
                 res = emu.run(50_000_000)
-                self.assertEqual(res["exit_code"], 7)
                 stdio = emu.linux_stdio()
-                self.assertEqual(stdio["stdout"], "hi:2:gondeli\n")
-                self.assertEqual(stdio["exit_code"], 7)
+                if res["exit_code"] != 7:
+                    pc = emu.pc
+                    raw_hex = ""
+                    disasm_txt = ""
+                    try:
+                        raw = emu.mem_read(pc, 16)
+                        raw_hex = raw.hex()
+                        insns = gndli.disasm_bytes("x86_64", raw, addr=pc, sleigh_dir=sd)
+                        if insns:
+                            disasm_txt = f"{insns[0].mnemonic} {insns[0].op_str}".strip()
+                    except (GndliError, OSError, ValueError) as exc:
+                        disasm_txt = f"<err: {exc}>"
+                    regs = {r: hex(emu.reg_read(r)) for r in ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RSP", "RBP")}
+                    with Emulator("x86_64", sleigh_dir=sd, cache_dir=cache) as emu_t0:
+                        emu_t0.load_elf(elf_bytes, argv=["hello", "gondeli"])
+                        t0_res = emu_t0.run(50_000_000)
+                        t0_stdio = emu_t0.linux_stdio()
+                    self.fail(
+                        f"unexpected linux-user exit: res={res!r} pc={pc:#x} bytes={raw_hex} "
+                        f"insn={disasm_txt!r} regs={regs} info={info!r} stdio={stdio!r} "
+                        f"jit_stats={emu.jit_stats()!r} tier0_res={t0_res!r} tier0_stdio={t0_stdio!r}"
+                    )
+                self.assertEqual(stdio["stdout"], "hi:2:gondeli\n", f"res={res!r} stdio={stdio!r}")
+                self.assertEqual(stdio["exit_code"], 7, f"res={res!r} stdio={stdio!r}")
                 self.assertEqual(check_no_rwx(), 0)
 
     def test_machine_multichip_mmio_reset_snapshot_and_ttd(self) -> None:
