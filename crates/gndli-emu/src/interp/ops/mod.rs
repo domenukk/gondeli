@@ -301,6 +301,10 @@ impl Emulator {
                     }
                 };
                 let is_neon_addlv = matches!(name, "NEON_uaddlv" | "NEON_saddlv");
+                let masked_elem = crate::overlay_avx::masked_store_elem_bytes(name);
+                let vex_hi_vn = inst.output.and_then(|out_vn| {
+                    crate::overlay_avx::vex_zero_extend_upper_varnode(&self.info, name, out_vn)
+                });
                 let pc_before = self.cpu.pc;
                 let smc_before_op = self.mmu.smc_event_count();
                 let epoch_before_op = self.mmu.tlb_epoch();
@@ -326,7 +330,61 @@ impl Emulator {
                 match outcome {
                     UserOpOutcome::Continue(Some(val)) => {
                         if let Some(out_vn) = inst.output {
+                            if let Some(elem) = masked_elem
+                                && let Some(next_op) = decoded.ops.get(op_idx + 1)
+                                && next_op.op == PcodeOp::Store
+                                && next_op.inputs.get(2) == Some(&out_vn)
+                                && let Some(&ptr_vn) = next_op.inputs.get(1)
+                                && let Some(space_id) = next_op.target_space
+                            {
+                                let sp = self.space_access_info(space_id, addr, "Store")?;
+                                if sp.kind == AddressSpaceKind::Ram {
+                                    let word_addr = self.read_operand(ptr_vn, addr)?.as_u64();
+                                    let base_addr = word_addr
+                                        .checked_mul(u64::from(sp.wordsize))
+                                        .ok_or(EmuExit::MemFault {
+                                        addr: Address::new(space_id, word_addr),
+                                        kind: MemFaultKind::AddressOverflow,
+                                    })?;
+                                    let mask_b = args.first().map_or(&[][..], Value::as_le_bytes);
+                                    let val_b = val.as_le_bytes();
+                                    let total = (out_vn.size as usize)
+                                        .min(val_b.len())
+                                        .min(MAX_VALUE_BYTES);
+                                    for lane in 0..(total / elem) {
+                                        let off = lane * elem;
+                                        if (mask_b.get(off + elem - 1).copied().unwrap_or(0) & 0x80)
+                                            != 0
+                                        {
+                                            let lane_addr = base_addr
+                                                .checked_add(off as u64)
+                                                .ok_or(EmuExit::MemFault {
+                                                    addr: Address::new(space_id, base_addr),
+                                                    kind: MemFaultKind::AddressOverflow,
+                                                })?;
+                                            self.write_mmu_bytes(
+                                                Address::new(space_id, lane_addr),
+                                                &val_b[off..off + elem],
+                                                elem as u32,
+                                            )?;
+                                        }
+                                    }
+                                    return Ok(OpFlow::JumpOp(op_idx + 2));
+                                }
+                            }
                             self.write_output(out_vn, &val, addr)?;
+                            if let Some(hi_vn) = vex_hi_vn
+                                && let Ok(rem) = validate_width(hi_vn.size as usize)
+                            {
+                                self.write_output(hi_vn, &Value::zero(rem), addr)?;
+                                if self.shadow.mode().is_enabled() {
+                                    self.shadow.set_reg_range(
+                                        hi_vn.offset as usize,
+                                        usize::from(rem),
+                                        0,
+                                    );
+                                }
+                            }
                             // Upstream Ghidra 12.2 `AARCH64neon.sinc` omits trailing `zext_z*(Zd)`
                             // on `saddlv`/`uaddlv` scalar across-vector reductions; zero upper
                             // bytes of the enclosing SIMD/SVE register per ARMv8-A semantics.

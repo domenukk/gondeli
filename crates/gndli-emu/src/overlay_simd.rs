@@ -1,4 +1,4 @@
-//! Clean-room SSE2, AArch64 NEON, and ARM coprocessor `CALLOTHER` user-op helpers.
+//! SSE2, AVX/AVX2, AArch64 NEON, and ARM coprocessor `CALLOTHER` user-op helpers.
 
 use gndli_core::Varnode;
 use gndli_sleigh::{ExecutionFidelity, IsaInfo};
@@ -231,7 +231,7 @@ pub(crate) fn try_handle_arch_userop(
             Ok(None)
         }
 
-        _ => Ok(None),
+        _ => crate::overlay_avx::try_handle_x86_avx_userop(name, args, out_len, ctx),
     }
 }
 

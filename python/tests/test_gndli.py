@@ -271,7 +271,7 @@ class TestGndliBindings(unittest.TestCase):
                     raw_hex = ""
                     disasm_txt = ""
                     try:
-                        raw = emu.mem_read(pc, 16)
+                        raw = emu.mem_read(pc, 32)
                         raw_hex = raw.hex()
                         insns = gndli.disasm_bytes("x86_64", raw, addr=pc, sleigh_dir=sd)
                         if insns:

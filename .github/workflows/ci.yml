@@ -45,6 +45,11 @@ jobs:
         run: cargo test --workspace --no-run
       - name: Run tests with tree RSS guard
         run: python3 scripts/check_rss.py --mode tree --max-mb 1024 -- cargo test --workspace
+      - name: Run gndli-system multi-arch boot/hypervisor/sanitizer tests
+        run: >-
+          cargo test -p gndli-system
+          --test world_and_boot --test w13_a64_hv --test w14b_hv_san --test w7_gui_input_serial
+          -- --test-threads=2
       - name: Test gndli-lua no-default-features & agent/cli lua wiring
         run: |
           cargo test -p gndli-lua --no-default-features -- --test-threads=2
@@ -129,10 +134,26 @@ jobs:
           PY
       - name: Check C11 header (gondeli.h)
         run: cc -std=c11 -Werror -pedantic -Wall -Wextra -fsyntax-only -x c crates/gndli-ffi/include/gondeli.h
+      - name: Install cross-compilers (aarch64, riscv64)
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
+            || [ ! -e /usr/aarch64-linux-gnu/lib/libc.so.6 ] \
+            || [ ! -e /usr/aarch64-linux-gnu/lib/libc.a ] \
+            || ! command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 \
+            || [ ! -e /usr/riscv64-linux-gnu/lib/libc.so.6 ] \
+            || [ ! -e /usr/riscv64-linux-gnu/lib/libc.a ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+              gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+          fi
       - name: Check Python ctypes bindings (gndli-ffi)
         run: |
-          cargo build -p gndli-ffi --lib
-          GNDLI_FFI_LIB="$PWD/target/debug/libgndli_ffi.so" python3 -B -m unittest discover -s python/tests -v
+          cargo build -p gndli-ffi --lib -p gndli-cli --bin gndli
+          GNDLI_FFI_LIB="$PWD/target/debug/libgndli_ffi.so" \
+            GNDLI_BIN="$PWD/target/debug/gndli" \
+            GONDELI_REQUIRE_CROSS_CC=1 \
+            python3 -B -m unittest discover -s python/tests -v
       - name: Check CLI docs parity
         run: cargo run -p gndli-cli --bin gndli -- project check-docs
       - name: Run hygiene linter (incl. print_stderr, Gate P+ & typed JSON)

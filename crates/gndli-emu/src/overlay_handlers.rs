@@ -155,7 +155,7 @@ pub trait UserOpHandler: Send + Sync {
     ) -> Result<UserOpOutcome, EmuExit>;
 }
 
-/// Clean-room default [`UserOpHandler`] covering foundational cross-ISA userops with
+/// Default [`UserOpHandler`] covering foundational cross-ISA userops with
 /// explicit [`ExecutionFidelity`] tags. Unrecognized ops fail closed with [`EmuExit::UnmodeledOp`].
 #[derive(Clone, Debug, Default)]
 pub struct DefaultUserOpHandler;
@@ -620,39 +620,49 @@ fn lookup_x86_seg_base(cpu: &CpuState, isa: &IsaInfo, sel: u64) -> u64 {
     }
 }
 
-/// Deterministic minimal x86-64 baseline CPUID values packed into `[EAX, EBX, EDX, ECX]`.
+/// Deterministic x86-64-v3 CPUID values packed into `[EAX, EBX, EDX, ECX]`.
 fn eval_cpuid(leaf: u32, subleaf: u32, out_len: u8) -> Value {
+    // x86-64-v3 leaf 1 ECX: SSE3, SSSE3, FMA, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT,
+    // XSAVE, OSXSAVE, AVX, F16C.
+    const LEAF1_ECX_V3: u32 = (1 << 0)
+        | (1 << 9)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 19)
+        | (1 << 20)
+        | (1 << 22)
+        | (1 << 23)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 29);
+    // Baseline leaf 1 EDX: FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2.
+    const LEAF1_EDX_BASE: u32 =
+        (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+    // Extended leaf 7/0 EBX: BMI1, AVX2, BMI2 (no AVX-512).
+    const LEAF7_EBX_V3: u32 = (1 << 3) | (1 << 5) | (1 << 8);
+    // Extended leaf 0x8000_0001 ECX: LAHF_LM, ABM/LZCNT.
+    const EXT1_ECX_V3: u32 = (1 << 0) | (1 << 5);
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match (leaf, subleaf) {
-        // Max basic leaf = 7, vendor = "AuthenticAMD" (known vendor so glibc 2.39+ reads leaf 1
-        // SSE2 flags during `init_cpu_features` instead of aborting the x86-64 baseline check).
+        // Max basic leaf = 7, vendor = "AuthenticAMD" (known vendor so glibc 2.39+ reads leaf 1/7
+        // feature flags during `init_cpu_features`; keeping max_leaf < 0x0d keeps lazy PLT
+        // resolution on `_dl_runtime_resolve_fxsave`).
         (0, _) => (
             7,
             u32::from_le_bytes(*b"Auth"),
             u32::from_le_bytes(*b"cAMD"),
             u32::from_le_bytes(*b"enti"),
         ),
-        // Family 6, model 15; baseline x86-64 features: FPU, TSC, CMOV, FXSR, SSE, SSE2.
-        (1, _) => (
-            0x0000_06f0,
-            0x0001_0800,
-            0x0000_0001, // SSE3
-            (1 << 0)
-                | (1 << 4)
-                | (1 << 8)
-                | (1 << 15)
-                | (1 << 23)
-                | (1 << 24)
-                | (1 << 25)
-                | (1 << 26),
-        ),
-        // Extended feature flags leaf 7 subleaf 0: conservative (no AVX512/BMI).
-        (7, 0) => (0, 0, 0, 0),
+        // Family 6, model 15; x86-64-v3 feature set matching `overlay_avx` and `XCR0 = 0x7`.
+        (1, _) => (0x0000_06f0, 0x0001_0800, LEAF1_ECX_V3, LEAF1_EDX_BASE),
+        // Extended feature flags leaf 7 subleaf 0: BMI1, AVX2, BMI2 (no AVX-512).
+        (7, 0) => (0, LEAF7_EBX_V3, 0, 0),
         // Max extended leaf = 0x8000_0004.
         (0x8000_0000, _) => (0x8000_0004, 0, 0, 0),
-        // Extended feature info: LM (bit 29), SYSCALL (bit 11), NX (bit 20).
-        (0x8000_0001, _) => (0, 0, 1 << 0, (1 << 11) | (1 << 20) | (1 << 29)),
+        // Extended feature info: LAHF_LM, LZCNT, SYSCALL (11), NX (20), LM (29).
+        (0x8000_0001, _) => (0, 0, EXT1_ECX_V3, (1 << 11) | (1 << 20) | (1 << 29)),
         (0x8000_0002, _) => pack_brand(*b"Gondeli Tier-0  "),
-        (0x8000_0003, _) => pack_brand(*b"Clean-Room CPU  "),
+        (0x8000_0003, _) => pack_brand(*b"x86-64-v3 CPU   "),
         (0x8000_0004, _) => pack_brand(*b"v0.1\0\0\0\0\0\0\0\0\0\0\0\0"),
         _ => (0, 0, 0, 0),
     };
