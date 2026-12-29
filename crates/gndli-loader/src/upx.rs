@@ -1,18 +1,22 @@
-//! Clean-room pure-Rust UPX unpacker for NRV2B, NRV2D, and NRV2E streams.
+//! Clean-room pure-Rust UPX unpacker for NRV2B, NRV2D, NRV2E, and LZMA1 streams.
 //!
-//! Implements the documented 32-bit little-endian NRV bitstream framing, Adler-32 checksum
-//! verification, x86 `E8`/`E9` and ARM `BL` branch unfiltering, and multi-block ELF `b_info`
-//! reconstruction with strict bounds checking (`MAX_UNPACK_BYTES = 128 MiB`) and zero `unsafe`.
+//! Implements 32-bit little-endian NRV bitstream framing, pure-Rust LZMA1 range-coder decoding,
+//! Adler-32 checksum verification, x86 `E8`/`E9`/`Jcc`, ARM32 LE/BE `BL`, and AArch64 LE/BE `BL`
+//! branch unfiltering, and multi-format reconstruction for ELF32/ELF64 (including `AArch64`),
+//! PE32/PE32+, and thin Mach-O 64 (`x86_64`/`arm64`) with strict bounds checking
+//! (`MAX_UNPACK_BYTES = 128 MiB`) and zero `unsafe`.
 
 use object::elf::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, PT_LOAD};
 
 use crate::error::LoaderError;
+use crate::upx_fmt::{is_pe_container, macho64_endian, unpack_macho64, unpack_pe};
+pub use crate::upx_lzma::{LzmaProps, decompress_lzma_raw, decompress_upx_lzma};
 
 /// Maximum decompressed output accepted by [`unpack_upx`] (128 MiB bomb guard).
 pub const MAX_UNPACK_BYTES: usize = 128 * 1024 * 1024;
 
-/// Maximum number of `b_info` blocks processed in a single ELF reconstruction.
-const MAX_UPX_BLOCKS: usize = 65_536;
+/// Maximum number of `b_info` blocks processed in a single ELF/Mach-O reconstruction.
+pub(crate) const MAX_UPX_BLOCKS: usize = 65_536;
 
 /// Stored (uncompressed) block marker inside UPX ELF `b_info`.
 pub const M_STORED: u8 = 0;
@@ -26,11 +30,11 @@ pub const M_NRV2D_LE32: u8 = 5;
 /// NRV2E 32-bit little-endian compression method identifier.
 pub const M_NRV2E_LE32: u8 = 8;
 
-/// LZMA compression method identifier (explicitly rejected as unsupported).
+/// LZMA compression method identifier (supported via pure-Rust LZMA1 range decoder).
 pub const M_LZMA: u8 = 14;
 
 /// UPX magic tag.
-const UPX_MAGIC: &[u8; 4] = b"UPX!";
+pub(crate) const UPX_MAGIC: &[u8; 4] = b"UPX!";
 
 /// Result returned by [`unpack_upx`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,14 +54,25 @@ pub struct UpxUnpackResult {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PackHeader {
-    version: u8,
-    format: u8,
-    method: u8,
-    u_adler: u32,
-    u_len: u32,
-    u_file_size: u32,
-    header_offset: usize,
+pub(crate) struct PackHeader {
+    pub(crate) version: u8,
+    pub(crate) format: u8,
+    pub(crate) method: u8,
+    pub(crate) u_adler: u32,
+    pub(crate) c_adler: u32,
+    pub(crate) u_len: u32,
+    pub(crate) c_len: u32,
+    pub(crate) u_file_size: u32,
+    pub(crate) filter: u8,
+    pub(crate) filter_cto: u8,
+    pub(crate) header_offset: usize,
+}
+
+pub(crate) const fn is_supported_method(method: u8) -> bool {
+    matches!(
+        method,
+        M_STORED | M_NRV2B_LE32 | M_NRV2D_LE32 | M_NRV2E_LE32 | M_LZMA
+    )
 }
 
 /// Update a running RFC 1950 Adler-32 checksum with `data` (pass `1` initially).
@@ -340,7 +355,11 @@ pub fn decompress_nrv2e(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Load
     Ok(dst)
 }
 
-fn decompress_block(method: u8, src: &[u8], expected_len: usize) -> Result<Vec<u8>, LoaderError> {
+pub(crate) fn decompress_block(
+    method: u8,
+    src: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, LoaderError> {
     match method {
         M_STORED => {
             if src.len() != expected_len {
@@ -354,6 +373,7 @@ fn decompress_block(method: u8, src: &[u8], expected_len: usize) -> Result<Vec<u
         M_NRV2B_LE32 => decompress_nrv2b(src, expected_len),
         M_NRV2D_LE32 => decompress_nrv2d(src, expected_len),
         M_NRV2E_LE32 => decompress_nrv2e(src, expected_len),
+        M_LZMA => decompress_upx_lzma(src, expected_len),
         other => Err(LoaderError::UnsupportedUpxMethod(other)),
     }
 }
@@ -435,24 +455,77 @@ pub fn unfilter_block(
             }
             Ok(())
         }
+        // ARM32 big-endian `BL` (0xEBxxxxxx) 24-bit word-offset unfilter.
+        0x51 => {
+            let mut i = 0usize;
+            while i + 4 <= buf.len() {
+                let word = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+                if (word >> 24) == 0xeb {
+                    let target = word & 0x00ff_ffff;
+                    let rel = target.wrapping_sub((i as u32) / 4) & 0x00ff_ffff;
+                    let patched = (word & 0xff00_0000) | rel;
+                    buf[i..i + 4].copy_from_slice(&patched.to_be_bytes());
+                }
+                i += 4;
+            }
+            Ok(())
+        }
+        // AArch64 little-endian `BL` (0x94xxxxxx, 26-bit signed word offset) unfilter.
+        0x52 => {
+            let mut i = 0usize;
+            let base_words = addvalue / 4;
+            while i + 4 <= buf.len() {
+                let word = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+                if (word >> 26) == 0x25 {
+                    let target = word & 0x03ff_ffff;
+                    let rel =
+                        target.wrapping_sub((i as u32) / 4).wrapping_sub(base_words) & 0x03ff_ffff;
+                    let patched = (word & 0xfc00_0000) | rel;
+                    buf[i..i + 4].copy_from_slice(&patched.to_le_bytes());
+                }
+                i += 4;
+            }
+            Ok(())
+        }
+        // AArch64 big-endian `BL` (0x94xxxxxx, 26-bit signed word offset) unfilter.
+        0x53 => {
+            let mut i = 0usize;
+            let base_words = addvalue / 4;
+            while i + 4 <= buf.len() {
+                let word = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+                if (word >> 26) == 0x25 {
+                    let target = word & 0x03ff_ffff;
+                    let rel =
+                        target.wrapping_sub((i as u32) / 4).wrapping_sub(base_words) & 0x03ff_ffff;
+                    let patched = (word & 0xfc00_0000) | rel;
+                    buf[i..i + 4].copy_from_slice(&patched.to_be_bytes());
+                }
+                i += 4;
+            }
+            Ok(())
+        }
         other => Err(LoaderError::UpxUnpack(format!(
             "unsupported UPX branch filter {other:#04x}"
         ))),
     }
 }
 
-/// Unpack a UPX-compressed ELF binary using pure-Rust NRV2B/2D/2E decompression.
+/// Unpack a UPX-compressed ELF (32/64, including `AArch64`), PE32/PE32+, or thin Mach-O 64
+/// (`x86_64`/`arm64`) binary using pure-Rust NRV2B/2D/2E or LZMA1 decompression.
 pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
     if bytes.len() < 48 {
         return Err(LoaderError::UpxUnpack(
             "input too small to contain UPX headers".to_string(),
         ));
     }
-    let (header, overlay_offset) = parse_tail_pack_header(bytes)?;
-    if header.method == M_LZMA {
-        return Err(LoaderError::UnsupportedUpxMethod(M_LZMA));
+    if is_pe_container(bytes) {
+        return unpack_pe(bytes);
     }
-    if !matches!(header.method, M_NRV2B_LE32 | M_NRV2D_LE32 | M_NRV2E_LE32) {
+    if macho64_endian(bytes).is_some() {
+        return unpack_macho64(bytes);
+    }
+    let (header, overlay_offset) = parse_tail_pack_header(bytes)?;
+    if !is_supported_method(header.method) || header.method == M_STORED {
         return Err(LoaderError::UnsupportedUpxMethod(header.method));
     }
 
@@ -466,7 +539,8 @@ pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
 
     if !bytes.starts_with(b"\x7fELF") {
         return Err(LoaderError::UpxUnpack(
-            "only UPX-packed ELF containers are currently supported".to_string(),
+            "only UPX-packed ELF, PE32/PE32+, and thin Mach-O 64 containers are supported"
+                .to_string(),
         ));
     }
 
@@ -616,7 +690,7 @@ pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
     })
 }
 
-fn read_and_unpack_block(
+pub(crate) fn read_and_unpack_block(
     bytes: &[u8],
     cursor: &mut usize,
     limit: usize,
@@ -665,24 +739,40 @@ fn read_and_unpack_block(
     Ok(data)
 }
 
-fn parse_tail_pack_header(bytes: &[u8]) -> Result<(PackHeader, usize), LoaderError> {
+pub(crate) fn parse_pack_header_at(
+    bytes: &[u8],
+    hdr_off: usize,
+) -> Result<PackHeader, LoaderError> {
+    let hdr = bytes
+        .get(hdr_off..hdr_off.saturating_add(32))
+        .ok_or_else(|| LoaderError::UpxUnpack("truncated PackHeader".to_string()))?;
+    if &hdr[0..4] != UPX_MAGIC {
+        return Err(LoaderError::UpxUnpack(
+            "UPX! PackHeader magic not found".to_string(),
+        ));
+    }
+    Ok(PackHeader {
+        version: hdr[4],
+        format: hdr[5],
+        method: hdr[6],
+        u_adler: u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+        c_adler: u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]),
+        u_len: u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]),
+        c_len: u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]),
+        u_file_size: u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+        filter: hdr[28],
+        filter_cto: hdr[29],
+        header_offset: hdr_off,
+    })
+}
+
+pub(crate) fn parse_tail_pack_header(bytes: &[u8]) -> Result<(PackHeader, usize), LoaderError> {
     // UPX appends a 32-byte `PackHeader` followed by a 4-byte LE `overlay_offset` at EOF.
     let len = bytes.len();
     let hdr_off = len
         .checked_sub(36)
         .ok_or_else(|| LoaderError::UpxUnpack("missing trailing PackHeader".to_string()))?;
-    let hdr = &bytes[hdr_off..len - 4];
-    if &hdr[0..4] != UPX_MAGIC {
-        return Err(LoaderError::UpxUnpack(
-            "trailing UPX! PackHeader magic not found".to_string(),
-        ));
-    }
-    let version = hdr[4];
-    let format = hdr[5];
-    let method = hdr[6];
-    let u_adler = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let u_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    let u_file_size = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let header = parse_pack_header_at(bytes, hdr_off)?;
     let overlay_offset = usize::try_from(u32::from_le_bytes([
         bytes[len - 4],
         bytes[len - 3],
@@ -695,18 +785,7 @@ fn parse_tail_pack_header(bytes: &[u8]) -> Result<(PackHeader, usize), LoaderErr
             "overlay_offset points past PackHeader".to_string(),
         ));
     }
-    Ok((
-        PackHeader {
-            version,
-            format,
-            method,
-            u_adler,
-            u_len,
-            u_file_size,
-            header_offset: hdr_off,
-        },
-        overlay_offset,
-    ))
+    Ok((header, overlay_offset))
 }
 
 fn parse_elf_pt_loads(
@@ -831,7 +910,10 @@ fn parse_elf_pt_loads(
     Ok(loads)
 }
 
-fn compute_gaps(total_size: usize, covered: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn compute_gaps(
+    total_size: usize,
+    covered: &mut [(usize, usize)],
+) -> Vec<(usize, usize)> {
     covered.sort();
     let mut gaps = Vec::new();
     let mut pos = 0usize;

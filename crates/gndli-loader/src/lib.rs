@@ -44,6 +44,8 @@ pub mod polyglot;
 pub mod priv_hdrs;
 pub mod raw;
 pub mod recipe;
+pub mod rewrite;
+pub mod rop_crypto;
 pub mod seeders;
 mod seeders_ext;
 mod seeders_msvc;
@@ -52,6 +54,8 @@ pub mod transform;
 pub mod type_archive;
 mod unwind_hints;
 pub mod upx;
+mod upx_fmt;
+mod upx_lzma;
 
 use gndli_core::{ArchId, Endianness, ProgramDb};
 
@@ -182,6 +186,17 @@ pub use recipe::{
     HookSelector, LoadDiagnostic, LoadOptions, LoadRecipe, LoadRegion, LoadReport, PackerInfo,
     RawHint,
 };
+pub use rewrite::{
+    AARCH64_MIN_DETOUR_LEN, DEFAULT_REWRITE_PAGE_ALIGN, InstalledTrampoline, InstrumentationStub,
+    RewriteArch, RewriteHook, RewriteReport, X86_64_MIN_DETOUR_LEN, rewrite_elf_bytes,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rewrite::{RewriteFileReport, rewrite_elf_file};
+pub use rop_crypto::{
+    CryptoAlgo, CryptoHit, CryptoScanConfig, DEFAULT_GADGET_MAX_PREFIX_BYTES,
+    DEFAULT_MAX_CRYPTO_HITS, DEFAULT_MAX_GADGETS, Gadget, GadgetArch, GadgetKind, GadgetScanConfig,
+    scan_crypto_bytes, scan_crypto_view, scan_gadgets_bytes, scan_gadgets_view,
+};
 pub use seeders::{
     CppRttiInfo, DemangledSymbol, GOPCLNTAB_MAGIC_118, GOPCLNTAB_MAGIC_120, GoFuncEntry,
     GopclntabReport, JNI_SIGNATURE_KEY, JniNativeMethodEntry, LIB_BOUNDARY_KEY, LanguageSeedReport,
@@ -218,9 +233,9 @@ pub use unwind_hints::{
     parse_pe_pdata_arm64, parse_pe_pdata_x64,
 };
 pub use upx::{
-    M_LZMA, M_NRV2B_LE32, M_NRV2D_LE32, M_NRV2E_LE32, MAX_UNPACK_BYTES, UpxUnpackResult,
-    adler32_update, decompress_nrv2b, decompress_nrv2d, decompress_nrv2e, unfilter_block,
-    unpack_upx,
+    LzmaProps, M_LZMA, M_NRV2B_LE32, M_NRV2D_LE32, M_NRV2E_LE32, MAX_UNPACK_BYTES, UpxUnpackResult,
+    adler32_update, decompress_lzma_raw, decompress_nrv2b, decompress_nrv2d, decompress_nrv2e,
+    decompress_upx_lzma, unfilter_block, unpack_upx,
 };
 
 /// Architecture layer assigned to this crate (`0..=5`).

@@ -38,6 +38,7 @@ pub mod model;
 pub mod overlay;
 pub mod registry;
 pub mod sla_v4;
+pub mod spec_fetch;
 pub mod spec_model;
 mod wazabin;
 mod x86_quirks;
@@ -71,6 +72,18 @@ pub use model::{
 pub use overlay::{CallFixup, CallOtherFixup, ExecutionFidelity, OverlayEntry, SystemOverlaySpec};
 pub use registry::{LanguageRegistry, RegistryLoadOptions, infer_arch_id};
 pub use sla_v4::RootLutOffsets;
+pub use spec_fetch::{
+    DEFAULT_SPEC_MAX_DEPTH, DEFAULT_SPEC_MAX_FILE_BYTES, DEFAULT_SPEC_MAX_FILES,
+    DEFAULT_SPEC_MAX_TOTAL_BYTES, SPEC_MANIFEST_VERSION, SPEC_TREE_HASH_DOMAIN, SpecBundleFormat,
+    SpecFetchError, SpecFetchLimits, SpecInstallReport, SpecManifest, SpecManifestEntry,
+    SpecVerifyReport, VerifiedSpecBundle, blake3_hex, build_spec_manifest, compute_tree_blake3,
+    detect_bundle_format, extract_and_verify_bundle_bytes, format_spec_manifest,
+    parse_blake3_digest, parse_spec_manifest, verify_single_file_bytes,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use spec_fetch::{
+    install_spec_bundle, install_spec_bundle_bytes, install_spec_dir, verify_spec_dir,
+};
 pub use spec_model::{
     SpecAttachNames, SpecAttachValues, SpecAttachVariables, SpecConstructor, SpecContext,
     SpecContextField, SpecModel, SpecRegisterGroup, SpecSpace, SpecToken, SpecTokenField,

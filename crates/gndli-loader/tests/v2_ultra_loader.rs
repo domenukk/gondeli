@@ -167,7 +167,8 @@ fn upx_rejects_lzma_bombs_and_corrupt_streams() {
         Err(LoaderError::UpxUnpack(_))
     ));
 
-    // Craft a minimal PackHeader with M_LZMA (14).
+    // Craft a minimal PackHeader with M_LZMA (14) and invalid/missing l_info (rejected as corrupt,
+    // no longer unsupported since pure-Rust LZMA1 is implemented).
     let mut lzma = vec![0u8; 64];
     lzma[0..4].copy_from_slice(b"\x7fELF");
     let hdr = 64 - 36;
@@ -178,9 +179,14 @@ fn upx_rejects_lzma_bombs_and_corrupt_streams() {
     lzma[hdr + 16..hdr + 20].copy_from_slice(&4096u32.to_le_bytes());
     lzma[hdr + 24..hdr + 28].copy_from_slice(&4096u32.to_le_bytes());
     lzma[60..64].copy_from_slice(&16u32.to_le_bytes());
+    assert!(matches!(unpack_upx(&lzma), Err(LoaderError::UpxUnpack(_))));
+
+    // Unknown compression method 99 is still rejected explicitly.
+    let mut unknown = lzma.clone();
+    unknown[hdr + 6] = 99;
     assert!(matches!(
-        unpack_upx(&lzma),
-        Err(LoaderError::UnsupportedUpxMethod(14))
+        unpack_upx(&unknown),
+        Err(LoaderError::UnsupportedUpxMethod(99))
     ));
 
     // 129 MiB bomb rejected before allocating.

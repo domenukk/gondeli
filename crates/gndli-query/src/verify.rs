@@ -22,7 +22,9 @@ use gndli_ir::{CallTarget, EffectOp, MidFunc, PureExpr, Terminator};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
-pub use crate::verify_equiv::{DiffInput, DiffTrace, verify_f2, verify_f3};
+pub use crate::verify_equiv::{
+    DiffInput, DiffTrace, verify_f2, verify_f2_auto, verify_f2_with_backend, verify_f3,
+};
 pub use crate::verify_recomp::{
     BuildProfile, DiffCaseVerdict, DiffOracleCase, ExternalOracle, GONDELI_ELF_NOTE_NAME,
     GONDELI_ELF_NOTE_TYPE, MAX_ELF_NOTE_BYTES, MAX_MMIO_EVENTS, MmioRecordEvent, MmioRecorder,

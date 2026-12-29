@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
 
-pub use crate::smt_pure::PureRustBvSolver;
+pub use crate::smt_pure::{PureRustBvSolver, SatBudget, SolverBackend};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::smt_z3::{BitwuzlaCliSolver, Z3CliSolver};
 pub use crate::smt_z3_fmt::escape_smt_ident;

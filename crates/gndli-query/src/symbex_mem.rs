@@ -10,6 +10,7 @@ use crate::cwe::{Finding, FindingFidelity};
 use crate::error::QueryError;
 use crate::plt_stubs::PltTrace;
 use crate::promote::SinkOracle;
+use crate::simprocs::SimProcRegistry;
 use crate::smt::{SymArena, SymBinaryOp, SymExprId};
 use crate::symbex::Witness;
 
@@ -25,6 +26,7 @@ pub(crate) trait MemFallback {
 pub(crate) struct ReadEnv<'a> {
     pub view: Option<&'a ProgramView>,
     pub fallback: Option<&'a dyn MemFallback>,
+    pub simprocs: Option<&'a SimProcRegistry>,
 }
 
 pub(crate) struct SeededExploreCtx<'a> {
@@ -83,6 +85,75 @@ impl SymMem {
     pub(crate) fn restore_slots(&mut self, slots: FastMap<(SlotId, u32), SymExprId>) {
         self.slots = slots;
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct CallFrame {
+    pub caller_addr: Option<Address>,
+    pub resume_bb: gndli_core::BlockId,
+    pub resume_eff_idx: usize,
+    pub saved_env: FastMap<ValueId, SymExprId>,
+    pub saved_rets: Vec<ValueId>,
+    pub saved_slots: FastMap<(SlotId, u32), SymExprId>,
+    pub saved_edges: FastMap<(gndli_core::BlockId, gndli_core::BlockId), usize>,
+}
+
+/// Restore a caller's saved register environment, binding return value `ret_val` if provided.
+pub(crate) fn bind_caller_returns(
+    caller: &MidFunc,
+    saved_rets: Vec<ValueId>,
+    ret_val: Option<SymExprId>,
+    arena: &mut SymArena,
+    env: &mut FastMap<ValueId, SymExprId>,
+    fresh: &mut u32,
+) -> Result<(), QueryError> {
+    for (idx, r) in saved_rets.into_iter().enumerate() {
+        let bits = caller.values.get(r.index()).map_or(64, |v| v.bits);
+        let sym = if idx == 0
+            && let Some(rv) = ret_val
+        {
+            arena.zext(bits, rv)?
+        } else {
+            let name = format!("iret_{idx}_{}", *fresh);
+            *fresh = fresh.saturating_add(1);
+            arena.var(name, bits)?
+        };
+        let _prev = env.insert(r, sym);
+    }
+    Ok(())
+}
+
+/// Build the initial symbolic variable environment for a root function.
+pub(crate) fn build_root_env(
+    func: &MidFunc,
+    stack_base: u64,
+    arena: &mut SymArena,
+) -> Result<FastMap<ValueId, SymExprId>, QueryError> {
+    let mut env = new_fast_map();
+    for (idx, &vid) in func.params.iter().enumerate() {
+        let bits = func.values.get(vid.index()).map_or(64, |v| v.bits);
+        let _prev = env.insert(vid, arena.var(format!("param_{idx}"), bits)?);
+    }
+    for (idx, info) in func.values.iter().enumerate() {
+        let vid = ValueId(idx as u32);
+        if env.contains_key(&vid) {
+            continue;
+        }
+        match info.origin {
+            ValueOrigin::Param(p) => {
+                let _prev = env.insert(vid, arena.var(format!("param_{p}"), info.bits)?);
+            }
+            ValueOrigin::LiveIn(vn) if func.sp_reg.is_some_and(|sp| sp == vn) => {
+                let _prev = env.insert(vid, arena.bv_const(info.bits, u128::from(stack_base))?);
+            }
+            ValueOrigin::LiveIn(vn) => {
+                let name = format!("livein_s{}_{:x}", vn.space.0, vn.offset);
+                let _prev = env.insert(vid, arena.var(name, info.bits)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(env)
 }
 
 /// Build the initial symbolic variable environment for an inlined `callee` call frame.

@@ -32,8 +32,11 @@ pub mod plt_stubs;
 pub mod promote;
 mod promote_probe;
 pub mod sarif;
+pub mod simprocs;
 pub mod smt;
+mod smt_blast;
 mod smt_pure;
+mod smt_sat;
 #[cfg(not(target_arch = "wasm32"))]
 mod smt_z3;
 mod smt_z3_fmt;
@@ -105,9 +108,15 @@ pub use sarif::{
     SarifWitness, findings_to_sarif, findings_to_sarif_json, findings_to_sarif_json_with_options,
     findings_to_sarif_log, findings_to_sarif_log_with_options, findings_to_sarif_with_options,
 };
+pub use simprocs::{
+    DEFAULT_SIMPROC_HEAP_ALIGN, DEFAULT_SIMPROC_HEAP_BASE, DEFAULT_SIMPROC_HEAP_LIMIT,
+    DEFAULT_SIMPROC_MAX_ALLOCS, DEFAULT_SIMPROC_MAX_COPY_BYTES, DEFAULT_SIMPROC_MAX_SCAN_BYTES,
+    HeapAllocation, HeapFault, SimHeapState, SimProcConfig, SimProcContext, SimProcKind,
+    SimProcOutcome, SimProcRegistry, SimProcedure, StandaloneSimProcParts, apply_builtin,
+};
 pub use smt::{
-    ArrayModel, DEFAULT_MAX_EXPR_NODES, PureRustBvSolver, SolverResult, SymArena, SymBinaryOp,
-    SymExpr, SymExprId, SymSolver, SymUnaryOp, escape_smt_ident,
+    ArrayModel, DEFAULT_MAX_EXPR_NODES, PureRustBvSolver, SatBudget, SolverBackend, SolverResult,
+    SymArena, SymBinaryOp, SymExpr, SymExprId, SymSolver, SymUnaryOp, escape_smt_ident,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use smt::{BitwuzlaCliSolver, Z3CliSolver};
@@ -160,8 +169,8 @@ pub use verify::{
     MAX_MMIO_EVENTS, MmioRecordEvent, MmioRecorder, PinnedSpan, QemuOracleCase, QemuOracleResult,
     RecompProvenance, RelinkPlan, Rung, RungOutcome, RungStatus, TtdParityRun, VerifyRecompReport,
     VerifyReport, decode_gondeli_elf_note, encode_gondeli_elf_note, fail_closed_if_unverified,
-    verify_f0, verify_f1, verify_f1_with_threshold, verify_f2, verify_f3, verify_f4,
-    verify_f4_replay, verify_f5,
+    verify_f0, verify_f1, verify_f1_with_threshold, verify_f2, verify_f2_auto,
+    verify_f2_with_backend, verify_f3, verify_f4, verify_f4_replay, verify_f5,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use verify::{QemuCliOracle, VerifyRecompConfig, VerifyRecompEngine, VerifyRecompInputs};

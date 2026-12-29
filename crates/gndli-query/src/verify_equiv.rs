@@ -7,9 +7,31 @@ use gndli_ir::MidFunc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
-use crate::smt::{SolverResult, SymArena, SymBinaryOp, SymSolver};
+use crate::smt::{SolverBackend, SolverResult, SymArena, SymBinaryOp, SymSolver};
 use crate::symbex::{ConcolicConfig, ConcolicEngine, PathSummary};
 use crate::verify::{Counterexample, Rung, RungOutcome, RungStatus};
+
+/// **F2:** Bounded symbolic equivalence using an explicit [`SolverBackend`] (falling back to the
+/// built-in pure-Rust bit-blasting CDCL solver whenever external solvers are unavailable).
+// PUBLIC-SDK: backend-selecting wrapper around `verify_f2` for host and `wasm32` callers.
+#[must_use]
+pub fn verify_f2_with_backend(
+    orig_mid: &MidFunc,
+    cand_mid: &MidFunc,
+    backend: SolverBackend,
+    cfg: &ConcolicConfig,
+) -> RungOutcome {
+    let solver = backend.build_solver();
+    verify_f2(orig_mid, cand_mid, solver.as_ref(), cfg)
+}
+
+/// **F2:** Bounded symbolic equivalence using [`SolverBackend::Auto`] (pure-Rust out of the box
+/// whenever external `z3` is absent or on `wasm32`).
+// PUBLIC-SDK: zero-config equivalence checking wrapper around `verify_f2`.
+#[must_use]
+pub fn verify_f2_auto(orig_mid: &MidFunc, cand_mid: &MidFunc, cfg: &ConcolicConfig) -> RungOutcome {
+    verify_f2_with_backend(orig_mid, cand_mid, SolverBackend::Auto, cfg)
+}
 
 /// **F2:** Bounded symbolic equivalence between `orig_mid` and `cand_mid`.
 ///

@@ -1,22 +1,139 @@
-//! 100% pure-Rust, `wasm32`-clean deterministic bitvector solver ([`PureRustBvSolver`]).
+//! 100% pure-Rust, `wasm32`-clean deterministic bitvector solver ([`PureRustBvSolver`])
+//! and automatic [`SolverBackend`] selection with fallback to pure-Rust solving.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gndli_ir::{bit_mask, mask_u128, sext_u128};
+use serde::{Deserialize, Serialize};
 
 use crate::smt::{SolverResult, SymArena, SymBinaryOp, SymExpr, SymExprId, SymSolver, SymUnaryOp};
+use crate::smt_blast::solve_bitblasted;
+pub use crate::smt_sat::SatBudget;
+use crate::smt_sat::{BitBlastOutcome, BlastDomainHint};
+
+/// Selectable SMT / bitvector solver backend with automatic pure-Rust fallback.
+// PUBLIC-SDK: allows callers to request automatic or explicit solver backends across host/wasm32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverBackend {
+    /// Use external `z3` when available on host platforms, falling back automatically to
+    /// [`PureRustBvSolver`] whenever `z3` is unavailable or on `wasm32`.
+    #[default]
+    Auto,
+    /// Always use the built-in pure-Rust bit-blasting CDCL solver (100% deterministic, `wasm32`).
+    PureRust,
+    /// Prefer external `z3` CLI solver on host platforms, falling back to [`PureRustBvSolver`] if
+    /// unavailable (always [`PureRustBvSolver`] on `wasm32`).
+    Z3,
+    /// Prefer external `bitwuzla` CLI solver on host platforms, falling back to
+    /// [`PureRustBvSolver`] if unavailable (always [`PureRustBvSolver`] on `wasm32`).
+    Bitwuzla,
+}
+
+impl SolverBackend {
+    /// Return `true` when `binary` can be located as an existing file on the host `PATH`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn is_cli_available(binary: &str) -> bool {
+        let candidate = std::path::Path::new(binary);
+        if candidate.is_absolute() || binary.contains(std::path::MAIN_SEPARATOR) {
+            return candidate.is_file();
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
+    }
+
+    /// Always returns `false` on `wasm32` where external subprocess solvers cannot run.
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub const fn is_cli_available(_binary: &str) -> bool {
+        false
+    }
+
+    /// Construct a concrete [`SymSolver`] honoring this backend selection with automatic pure-Rust
+    /// fallback whenever an external solver is missing or unsupported on the target.
+    #[must_use]
+    pub fn build_solver(self) -> Box<dyn SymSolver> {
+        self.build_solver_with_pure(PureRustBvSolver::default())
+    }
+
+    /// Construct a concrete [`SymSolver`] using `pure` as the pure-Rust backend / fallback.
+    #[must_use]
+    pub fn build_solver_with_pure(self, pure: PureRustBvSolver) -> Box<dyn SymSolver> {
+        match self {
+            Self::PureRust => Box::new(pure),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Auto | Self::Z3 => {
+                if Self::is_cli_available("z3") {
+                    Box::new(FallbackSolver {
+                        primary: Box::new(crate::smt_z3::Z3CliSolver::from_path()),
+                        fallback: pure,
+                    })
+                } else {
+                    Box::new(pure)
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Bitwuzla => {
+                if Self::is_cli_available("bitwuzla") {
+                    Box::new(FallbackSolver {
+                        primary: Box::new(crate::smt_z3::BitwuzlaCliSolver::from_path()),
+                        fallback: pure,
+                    })
+                } else {
+                    Box::new(pure)
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            Self::Auto | Self::Z3 | Self::Bitwuzla => Box::new(pure),
+        }
+    }
+
+    /// Return the default automatic solver (`z3` + pure-Rust fallback on host, pure-Rust on wasm32).
+    #[must_use]
+    pub fn default_solver() -> Box<dyn SymSolver> {
+        Self::Auto.build_solver()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct FallbackSolver {
+    primary: Box<dyn SymSolver>,
+    fallback: PureRustBvSolver,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SymSolver for FallbackSolver {
+    fn check_sat(
+        &self,
+        arena: &SymArena,
+        constraints: &[SymExprId],
+        timeout_ms: u64,
+    ) -> SolverResult {
+        match self.primary.check_sat(arena, constraints, timeout_ms) {
+            SolverResult::Unknown(_reason) => {
+                self.fallback.check_sat(arena, constraints, timeout_ms)
+            }
+            decisive => decisive,
+        }
+    }
+}
 
 /// 100% pure-Rust, `wasm32`-clean deterministic bitvector solver.
 ///
 /// Combines sound algebraic inversion, unsigned/signed interval and known-bits propagation,
-/// coupled affine substitution, small-domain exhaustive search, and bounded deterministic
-/// distance-guided local search.
+/// coupled affine substitution, small-domain exhaustive search, a fuel-bounded bit-blaster +
+/// two-watched-literal CDCL SAT solver, and bounded deterministic distance-guided local search.
 #[derive(Clone, Copy, Debug)]
 pub struct PureRustBvSolver {
     /// Deterministic PRNG seed for bounded stochastic search.
     pub seed: u64,
     /// Maximum random/local-search trials before returning `Unknown`.
     pub max_trials: usize,
+    /// Deterministic variable/clause/conflict/propagation limits for the CDCL bit-blaster.
+    pub sat_budget: SatBudget,
 }
 
 impl Default for PureRustBvSolver {
@@ -24,6 +141,7 @@ impl Default for PureRustBvSolver {
         Self {
             seed: 0x676e_646c_695f_6276,
             max_trials: 4_096,
+            sat_budget: SatBudget::default(),
         }
     }
 }
@@ -712,6 +830,31 @@ impl SymSolver for PureRustBvSolver {
                 }
                 return SolverResult::Unsat;
             }
+        }
+
+        // Bit-blast and solve with the bounded two-watched-literal CDCL SAT solver.
+        let hints: BTreeMap<String, BlastDomainHint> = domains
+            .iter()
+            .map(|(name, d)| {
+                (
+                    name.clone(),
+                    BlastDomainHint {
+                        bits: d.bits,
+                        known_ones: d.known_ones,
+                        known_zeros: d.known_zeros,
+                        lo_u: d.lo_u,
+                        hi_u: d.hi_u,
+                        forbidden: d.forbidden.iter().copied().collect(),
+                    },
+                )
+            })
+            .collect();
+        match solve_bitblasted(arena, &flat, &hints, self.sat_budget) {
+            BitBlastOutcome::Sat(sat_model) if arena.verify_model(&flat, &sat_model) => {
+                return SolverResult::Sat(sat_model);
+            }
+            BitBlastOutcome::Unsat => return SolverResult::Unsat,
+            BitBlastOutcome::Sat(_) | BitBlastOutcome::Unknown(_) => {}
         }
 
         // Seed deterministic boundary & candidate values.

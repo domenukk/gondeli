@@ -2,21 +2,26 @@
 //! and concrete `F1 -> F2 -> F3` finding promotion via `gndli-emu`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use gndli_core::{Address, BlockId, FastMap, FastSet, ProgramView, new_fast_map, new_fast_set};
 use gndli_ir::{
-    CallTarget, CastKind, EffectId, EffectOp, ExprId, MidFunc, PureExpr, SlotId, Terminator,
-    UnaryOp, ValueId, ValueOrigin, mask_u128,
+    CallTarget, CastKind, EffectId, EffectOp, ExprId, MidFunc, PureExpr, Terminator, UnaryOp,
+    ValueId, mask_u128,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
+use crate::simprocs::{CallDispatchArgs, SimHeapState, SimProcRegistry, dispatch_call_effect};
 use crate::smt::{
-    DEFAULT_MAX_EXPR_NODES, SolverResult, SymArena, SymBinaryOp, SymExprId, SymSolver, SymUnaryOp,
+    DEFAULT_MAX_EXPR_NODES, SolverBackend, SolverResult, SymArena, SymBinaryOp, SymExprId,
+    SymSolver, SymUnaryOp,
+};
+use crate::symbex_mem::{
+    CallFrame, bind_caller_returns, build_callee_env, build_root_env, map_binary_op,
 };
 pub(crate) use crate::symbex_mem::{ReadEnv, SeededExploreCtx};
 pub use crate::symbex_mem::{SymMem, promote_finding_with_emu};
-use crate::symbex_mem::{build_callee_env, map_binary_op};
 
 /// Synthetic base address assigned to promoted stack slots during symbolic execution.
 const SYM_STACK_BASE: u64 = 0x7fff_0000_0000;
@@ -132,17 +137,6 @@ pub struct ConcolicReport {
 }
 
 #[derive(Clone)]
-struct CallFrame {
-    caller_addr: Option<Address>,
-    resume_bb: BlockId,
-    resume_eff_idx: usize,
-    saved_env: FastMap<ValueId, SymExprId>,
-    saved_rets: Vec<ValueId>,
-    saved_slots: FastMap<(SlotId, u32), SymExprId>,
-    saved_edges: FastMap<(BlockId, BlockId), usize>,
-}
-
-#[derive(Clone)]
 struct ExecState {
     func_addr: Option<Address>,
     bb: BlockId,
@@ -150,6 +144,7 @@ struct ExecState {
     eff_idx: usize,
     env: FastMap<ValueId, SymExprId>,
     mem: SymMem,
+    heap: SimHeapState,
     pc: Vec<SymExprId>,
     edge_counts: FastMap<(BlockId, BlockId), usize>,
     call_stack: Vec<CallFrame>,
@@ -164,6 +159,8 @@ struct ExecState {
 #[derive(Clone, Debug)]
 pub struct ConcolicEngine {
     config: ConcolicConfig,
+    simprocs_enabled: bool,
+    custom_simprocs: Option<Arc<SimProcRegistry>>,
 }
 
 impl Default for ConcolicEngine {
@@ -173,10 +170,52 @@ impl Default for ConcolicEngine {
 }
 
 impl ConcolicEngine {
-    /// Construct a new engine with `config`.
+    /// Construct a new engine with `config` (core libc `SimProcedure` summaries enabled).
     #[must_use]
     pub const fn new(config: ConcolicConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            simprocs_enabled: true,
+            custom_simprocs: None,
+        }
+    }
+
+    /// Attach a custom [`SimProcRegistry`] replacing the default core libc summaries.
+    #[must_use]
+    pub fn with_simprocs(mut self, registry: Arc<SimProcRegistry>) -> Self {
+        self.simprocs_enabled = true;
+        self.custom_simprocs = Some(registry);
+        self
+    }
+
+    /// Disable automatic `SimProcedure` summarization so all non-inlined calls stay opaque.
+    #[must_use]
+    pub fn without_simprocs(mut self) -> Self {
+        self.simprocs_enabled = false;
+        self.custom_simprocs = None;
+        self
+    }
+
+    /// Explore `func` using the specified [`SolverBackend`] (falling back to pure-Rust if missing).
+    pub fn explore_with_backend(
+        &self,
+        func: &MidFunc,
+        view: Option<&ProgramView>,
+        target: SymTarget,
+        backend: SolverBackend,
+    ) -> Result<ConcolicReport, QueryError> {
+        let solver = backend.build_solver();
+        self.explore_with_view(func, view, target, solver.as_ref())
+    }
+
+    /// Explore `func` using [`SolverBackend::Auto`] (built-in pure-Rust whenever `z3` is absent).
+    pub fn explore_auto(
+        &self,
+        func: &MidFunc,
+        view: Option<&ProgramView>,
+        target: SymTarget,
+    ) -> Result<ConcolicReport, QueryError> {
+        self.explore_with_backend(func, view, target, SolverBackend::Auto)
     }
 
     /// Borrow the active [`ConcolicConfig`].
@@ -259,9 +298,17 @@ impl ConcolicEngine {
         target: Option<SymTarget>,
         solver: &dyn SymSolver,
     ) -> Result<(ConcolicReport, Vec<PathSummary>), QueryError> {
+        let default_reg = (self.simprocs_enabled && self.custom_simprocs.is_none())
+            .then(SimProcRegistry::default);
+        let simprocs = if self.simprocs_enabled {
+            self.custom_simprocs.as_deref().or(default_reg.as_ref())
+        } else {
+            None
+        };
         let read_env = ReadEnv {
             view: ctx.view,
             fallback: ctx.mem_fallback,
+            simprocs,
         };
         let callees = ctx.callees;
         let init_env = ctx.init_env;
@@ -669,35 +716,7 @@ impl ConcolicEngine {
     }
 
     fn initial_state(&self, func: &MidFunc, arena: &mut SymArena) -> Result<ExecState, QueryError> {
-        let mut env = new_fast_map();
-        for (idx, &vid) in func.params.iter().enumerate() {
-            let bits = func.values.get(vid.index()).map_or(64, |v| v.bits);
-            let sym = arena.var(format!("param_{idx}"), bits)?;
-            env.insert(vid, sym);
-        }
-        for (idx, info) in func.values.iter().enumerate() {
-            let vid = ValueId(idx as u32);
-            if env.contains_key(&vid) {
-                continue;
-            }
-            match info.origin {
-                ValueOrigin::Param(p) => {
-                    let sym = arena.var(format!("param_{p}"), info.bits)?;
-                    env.insert(vid, sym);
-                }
-                ValueOrigin::LiveIn(vn) => {
-                    if func.sp_reg.is_some_and(|sp| sp == vn) {
-                        let sp = arena.bv_const(info.bits, u128::from(SYM_STACK_BASE))?;
-                        env.insert(vid, sp);
-                    } else {
-                        let name = format!("livein_s{}_{:x}", vn.space.0, vn.offset);
-                        let sym = arena.var(name, info.bits)?;
-                        env.insert(vid, sym);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let env = build_root_env(func, SYM_STACK_BASE, arena)?;
         Ok(ExecState {
             func_addr: None,
             bb: func.entry,
@@ -705,6 +724,7 @@ impl ConcolicEngine {
             eff_idx: 0,
             env,
             mem: SymMem::new(func.big_endian),
+            heap: SimHeapState::new(),
             pc: Vec::new(),
             edge_counts: new_fast_map(),
             call_stack: Vec::new(),
@@ -893,24 +913,29 @@ fn step_effect(
         EffectOp::Call {
             target, args, rets, ..
         } => {
-            let direct = match target {
-                CallTarget::Direct(a) => Some(*a),
-                CallTarget::Indirect(_) => None,
-            };
             let mut sym_args = Vec::with_capacity(args.len());
             for &a in args {
                 sym_args.push(lower_expr(func, a, arena, st, fresh)?);
             }
-            st.calls.push((direct, sym_args));
-            for (idx, &r) in rets.iter().enumerate() {
-                let bits = func.values.get(r.index()).map_or(64, |v| v.bits);
-                let name = format!("callret_{}_{}_{}", eid.0, idx, *fresh);
-                *fresh = fresh.saturating_add(1);
-                let sym = arena.var(name, bits)?;
-                st.env.insert(r, sym);
-            }
-            st.complete = false;
-            st.incomplete_reason = Some("uninterpreted call".to_string());
+            dispatch_call_effect(CallDispatchArgs {
+                func,
+                eid,
+                target,
+                sym_args,
+                rets,
+                view: read_env.view,
+                fallback: read_env.fallback,
+                registry: read_env.simprocs,
+                arena,
+                mem: &mut st.mem,
+                heap: &mut st.heap,
+                pc: &mut st.pc,
+                env: &mut st.env,
+                calls: &mut st.calls,
+                complete: &mut st.complete,
+                incomplete_reason: &mut st.incomplete_reason,
+                fresh,
+            })?;
         }
         EffectOp::CallOther { dst, .. } => {
             if let Some(d) = dst {
@@ -1157,18 +1182,5 @@ fn leave_callee(
     st.env = frame.saved_env;
     st.mem.restore_slots(frame.saved_slots);
     st.edge_counts = frame.saved_edges;
-    for (idx, r) in frame.saved_rets.into_iter().enumerate() {
-        let bits = caller.values.get(r.index()).map_or(64, |v| v.bits);
-        let sym = if idx == 0
-            && let Some(rv) = ret_val
-        {
-            arena.zext(bits, rv)?
-        } else {
-            let name = format!("iret_{idx}_{}", *fresh);
-            *fresh = fresh.saturating_add(1);
-            arena.var(name, bits)?
-        };
-        st.env.insert(r, sym);
-    }
-    Ok(())
+    bind_caller_returns(caller, frame.saved_rets, ret_val, arena, &mut st.env, fresh)
 }
