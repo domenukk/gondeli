@@ -9,8 +9,8 @@ use gndli_core::{Endianness, read_u16_le, read_u32_le};
 use crate::error::LoaderError;
 use crate::patch_fmt::{read_u32_end, read_u64_end};
 use crate::upx::{
-    MAX_UNPACK_BYTES, MAX_UPX_BLOCKS, PackHeader, UPX_MAGIC, UpxUnpackResult, adler32_update,
-    compute_gaps, decompress_block, is_supported_method, parse_pack_header_at,
+    ByteInterval, MAX_UNPACK_BYTES, MAX_UPX_BLOCKS, PackHeader, UPX_MAGIC, UpxUnpackResult,
+    adler32_update, compute_gaps, decompress_block, is_supported_method, parse_pack_header_at,
     parse_tail_pack_header, read_and_unpack_block, unfilter_block,
 };
 
@@ -426,14 +426,20 @@ pub(crate) fn unpack_macho64(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderErro
     output[..data0.len()].copy_from_slice(&data0);
 
     let segments = parse_macho64_segments(&data0, total_size)?;
-    let mut covered: Vec<(usize, usize)> = vec![(0, data0.len())];
+    let mut covered: Vec<ByteInterval> = vec![ByteInterval {
+        start: 0,
+        end: data0.len(),
+    }];
     let mut phase1_spans: Vec<FileSpan> = Vec::new();
     for seg in segments {
         let end = seg
             .fileoff
             .checked_add(seg.filesize)
             .ok_or_else(|| LoaderError::UpxUnpack("Mach-O segment offset overflow".to_string()))?;
-        covered.push((seg.fileoff, end));
+        covered.push(ByteInterval {
+            start: seg.fileoff,
+            end,
+        });
         let start = if seg.fileoff == 0 {
             data0.len().min(end)
         } else {
@@ -475,7 +481,8 @@ pub(crate) fn unpack_macho64(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderErro
         cursor = aligned.checked_add(l_lsize).ok_or_else(|| {
             LoaderError::UpxUnpack("loader stub skip offset overflow".to_string())
         })?;
-        for (gap_start, gap_len) in gaps {
+        for gap in gaps {
+            let (gap_start, gap_len) = (gap.start, gap.end - gap.start);
             let mut filled = 0usize;
             while filled < gap_len {
                 if block_count >= MAX_UPX_BLOCKS {

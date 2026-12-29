@@ -596,7 +596,7 @@ pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
     let pt_loads = parse_elf_pt_loads(&data0, total_size)?;
 
     // Build ordered list of Phase-1 target file intervals (remaining PT_LOAD bytes after block 0).
-    let mut covered: Vec<(usize, usize)> = Vec::new();
+    let mut covered: Vec<ByteInterval> = Vec::new();
     let mut phase1_spans: Vec<(usize, usize)> = Vec::new();
     for &(off, fsz, _vaddr) in &pt_loads {
         let end = off.checked_add(fsz).ok_or_else(|| {
@@ -607,13 +607,16 @@ pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
                 "unpacked ELF PT_LOAD [{off:#x}, {end:#x}) exceeds total size {total_size:#x}"
             )));
         }
-        covered.push((off, end));
+        covered.push(ByteInterval { start: off, end });
         let start = if off == 0 { data0.len().min(end) } else { off };
         if start < end {
             phase1_spans.push((start, end - start));
         }
     }
-    covered.push((0, data0.len()));
+    covered.push(ByteInterval {
+        start: 0,
+        end: data0.len(),
+    });
 
     // Unpack Phase-1 blocks covering every PT_LOAD span.
     for (span_start, span_len) in phase1_spans {
@@ -648,7 +651,8 @@ pub fn unpack_upx(bytes: &[u8]) -> Result<UpxUnpackResult, LoaderError> {
         cursor = aligned.checked_add(l_lsize).ok_or_else(|| {
             LoaderError::UpxUnpack("loader stub skip offset overflow".to_string())
         })?;
-        for (gap_start, gap_len) in gaps {
+        for gap in gaps {
+            let (gap_start, gap_len) = (gap.start, gap.end - gap.start);
             let mut filled = 0usize;
             while filled < gap_len {
                 if block_count >= MAX_UPX_BLOCKS {
@@ -910,23 +914,32 @@ fn parse_elf_pt_loads(
     Ok(loads)
 }
 
-pub(crate) fn compute_gaps(
-    total_size: usize,
-    covered: &mut [(usize, usize)],
-) -> Vec<(usize, usize)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ByteInterval {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+pub(crate) fn compute_gaps(total_size: usize, covered: &mut [ByteInterval]) -> Vec<ByteInterval> {
     covered.sort();
     let mut gaps = Vec::new();
     let mut pos = 0usize;
-    for &(start, end) in covered.iter() {
-        if start > pos {
-            gaps.push((pos, start - pos));
+    for span in covered.iter() {
+        if span.start > pos {
+            gaps.push(ByteInterval {
+                start: pos,
+                end: span.start,
+            });
         }
-        if end > pos {
-            pos = end;
+        if span.end > pos {
+            pos = span.end;
         }
     }
     if pos < total_size {
-        gaps.push((pos, total_size - pos));
+        gaps.push(ByteInterval {
+            start: pos,
+            end: total_size,
+        });
     }
     gaps
 }

@@ -31,6 +31,12 @@ const INITIAL_VAR_INC: u64 = 1;
 const ACTIVITY_RESCALE_THRESHOLD: u64 = 1 << 48;
 /// Right-shift applied during deterministic activity rescaling.
 const ACTIVITY_RESCALE_SHIFT: u32 = 24;
+/// Divisor controlling deterministic VSIDS-style activity increment growth.
+const ACTIVITY_DECAY_DIVISOR: u64 = 16;
+/// Maximum bit-shift exponent returned by [`luby`] to prevent shift overflow.
+const LUBY_MAX_SHIFT: usize = 20;
+/// Hard ceiling on boolean variables so `(var << 1) | 1` always fits in `u32`.
+const MAX_HARD_SAT_VARS: usize = (u32::MAX / 2) as usize;
 /// Maximum bit-width supported by [`SymExpr`].
 pub(crate) const MAX_BV_BITS: u16 = 128;
 
@@ -272,7 +278,8 @@ impl CdclSolver {
     }
 
     fn new_var(&mut self) -> Result<u32, BlastErr> {
-        if self.assigns.len() >= self.budget.max_vars {
+        let cap = self.budget.max_vars.min(MAX_HARD_SAT_VARS);
+        if self.assigns.len() >= cap {
             return Err(BlastErr::Budget("sat variable budget exhausted"));
         }
         Ok(self.push_var_unchecked())
@@ -563,7 +570,7 @@ impl CdclSolver {
     }
 
     fn decay_activities(&mut self) {
-        let step = (self.var_inc / 16).max(1);
+        let step = (self.var_inc / ACTIVITY_DECAY_DIVISOR).max(1);
         self.var_inc = self.var_inc.saturating_add(step);
         if self.var_inc >= ACTIVITY_RESCALE_THRESHOLD {
             for score in &mut self.activities {
@@ -687,7 +694,7 @@ impl CdclSolver {
         if self.unsat {
             return SatOutcome::Unsat;
         }
-        let mut restart_idx = 1usize;
+        let mut restart_idx = 0usize;
         let mut conflicts_since_restart = 0usize;
         let mut restart_limit = luby(restart_idx).saturating_mul(LUBY_RESTART_UNIT);
 
@@ -760,7 +767,7 @@ impl CdclSolver {
     }
 }
 
-/// 1-indexed Luby universal restart sequence (`1, 1, 2, 1, 1, 2, 4, ...`).
+/// 0-indexed Luby universal restart sequence (`luby(0) = 1, 1, 2, 1, 1, 2, 4, ...`).
 fn luby(mut i: usize) -> usize {
     let mut size = 1usize;
     let mut seq = 0usize;
@@ -775,7 +782,7 @@ fn luby(mut i: usize) -> usize {
             i -= size;
         }
     }
-    1usize << seq.min(20)
+    1usize << seq.min(LUBY_MAX_SHIFT)
 }
 
 #[cfg(test)]

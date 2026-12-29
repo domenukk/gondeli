@@ -19,6 +19,12 @@ struct BitBlaster<'a> {
     hints: &'a BTreeMap<String, BlastDomainHint>,
 }
 
+#[derive(Clone, Copy)]
+struct BlastFrame {
+    id: SymExprId,
+    ready: bool,
+}
+
 impl<'a> BitBlaster<'a> {
     fn new(
         arena: &'a SymArena,
@@ -44,11 +50,23 @@ impl<'a> BitBlaster<'a> {
     }
 
     fn alloc_var(&mut self, name: &str, bits: u16) -> Result<Vec<Lit>, BlastErr> {
+        let w = bits.clamp(1, MAX_BV_BITS) as usize;
         if let Some(existing) = self.var_bits.get(name) {
+            if existing.len() != w {
+                return Err(BlastErr::Unsupported(
+                    "variable used with conflicting bit-widths",
+                ));
+            }
             return Ok(existing.clone());
         }
-        let w = bits.clamp(1, MAX_BV_BITS) as usize;
         let hint = self.hints.get(name);
+        if let Some(h) = hint
+            && (h.bits.clamp(1, MAX_BV_BITS) as usize) != w
+        {
+            return Err(BlastErr::Unsupported(
+                "variable domain hint bit-width mismatch",
+            ));
+        }
         let mut lits = Vec::with_capacity(w);
         for i in 0..w {
             let bit_mask_i = 1u128 << i;
@@ -93,79 +111,107 @@ impl<'a> BitBlaster<'a> {
         Ok(lits)
     }
 
-    fn blast(&mut self, id: SymExprId) -> Result<Vec<Lit>, BlastErr> {
-        if let Some(existing) = self.cache.get(&id) {
+    fn blast(&mut self, root: SymExprId) -> Result<Vec<Lit>, BlastErr> {
+        if let Some(existing) = self.cache.get(&root) {
             return Ok(existing.clone());
         }
-        let node = self.arena.get(id).clone();
-        let out = match node {
-            SymExpr::Const { bits, val } => Self::const_bits(bits, val),
-            SymExpr::Var { name, bits, .. } => self.alloc_var(&name, bits)?,
-            SymExpr::Unary { op, arg, .. } => {
-                let a = self.blast(arg)?;
-                match op {
-                    SymUnaryOp::BitNot => a.into_iter().map(Lit::inverted).collect(),
-                    SymUnaryOp::Neg => {
-                        let inv: Vec<Lit> = a.into_iter().map(Lit::inverted).collect();
-                        let zero = Self::const_bits(inv.len() as u16, 0);
-                        self.bv_add(&inv, &zero, Lit::TRUE)?.bits
+        let mut stack = vec![BlastFrame {
+            id: root,
+            ready: false,
+        }];
+        while let Some(frame) = stack.pop() {
+            if self.cache.contains_key(&frame.id) {
+                continue;
+            }
+            if !frame.ready {
+                stack.push(BlastFrame {
+                    id: frame.id,
+                    ready: true,
+                });
+                let mut children = Vec::new();
+                self.arena.get(frame.id).for_each_child(|c| {
+                    if !self.cache.contains_key(&c) {
+                        children.push(c);
                     }
-                    SymUnaryOp::BoolNot => {
-                        let nz = self.any_bit(&a)?;
-                        vec![nz.inverted()]
+                });
+                for c in children.into_iter().rev() {
+                    stack.push(BlastFrame {
+                        id: c,
+                        ready: false,
+                    });
+                }
+                continue;
+            }
+            let node = self.arena.get(frame.id).clone();
+            let out = match node {
+                SymExpr::Const { bits, val } => Self::const_bits(bits, val),
+                SymExpr::Var { name, bits, .. } => self.alloc_var(&name, bits)?,
+                SymExpr::Unary { op, arg, .. } => {
+                    let a = self.cache[&arg].clone();
+                    match op {
+                        SymUnaryOp::BitNot => a.into_iter().map(Lit::inverted).collect(),
+                        SymUnaryOp::Neg => {
+                            let inv: Vec<Lit> = a.into_iter().map(Lit::inverted).collect();
+                            let zero = Self::const_bits(inv.len() as u16, 0);
+                            self.bv_add(&inv, &zero, Lit::TRUE)?.bits
+                        }
+                        SymUnaryOp::BoolNot => {
+                            let nz = self.any_bit(&a)?;
+                            vec![nz.inverted()]
+                        }
                     }
                 }
-            }
-            SymExpr::Binary { op, lhs, rhs, .. } => {
-                let l = self.blast(lhs)?;
-                let r = self.blast(rhs)?;
-                self.blast_binary(op, &l, &r)?
-            }
-            SymExpr::Extract { lo, bits, src } => {
-                let s = self.blast(src)?;
-                let lo_i = lo as usize;
-                let w = bits.clamp(1, MAX_BV_BITS) as usize;
-                let mut res = Vec::with_capacity(w);
-                for i in 0..w {
-                    res.push(s.get(lo_i + i).copied().unwrap_or(Lit::FALSE));
+                SymExpr::Binary { op, lhs, rhs, .. } => {
+                    let l = self.cache[&lhs].clone();
+                    let r = self.cache[&rhs].clone();
+                    self.blast_binary(op, &l, &r)?
                 }
-                res
-            }
-            SymExpr::Concat { hi, lo, bits } => {
-                let mut res = self.blast(lo)?;
-                res.extend(self.blast(hi)?);
-                res.truncate(bits.clamp(1, MAX_BV_BITS) as usize);
-                res
-            }
-            SymExpr::ZExt { bits, src } => {
-                let mut res = self.blast(src)?;
-                res.resize(bits.clamp(1, MAX_BV_BITS) as usize, Lit::FALSE);
-                res
-            }
-            SymExpr::SExt { bits, src } => {
-                let mut res = self.blast(src)?;
-                let sign = res.last().copied().unwrap_or(Lit::FALSE);
-                res.resize(bits.clamp(1, MAX_BV_BITS) as usize, sign);
-                res
-            }
-            SymExpr::Ite {
-                cond,
-                then_val,
-                else_val,
-                ..
-            } => {
-                let c_bits = self.blast(cond)?;
-                let c = self.any_bit(&c_bits)?;
-                let t = self.blast(then_val)?;
-                let e = self.blast(else_val)?;
-                self.bv_ite(c, &t, &e)?
-            }
-            SymExpr::ArrayVar { .. } | SymExpr::Select { .. } | SymExpr::Store { .. } => {
-                return Err(BlastErr::Unsupported("array nodes unsupported"));
-            }
-        };
-        let _prev = self.cache.insert(id, out.clone());
-        Ok(out)
+                SymExpr::Extract { lo, bits, src } => {
+                    let s = &self.cache[&src];
+                    let lo_i = lo as usize;
+                    let w = bits.clamp(1, MAX_BV_BITS) as usize;
+                    let mut res = Vec::with_capacity(w);
+                    for i in 0..w {
+                        res.push(s.get(lo_i + i).copied().unwrap_or(Lit::FALSE));
+                    }
+                    res
+                }
+                SymExpr::Concat { hi, lo, bits } => {
+                    let mut res = self.cache[&lo].clone();
+                    res.extend_from_slice(&self.cache[&hi]);
+                    res.truncate(bits.clamp(1, MAX_BV_BITS) as usize);
+                    res
+                }
+                SymExpr::ZExt { bits, src } => {
+                    let mut res = self.cache[&src].clone();
+                    res.resize(bits.clamp(1, MAX_BV_BITS) as usize, Lit::FALSE);
+                    res
+                }
+                SymExpr::SExt { bits, src } => {
+                    let mut res = self.cache[&src].clone();
+                    let sign = res.last().copied().unwrap_or(Lit::FALSE);
+                    res.resize(bits.clamp(1, MAX_BV_BITS) as usize, sign);
+                    res
+                }
+                SymExpr::Ite {
+                    cond,
+                    then_val,
+                    else_val,
+                    ..
+                } => {
+                    let c_bits = self.cache[&cond].clone();
+                    let c = self.any_bit(&c_bits)?;
+                    let t = self.cache[&then_val].clone();
+                    let e = self.cache[&else_val].clone();
+                    self.bv_ite(c, &t, &e)?
+                }
+                SymExpr::ArrayVar { .. } | SymExpr::Select { .. } | SymExpr::Store { .. } => {
+                    return Err(BlastErr::Unsupported("array nodes unsupported"));
+                }
+            };
+            let _prev = self.cache.insert(frame.id, out);
+        }
+        Ok(self.cache[&root].clone())
     }
 
     fn blast_binary(

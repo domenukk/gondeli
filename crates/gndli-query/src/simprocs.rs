@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gndli_core::{Address, AddressSpaceId, ProgramView, align_up_saturating};
-use gndli_ir::{CallTarget, EffectId, MidFunc, ValueId};
+use gndli_ir::{CallTarget, EffectId, MidFunc, ValueId, bit_mask};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
@@ -21,8 +21,10 @@ use crate::symbex_mem::{MemFallback, SymMem};
 pub const DEFAULT_SIMPROC_MAX_COPY_BYTES: usize = 256;
 /// Default maximum bytes scanned by a single `memcmp`/`strlen`/`strcmp`/`strncmp`.
 pub const DEFAULT_SIMPROC_MAX_SCAN_BYTES: usize = 128;
-/// Default synthetic heap base address for symbolic `malloc`/`calloc`.
+/// Default synthetic heap base address for 64-bit symbolic `malloc`/`calloc`.
 pub const DEFAULT_SIMPROC_HEAP_BASE: u64 = 0x5555_0000_0000;
+/// Default synthetic heap base address used automatically on `<= 32`-bit pointer targets.
+pub const DEFAULT_SIMPROC_HEAP_BASE_32: u64 = 0x5555_0000;
 /// Default synthetic heap allocation alignment (16 bytes, ABI max-align).
 pub const DEFAULT_SIMPROC_HEAP_ALIGN: u64 = 16;
 /// Default synthetic heap arena size (16 MiB).
@@ -116,8 +118,14 @@ impl SimProcKind {
     }
 
     /// Resolve a raw or normalized symbol name (e.g. `"memcpy@plt"`, `"__imp_strlen"`) to a kind.
+    ///
+    /// Fortified `__*_chk` variants (e.g. `__memcpy_chk`) are intentionally excluded so they are
+    /// not silently modeled as unchecked copies ignoring the trailing destination-size argument.
     #[must_use]
     pub fn from_symbol(raw: &str) -> Option<Self> {
+        if is_fortified_chk_symbol(raw) {
+            return None;
+        }
         let norm = normalize_callee_name(raw);
         match norm.as_str() {
             "memcpy" => Some(Self::Memcpy),
@@ -150,6 +158,8 @@ pub struct HeapAllocation {
 pub struct SimHeapState {
     next_ptr: u64,
     allocs: BTreeMap<u64, HeapAllocation>,
+    #[serde(skip)]
+    last_fault: Option<HeapFault>,
 }
 
 impl SimHeapState {
@@ -159,21 +169,29 @@ impl SimHeapState {
         Self {
             next_ptr: 0,
             allocs: BTreeMap::new(),
+            last_fault: None,
         }
     }
 
+    /// Take the most recent fault recorded by [`Self::free`], if any.
+    pub fn take_last_fault(&mut self) -> Option<HeapFault> {
+        self.last_fault.take()
+    }
+
     /// Allocate `size` bytes under `config`, returning `None` if arena limits are exceeded.
+    ///
+    /// Never returns `Some(0)` (when `config.heap_base == 0`, allocation starts at `heap_align`).
     pub fn allocate(&mut self, size: u64, config: &SimProcConfig) -> Option<u64> {
         if self.allocs.len() >= config.max_allocations {
             return None;
         }
         let align = config.heap_align.max(1);
-        let cur = if self.next_ptr < config.heap_base {
-            config.heap_base
-        } else {
-            self.next_ptr
-        };
+        let floor = config.heap_base.max(align);
+        let cur = self.next_ptr.max(floor);
         let ptr = align_up_saturating(cur, align);
+        if ptr == 0 {
+            return None;
+        }
         let span = align_up_saturating(size.max(1), align);
         let end = ptr.checked_add(span)?;
         let limit_end = config.heap_base.checked_add(config.heap_limit)?;
@@ -192,14 +210,18 @@ impl SimHeapState {
         if ptr == 0 {
             return None;
         }
-        match self.allocs.get_mut(&ptr) {
+        let fault = match self.allocs.get_mut(&ptr) {
             Some(entry) if entry.freed => Some(HeapFault::DoubleFree { ptr }),
             Some(entry) => {
                 entry.freed = true;
                 None
             }
             None => Some(HeapFault::InvalidFree { ptr }),
+        };
+        if fault.is_some() {
+            self.last_fault = fault;
         }
+        fault
     }
 
     /// Inspect an allocation record by base address.
@@ -453,6 +475,9 @@ impl SimProcRegistry {
     /// Look up a procedure by raw or normalized symbol name.
     #[must_use]
     pub fn resolve(&self, raw_name: &str) -> Option<Arc<dyn SimProcedure>> {
+        if is_fortified_chk_symbol(raw_name) {
+            return None;
+        }
         let key = normalize_callee_name(raw_name);
         self.procs.get(&key).cloned()
     }
@@ -470,6 +495,19 @@ impl SimProcRegistry {
     }
 }
 
+fn is_fortified_chk_symbol(raw: &str) -> bool {
+    let mut s = raw.trim();
+    if let Some(before_at) = s.split('@').next() {
+        s = before_at;
+    }
+    for prefix in ["plt.sec.", "plt.", "imp.", "j_", "__imp_"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    s.starts_with("__") && s.ends_with("_chk")
+}
+
 /// Apply one built-in [`SimProcKind`] directly without going through a registry.
 // PUBLIC-SDK: direct invocation helper for core libc symbolic summaries.
 pub fn apply_builtin(
@@ -477,8 +515,8 @@ pub fn apply_builtin(
     ctx: &mut SimProcContext<'_>,
 ) -> Result<SimProcOutcome, QueryError> {
     match kind {
-        SimProcKind::Memcpy => sim_copy(ctx, "memcpy", false),
-        SimProcKind::Memmove => sim_copy(ctx, "memmove", true),
+        SimProcKind::Memcpy => sim_copy(ctx, "memcpy"),
+        SimProcKind::Memmove => sim_copy(ctx, "memmove"),
         SimProcKind::Memset => sim_memset(ctx),
         SimProcKind::Memcmp => sim_memcmp(ctx),
         SimProcKind::Strlen => sim_strlen(ctx),
@@ -490,11 +528,7 @@ pub fn apply_builtin(
     }
 }
 
-fn sim_copy(
-    ctx: &mut SimProcContext<'_>,
-    label: &str,
-    _allow_overlap: bool,
-) -> Result<SimProcOutcome, QueryError> {
+fn sim_copy(ctx: &mut SimProcContext<'_>, label: &str) -> Result<SimProcOutcome, QueryError> {
     let (Some(&dst_expr), Some(&src_expr), Some(&len_expr)) =
         (ctx.args.first(), ctx.args.get(1), ctx.args.get(2))
     else {
@@ -512,7 +546,6 @@ fn sim_copy(
             heap_fault: None,
         });
     };
-    let len = len_u as usize;
     if len_u > ctx.config.max_copy_bytes as u128 {
         return Ok(SimProcOutcome {
             return_val: Some(dst_expr),
@@ -524,6 +557,7 @@ fn sim_copy(
             heap_fault: None,
         });
     }
+    let len = len_u as usize;
     let dst = dst_u as u64;
     let src = src_u as u64;
     let mut staged = Vec::with_capacity(len);
@@ -627,9 +661,11 @@ fn sim_memcmp(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError
     let a = a_u as u64;
     let b = b_u as u64;
     let mut pairs = Vec::with_capacity(count);
+    let mut wrapped = false;
     let mut complete = !truncated;
     for i in 0..count {
         let (Some(aa), Some(ba)) = (a.checked_add(i as u64), b.checked_add(i as u64)) else {
+            wrapped = true;
             complete = false;
             break;
         };
@@ -643,7 +679,11 @@ fn sim_memcmp(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError
             b: bb_sym.expr,
         });
     }
-    let mut acc = ctx.arena.bv_const(C_INT_BITS, 0)?;
+    let mut acc = if truncated || wrapped {
+        ctx.fresh_var("memcmp_tail", C_INT_BITS)?
+    } else {
+        ctx.arena.bv_const(C_INT_BITS, 0)?
+    };
     for pair in pairs.into_iter().rev() {
         let eq = ctx.arena.binary(SymBinaryOp::Eq, pair.a, pair.b)?;
         let aw = ctx.arena.zext(C_INT_BITS, pair.a)?;
@@ -677,9 +717,11 @@ fn sim_strlen(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError
     let limit = ctx.config.max_scan_bytes;
     let mut bytes = Vec::new();
     let mut saw_concrete_nul = false;
+    let mut wrapped = false;
     let mut complete = true;
     for i in 0..limit {
         let Some(addr) = s.checked_add(i as u64) else {
+            wrapped = true;
             complete = false;
             break;
         };
@@ -694,14 +736,23 @@ fn sim_strlen(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError
         bytes.push(b.expr);
     }
     let zero_byte = ctx.arena.bv_const(BYTE_BITS, 0)?;
-    let mut acc = ctx.arena.bv_const(ret_bits, bytes.len() as u128)?;
+    let scanned_len = bytes.len() as u128;
+    let mut acc = if saw_concrete_nul {
+        ctx.arena.bv_const(ret_bits, scanned_len)?
+    } else {
+        complete = false;
+        let tail = ctx.fresh_var("strlen_tail", ret_bits)?;
+        if !wrapped && scanned_len <= bit_mask(ret_bits) {
+            let min_c = ctx.arena.bv_const(ret_bits, scanned_len)?;
+            let ge = ctx.arena.binary(SymBinaryOp::UGe, tail, min_c)?;
+            ctx.path_condition.push(ge);
+        }
+        tail
+    };
     for (i, bi) in bytes.into_iter().enumerate().rev() {
         let is_nul = ctx.arena.binary(SymBinaryOp::Eq, bi, zero_byte)?;
         let idx_c = ctx.arena.bv_const(ret_bits, i as u128)?;
         acc = ctx.arena.ite(is_nul, idx_c, acc)?;
-    }
-    if !saw_concrete_nul {
-        complete = false;
     }
     Ok(SimProcOutcome {
         return_val: Some(acc),
@@ -764,8 +815,10 @@ fn sim_strcmp(ctx: &mut SimProcContext<'_>, bounded: bool) -> Result<SimProcOutc
     let b = b_u as u64;
     let mut pairs = Vec::new();
     let mut saw_concrete_term = false;
+    let mut wrapped = false;
     for i in 0..limit {
         let (Some(aa), Some(ba)) = (a.checked_add(i as u64), b.checked_add(i as u64)) else {
+            wrapped = true;
             complete = false;
             break;
         };
@@ -792,7 +845,12 @@ fn sim_strcmp(ctx: &mut SimProcContext<'_>, bounded: bool) -> Result<SimProcOutc
     }
     let zero_byte = ctx.arena.bv_const(BYTE_BITS, 0)?;
     let zero_int = ctx.arena.bv_const(C_INT_BITS, 0)?;
-    let mut acc = zero_int;
+    let mut acc = if saw_concrete_term || (has_exact_bound && !wrapped) {
+        zero_int
+    } else {
+        complete = false;
+        ctx.fresh_var(&format!("{label}_tail"), C_INT_BITS)?
+    };
     for pair in pairs.into_iter().rev() {
         let eq = ctx.arena.binary(SymBinaryOp::Eq, pair.a, pair.b)?;
         let aw = ctx.arena.zext(C_INT_BITS, pair.a)?;
@@ -802,9 +860,6 @@ fn sim_strcmp(ctx: &mut SimProcContext<'_>, bounded: bool) -> Result<SimProcOutc
         let when_eq = ctx.arena.ite(is_nul, zero_int, acc)?;
         acc = ctx.arena.ite(eq, when_eq, diff)?;
     }
-    if !saw_concrete_term && !has_exact_bound {
-        complete = false;
-    }
     Ok(SimProcOutcome {
         return_val: Some(acc),
         complete,
@@ -813,52 +868,78 @@ fn sim_strcmp(ctx: &mut SimProcContext<'_>, bounded: bool) -> Result<SimProcOutc
     })
 }
 
+fn effective_ptr_bits(ret_bits: u16) -> u16 {
+    if ret_bits == 0 {
+        DEFAULT_PTR_BITS
+    } else {
+        ret_bits.min(DEFAULT_PTR_BITS)
+    }
+}
+
+fn effective_heap_config(config: &SimProcConfig, ptr_bits: u16) -> Option<SimProcConfig> {
+    let mut cfg = *config;
+    if ptr_bits <= C_INT_BITS && cfg.heap_base == DEFAULT_SIMPROC_HEAP_BASE {
+        cfg.heap_base = DEFAULT_SIMPROC_HEAP_BASE_32;
+    }
+    let max_addr = bit_mask(ptr_bits) as u64;
+    if cfg.heap_base >= max_addr {
+        return None;
+    }
+    let avail = max_addr.saturating_sub(cfg.heap_base);
+    cfg.heap_limit = cfg.heap_limit.min(avail);
+    Some(cfg)
+}
+
+fn null_outcome(
+    ctx: &mut SimProcContext<'_>,
+    ptr_bits: u16,
+    complete: bool,
+    summary: String,
+) -> Result<SimProcOutcome, QueryError> {
+    Ok(SimProcOutcome {
+        return_val: Some(ctx.arena.bv_const(ptr_bits, 0)?),
+        complete,
+        summary,
+        heap_fault: None,
+    })
+}
+
 fn sim_malloc(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError> {
     let Some(&size_expr) = ctx.args.first() else {
         return missing_args(ctx, "malloc", 1);
     };
-    let ptr_bits = ctx.ret_bits.max(DEFAULT_PTR_BITS);
+    let ptr_bits = effective_ptr_bits(ctx.ret_bits);
+    let max_size = bit_mask(ptr_bits);
     let (alloc_size, complete) = match ctx.arena.as_const(size_expr) {
-        Some((_, s)) => match u64::try_from(s) {
-            Ok(v) => (v, true),
-            Err(_err) => {
-                let null = ctx.arena.bv_const(ptr_bits, 0)?;
-                return Ok(SimProcOutcome {
-                    return_val: Some(null),
-                    complete: true,
-                    summary: "malloc: size overflow -> NULL".to_string(),
-                    heap_fault: None,
-                });
-            }
-        },
-        None => {
-            let cap = ctx
-                .arena
-                .bv_const(ctx.arena.bits(size_expr), ctx.config.max_copy_bytes as u128)?;
-            let bound = ctx.arena.binary(SymBinaryOp::ULe, size_expr, cap)?;
-            ctx.path_condition.push(bound);
-            (ctx.config.max_copy_bytes as u64, false)
+        Some((_, s)) if s <= max_size => (s as u64, true),
+        Some(_) => {
+            return null_outcome(ctx, ptr_bits, true, "malloc: size overflow -> NULL".into());
         }
+        // Symbolic size: allocate a bounded backing chunk without narrowing `path_condition`
+        // so reachable `size > max_copy_bytes` paths are never silently pruned.
+        None => (ctx.config.max_copy_bytes as u64, false),
     };
-    match ctx.heap.allocate(alloc_size, ctx.config) {
-        Some(ptr) => {
-            let ptr_expr = ctx.arena.bv_const(ptr_bits, u128::from(ptr))?;
-            Ok(SimProcOutcome {
-                return_val: Some(ptr_expr),
-                complete,
-                summary: format!("malloc({alloc_size}) -> {ptr:#x}"),
-                heap_fault: None,
-            })
-        }
-        None => {
-            let null = ctx.arena.bv_const(ptr_bits, 0)?;
-            Ok(SimProcOutcome {
-                return_val: Some(null),
-                complete: false,
-                summary: format!("malloc({alloc_size}) -> NULL (heap exhausted)"),
-                heap_fault: None,
-            })
-        }
+    let Some(heap_cfg) = effective_heap_config(ctx.config, ptr_bits) else {
+        return null_outcome(
+            ctx,
+            ptr_bits,
+            false,
+            format!("malloc({alloc_size}) -> NULL (heap_base outside {ptr_bits}-bit space)"),
+        );
+    };
+    match ctx.heap.allocate(alloc_size, &heap_cfg) {
+        Some(ptr) => Ok(SimProcOutcome {
+            return_val: Some(ctx.arena.bv_const(ptr_bits, u128::from(ptr))?),
+            complete,
+            summary: format!("malloc({alloc_size}) -> {ptr:#x}"),
+            heap_fault: None,
+        }),
+        None => null_outcome(
+            ctx,
+            ptr_bits,
+            false,
+            format!("malloc({alloc_size}) -> NULL (heap exhausted)"),
+        ),
     }
 }
 
@@ -866,44 +947,40 @@ fn sim_calloc(ctx: &mut SimProcContext<'_>) -> Result<SimProcOutcome, QueryError
     let (Some(&nmemb_expr), Some(&size_expr)) = (ctx.args.first(), ctx.args.get(1)) else {
         return missing_args(ctx, "calloc", 2);
     };
-    let ptr_bits = ctx.ret_bits.max(DEFAULT_PTR_BITS);
+    let ptr_bits = effective_ptr_bits(ctx.ret_bits);
+    let max_size = bit_mask(ptr_bits);
     let (total, mut complete) = match (
         ctx.arena.as_const(nmemb_expr),
         ctx.arena.as_const(size_expr),
     ) {
         (Some((_, n)), Some((_, s))) => match n.checked_mul(s) {
-            Some(v) => match u64::try_from(v) {
-                Ok(u) => (u, true),
-                Err(_err) => {
-                    let null = ctx.arena.bv_const(ptr_bits, 0)?;
-                    return Ok(SimProcOutcome {
-                        return_val: Some(null),
-                        complete: true,
-                        summary: "calloc: nmemb * size overflow -> NULL".to_string(),
-                        heap_fault: None,
-                    });
-                }
-            },
-            None => {
-                let null = ctx.arena.bv_const(ptr_bits, 0)?;
-                return Ok(SimProcOutcome {
-                    return_val: Some(null),
-                    complete: true,
-                    summary: "calloc: nmemb * size overflow -> NULL".to_string(),
-                    heap_fault: None,
-                });
+            Some(v) if v <= max_size => (v as u64, true),
+            _ => {
+                return null_outcome(
+                    ctx,
+                    ptr_bits,
+                    true,
+                    "calloc: nmemb * size overflow -> NULL".into(),
+                );
             }
         },
         _ => (ctx.config.max_copy_bytes as u64, false),
     };
-    let Some(ptr) = ctx.heap.allocate(total, ctx.config) else {
-        let null = ctx.arena.bv_const(ptr_bits, 0)?;
-        return Ok(SimProcOutcome {
-            return_val: Some(null),
-            complete: false,
-            summary: format!("calloc({total}) -> NULL (heap exhausted)"),
-            heap_fault: None,
-        });
+    let Some(heap_cfg) = effective_heap_config(ctx.config, ptr_bits) else {
+        return null_outcome(
+            ctx,
+            ptr_bits,
+            false,
+            format!("calloc({total}) -> NULL (heap_base outside {ptr_bits}-bit space)"),
+        );
+    };
+    let Some(ptr) = ctx.heap.allocate(total, &heap_cfg) else {
+        return null_outcome(
+            ctx,
+            ptr_bits,
+            false,
+            format!("calloc({total}) -> NULL (heap exhausted)"),
+        );
     };
     let zero_len = total.min(ctx.config.max_copy_bytes as u64) as usize;
     if total > ctx.config.max_copy_bytes as u64 {
@@ -994,12 +1071,18 @@ pub(crate) struct CallDispatchArgs<'a> {
     pub fresh: &'a mut u32,
 }
 
-fn resolve_direct_symbol(view: Option<&ProgramView>, addr: Address) -> Option<String> {
+fn resolve_direct_simproc(
+    view: Option<&ProgramView>,
+    addr: Address,
+    reg: &SimProcRegistry,
+) -> Option<Arc<dyn SimProcedure>> {
     let v = view?;
-    if let Some(sym) = v.symbols_at(addr).into_iter().next() {
-        return Some(sym.name.clone());
+    for sym in v.symbols_at(addr) {
+        if let Some(proc) = reg.resolve(&sym.name) {
+            return Some(proc);
+        }
     }
-    v.function_at(addr).map(|f| f.name.clone())
+    v.function_at(addr).and_then(|f| reg.resolve(&f.name))
 }
 
 pub(crate) fn dispatch_call_effect(d: CallDispatchArgs<'_>) -> Result<(), QueryError> {
@@ -1008,8 +1091,7 @@ pub(crate) fn dispatch_call_effect(d: CallDispatchArgs<'_>) -> Result<(), QueryE
         CallTarget::Indirect(_) => None,
     };
     if let (Some(addr), Some(reg)) = (direct, d.registry)
-        && let Some(sym_name) = resolve_direct_symbol(d.view, addr)
-        && let Some(proc) = reg.resolve(&sym_name)
+        && let Some(proc) = resolve_direct_simproc(d.view, addr, reg)
     {
         let ret_bits = d
             .rets

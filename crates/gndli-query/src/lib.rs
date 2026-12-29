@@ -109,10 +109,11 @@ pub use sarif::{
     findings_to_sarif_log, findings_to_sarif_log_with_options, findings_to_sarif_with_options,
 };
 pub use simprocs::{
-    DEFAULT_SIMPROC_HEAP_ALIGN, DEFAULT_SIMPROC_HEAP_BASE, DEFAULT_SIMPROC_HEAP_LIMIT,
-    DEFAULT_SIMPROC_MAX_ALLOCS, DEFAULT_SIMPROC_MAX_COPY_BYTES, DEFAULT_SIMPROC_MAX_SCAN_BYTES,
-    HeapAllocation, HeapFault, SimHeapState, SimProcConfig, SimProcContext, SimProcKind,
-    SimProcOutcome, SimProcRegistry, SimProcedure, StandaloneSimProcParts, apply_builtin,
+    DEFAULT_SIMPROC_HEAP_ALIGN, DEFAULT_SIMPROC_HEAP_BASE, DEFAULT_SIMPROC_HEAP_BASE_32,
+    DEFAULT_SIMPROC_HEAP_LIMIT, DEFAULT_SIMPROC_MAX_ALLOCS, DEFAULT_SIMPROC_MAX_COPY_BYTES,
+    DEFAULT_SIMPROC_MAX_SCAN_BYTES, HeapAllocation, HeapFault, SimHeapState, SimProcConfig,
+    SimProcContext, SimProcKind, SimProcOutcome, SimProcRegistry, SimProcedure,
+    StandaloneSimProcParts, apply_builtin,
 };
 pub use smt::{
     ArrayModel, DEFAULT_MAX_EXPR_NODES, PureRustBvSolver, SatBudget, SolverBackend, SolverResult,

@@ -52,6 +52,7 @@ const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_FLAG_ENCRYPTED: u16 = 0x0001;
 const ZIP_HOST_UNIX: u16 = 3;
+const ZIP_HOST_OSX: u16 = 19;
 const POSIX_MODE_TYPE_MASK: u32 = 0o170_000;
 const POSIX_MODE_SYMLINK: u32 = 0o120_000;
 const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
@@ -138,33 +139,33 @@ fn verify_file_map(
     files: &BTreeMap<String, Vec<u8>>,
     manifest: Option<&SpecManifest>,
 ) -> Result<String, SpecFetchError> {
-    let mut actual_map = BTreeMap::new();
-    let mut entry_list = Vec::with_capacity(files.len());
+    let mut actual = BTreeMap::new();
+    let mut list = Vec::with_capacity(files.len());
     for (path, data) in files {
-        let entry = SpecManifestEntry {
+        let e = SpecManifestEntry {
             path: path.clone(),
             size: data.len() as u64,
             blake3: blake3_hex(data),
         };
-        let _prev = actual_map.insert(path.clone(), entry.clone());
-        entry_list.push(entry);
+        let _p = actual.insert(path.clone(), e.clone());
+        list.push(e);
     }
-    let tree_blake3 = encode_hex(&compute_tree_blake3(&entry_list)?);
+    let tree = encode_hex(&compute_tree_blake3(&list)?);
     if let Some(m) = manifest {
         ensure_ok(m.version == SPEC_MANIFEST_VERSION, || {
-            man_err(format!("unsupported manifest version {}", m.version))
+            man_err(format!("unsupported version {}", m.version))
         })?;
-        verify_entries_against_manifest(&actual_map, m)?;
-        let expected_tree = encode_hex(&parse_blake3_digest(&m.tree_blake3)?);
-        if tree_blake3 != expected_tree {
+        verify_entries_against_manifest(&actual, m)?;
+        let expected = encode_hex(&parse_blake3_digest(&m.tree_blake3)?);
+        if tree != expected {
             return Err(SpecFetchError::DigestMismatch {
-                subject: "tree_blake3".to_string(),
-                expected: expected_tree,
-                actual: tree_blake3,
+                subject: "tree_blake3".into(),
+                expected,
+                actual: tree,
             });
         }
     }
-    Ok(tree_blake3)
+    Ok(tree)
 }
 
 /// Detected container format of a specification bundle byte slice.
@@ -342,31 +343,29 @@ pub fn detect_bundle_format(bytes: &[u8]) -> SpecBundleFormat {
 
 /// Normalize and validate a relative POSIX entry path, rejecting traversal and unsafe characters.
 pub(crate) fn normalize_rel_path(raw: &str, max_depth: usize) -> Result<String, SpecFetchError> {
-    let reject = |reason: &str| unsafe_path(raw, reason);
-    if raw.is_empty() || raw.len() > MAX_SPEC_PATH_BYTES {
-        return Err(reject("empty or exceeds maximum path length"));
-    }
-    if raw.contains('\0') || raw.contains('\\') {
-        return Err(reject("contains NUL or backslash"));
-    }
-    ensure_ok(!raw.starts_with('/'), || reject("absolute path disallowed"))?;
-    let trimmed_end = raw.trim_end_matches('/');
+    let rej = |r: &str| unsafe_path(raw, r);
+    ensure_ok(!raw.is_empty() && raw.len() <= MAX_SPEC_PATH_BYTES, || {
+        rej("bad path length")
+    })?;
+    ensure_ok(
+        !raw.contains('\\') && !raw.chars().any(char::is_control),
+        || rej("unsafe char"),
+    )?;
+    ensure_ok(!raw.starts_with('/'), || rej("absolute path disallowed"))?;
     let mut parts = Vec::new();
-    for seg in trimmed_end.split('/') {
-        if seg.is_empty() || seg == "." {
-            ensure_ok(!seg.is_empty(), || reject("empty path component"))?;
+    for seg in raw.trim_end_matches('/').split('/') {
+        if seg == "." {
             continue;
         }
-        ensure_ok(seg != "..", || reject("parent traversal `..` disallowed"))?;
-        if parts.is_empty() && seg.len() >= 2 && seg.as_bytes()[1] == b':' {
-            return Err(reject("Windows drive prefix disallowed"));
-        }
+        ensure_ok(!seg.is_empty() && seg != "..", || {
+            rej("invalid path component")
+        })?;
+        let has_drive = parts.is_empty() && seg.len() >= 2 && seg.as_bytes()[1] == b':';
+        ensure_ok(!has_drive, || rej("drive prefix disallowed"))?;
         parts.push(seg);
     }
-    ensure_ok(!parts.is_empty(), || reject("resolves to empty path"))?;
-    if parts.len().saturating_sub(1) > max_depth {
-        return Err(reject("exceeds maximum directory nesting depth"));
-    }
+    ensure_ok(!parts.is_empty(), || rej("empty normalized path"))?;
+    ensure_ok(parts.len() - 1 <= max_depth, || rej("exceeds max_depth"))?;
     Ok(parts.join("/"))
 }
 
@@ -515,35 +514,31 @@ pub fn parse_spec_manifest(text: &str) -> Result<SpecManifest, SpecFetchError> {
 }
 
 fn verify_entries_against_manifest(
-    actual_entries: &BTreeMap<String, SpecManifestEntry>,
+    actual: &BTreeMap<String, SpecManifestEntry>,
     manifest: &SpecManifest,
 ) -> Result<(), SpecFetchError> {
     let mut expected_paths = BTreeSet::new();
     for exp in &manifest.entries {
         let _ins = expected_paths.insert(exp.path.as_str());
-        let Some(act) = actual_entries.get(&exp.path) else {
-            return Err(verify_err(format!(
-                "missing pinned spec file `{}`",
-                exp.path
-            )));
-        };
+        let act = actual
+            .get(&exp.path)
+            .ok_or_else(|| verify_err(format!("missing pinned spec file `{}`", exp.path)))?;
         if act.size != exp.size {
-            return Err(verify_err(format!(
-                "size mismatch for `{}`: expected {}, got {}",
-                exp.path, exp.size, act.size
-            )));
+            return Err(verify_err(format!("size mismatch for `{}`", exp.path)));
         }
-        let exp_bytes = parse_blake3_digest(&exp.blake3)?;
-        let act_bytes = parse_blake3_digest(&act.blake3)?;
-        if !constant_time_eq(&exp_bytes, &act_bytes) {
+        let (eb, ab) = (
+            parse_blake3_digest(&exp.blake3)?,
+            parse_blake3_digest(&act.blake3)?,
+        );
+        if !constant_time_eq(&eb, &ab) {
             return Err(SpecFetchError::DigestMismatch {
                 subject: exp.path.clone(),
-                expected: encode_hex(&exp_bytes),
-                actual: encode_hex(&act_bytes),
+                expected: encode_hex(&eb),
+                actual: encode_hex(&ab),
             });
         }
     }
-    for path in actual_entries.keys() {
+    for path in actual.keys() {
         if !expected_paths.contains(path.as_str()) {
             return Err(verify_err(format!("unexpected unpinned file `{path}`")));
         }
@@ -618,26 +613,15 @@ fn check_entry_limits(
     kind: &str,
 ) -> Result<(), SpecFetchError> {
     if size > limits.max_file_bytes {
-        return Err(limit_err(format!(
-            "{kind} `{rel}` ({size}B) exceeds max_file_bytes ({})",
-            limits.max_file_bytes
-        )));
+        return Err(limit_err(format!("{kind} `{rel}` exceeds max_file_bytes")));
     }
     if files.len() >= limits.max_files {
-        return Err(limit_err(format!(
-            "{kind} entry count exceeds max_files ({})",
-            limits.max_files
-        )));
+        return Err(limit_err(format!("{kind} exceeds max_files")));
     }
-    ensure_ok(!files.contains_key(rel), || {
-        arch_err(format!("duplicate {kind} entry `{rel}`"))
-    })?;
+    req_arch(!files.contains_key(rel), &format!("dup {kind} `{rel}`"))?;
     *total_bytes = total_bytes.saturating_add(size);
     if *total_bytes > limits.max_total_bytes {
-        return Err(limit_err(format!(
-            "{kind} total bytes exceed max_total_bytes ({})",
-            limits.max_total_bytes
-        )));
+        return Err(limit_err(format!("{kind} exceeds max_total_bytes")));
     }
     Ok(())
 }
@@ -646,7 +630,10 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, SpecFetchError> {
     if field.first().copied() == Some(0x80) {
         let mut val = 0u64;
         for &b in &field[1..] {
-            val = (val << 8) | u64::from(b);
+            val = val
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(u64::from(b)))
+                .ok_or_else(|| limit_err("tar base-256 size overflow"))?;
         }
         return Ok(val);
     }
@@ -798,17 +785,15 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
 }
 
 fn le16(b: &[u8], off: usize) -> Result<u16, SpecFetchError> {
-    let s = b
-        .get(off..off + 2)
-        .ok_or_else(|| arch_err("truncated ZIP 16-bit field"))?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    b.get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or_else(|| arch_err("ZIP EOF"))
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32, SpecFetchError> {
-    let s = b
-        .get(off..off + 4)
-        .ok_or_else(|| arch_err("truncated ZIP 32-bit field"))?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| arch_err("ZIP EOF"))
 }
 
 fn extract_zip_bytes(
@@ -832,9 +817,9 @@ fn extract_zip_bytes(
         le32(bytes, eocd + 12)?,
         le32(bytes, eocd + 16)?,
     );
-    ensure_ok(
+    req_arch(
         entry_count != u16::MAX && cd_size != u32::MAX && cd_off != u32::MAX,
-        || arch_err("ZIP64 unsupported"),
+        "ZIP64 unsupported",
     )?;
     let cd_start = cd_off as usize;
     let cd_end = cd_start
@@ -844,10 +829,10 @@ fn extract_zip_bytes(
 
     let (mut files, mut total_bytes, mut cursor) = (BTreeMap::new(), 0usize, cd_start);
     for _ in 0..usize::from(entry_count) {
-        ensure_ok(
+        req_arch(
             cursor + ZIP_CD_MIN_LEN <= cd_end
                 && bytes.get(cursor..cursor + 4) == Some(ZIP_CD_SIG.as_slice()),
-            || arch_err("invalid ZIP CD entry"),
+            "invalid ZIP CD entry",
         )?;
         let ver_made = le16(bytes, cursor + 4)?;
         let flags = le16(bytes, cursor + 8)?;
@@ -864,7 +849,7 @@ fn extract_zip_bytes(
             (flags & ZIP_FLAG_ENCRYPTED) == 0,
             "encrypted ZIP unsupported",
         )?;
-        let is_sym = (ver_made >> 8) == ZIP_HOST_UNIX
+        let is_sym = matches!(ver_made >> 8, ZIP_HOST_UNIX | ZIP_HOST_OSX)
             && ((ext_attr >> 16) & POSIX_MODE_TYPE_MASK) == POSIX_MODE_SYMLINK;
         req_arch(!is_sym, "ZIP symlink disallowed")?;
         let name_end = cursor + ZIP_CD_MIN_LEN + name_len;
@@ -880,10 +865,10 @@ fn extract_zip_bytes(
         }
         let rel = normalize_rel_path(raw_name, limits.max_depth)?;
         check_entry_limits(&files, &rel, uncomp_size, &mut total_bytes, limits, "ZIP")?;
-        ensure_ok(
+        req_arch(
             local_off.saturating_add(ZIP_LOCAL_MIN_LEN) <= cd_start
                 && bytes.get(local_off..local_off + 4) == Some(ZIP_LOCAL_SIG.as_slice()),
-            || arch_err("invalid ZIP local header"),
+            "invalid ZIP local header",
         )?;
         let data_start = local_off
             .checked_add(ZIP_LOCAL_MIN_LEN)
@@ -934,7 +919,7 @@ mod host {
     use super::{
         MAX_INSTALL_TMP_ATTEMPTS, SpecFetchError, SpecFetchLimits, SpecInstallReport, SpecManifest,
         SpecVerifyReport, check_entry_limits, ensure_ok, extract_and_verify_bundle_bytes,
-        limit_err, normalize_rel_path, unsafe_path, verify_file_map,
+        limit_err, normalize_rel_path, read_bounded, unsafe_path, verify_file_map,
     };
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -943,12 +928,56 @@ mod host {
         unsafe_path(p.display().to_string(), r)
     }
 
+    #[cfg(target_os = "macos")]
+    fn is_trusted_root_symlink(path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix("/") else {
+            return false;
+        };
+        let Some(name) = rel.to_str().filter(|n| matches!(*n, "tmp" | "var" | "etc")) else {
+            return false;
+        };
+        let Ok(target) = fs::read_link(path) else {
+            return false;
+        };
+        let expected_rel = format!("private/{name}");
+        let expected_abs = format!("/private/{name}");
+        if target != Path::new(&expected_rel) && target != Path::new(&expected_abs) {
+            return false;
+        }
+        let is_real_dir = |p: &str| {
+            fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        };
+        is_real_dir("/private") && is_real_dir(&expected_abs)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_trusted_root_symlink(_path: &Path) -> bool {
+        false
+    }
+
     fn reject_symlink(path: &Path) -> Result<fs::Metadata, SpecFetchError> {
         let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(upath(path, "symlink disallowed"));
-        }
+        ensure_ok(!meta.file_type().is_symlink(), || {
+            upath(path, "symlink disallowed")
+        })?;
         Ok(meta)
+    }
+
+    fn read_regular_bounded(
+        path: &Path,
+        max_bytes: usize,
+        label: &str,
+    ) -> Result<Vec<u8>, SpecFetchError> {
+        let meta = reject_symlink(path)?;
+        ensure_ok(meta.is_file(), || upath(path, "must be a regular file"))?;
+        ensure_ok(meta.len() <= max_bytes as u64, || {
+            limit_err(format!("{label} exceeds max size ({max_bytes})"))
+        })?;
+        let file = fs::File::open(path)?;
+        ensure_ok(file.metadata()?.is_file(), || {
+            upath(path, "must be a regular file")
+        })?;
+        read_bounded(file, max_bytes, label)
     }
 
     fn ensure_dir_no_symlink(dir: &Path) -> Result<(), SpecFetchError> {
@@ -956,15 +985,14 @@ mod host {
         for comp in dir.components() {
             cur.push(comp);
             match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() && is_trusted_root_symlink(&cur) => {}
                 Ok(meta) => {
                     ensure_ok(!meta.file_type().is_symlink(), || {
                         upath(&cur, "symlink dir")
                     })?;
                     ensure_ok(meta.is_dir(), || upath(&cur, "not a directory"))?;
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    fs::create_dir(&cur)?;
-                }
+                Err(err) if err.kind() == ErrorKind::NotFound => fs::create_dir(&cur)?,
                 Err(err) => return Err(SpecFetchError::Io(err)),
             }
         }
@@ -974,11 +1002,10 @@ mod host {
     fn write_atomic_no_symlink(dest: &Path, data: &[u8]) -> Result<bool, SpecFetchError> {
         match fs::symlink_metadata(dest) {
             Ok(meta) => {
-                ensure_ok(!meta.file_type().is_symlink() && meta.is_file(), || {
-                    upath(dest, "non-regular dest")
-                })?;
+                let ok = !meta.file_type().is_symlink() && meta.is_file();
+                ensure_ok(ok, || upath(dest, "non-regular dest"))?;
                 if meta.len() == data.len() as u64 {
-                    let existing = fs::read(dest)?;
+                    let existing = read_regular_bounded(dest, data.len(), "existing spec file")?;
                     if blake3::hash(&existing) == blake3::hash(data) {
                         return Ok(false);
                     }
@@ -990,38 +1017,30 @@ mod host {
         let parent = dest
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+            .unwrap_or(Path::new("."));
         ensure_dir_no_symlink(parent)?;
         let pid = std::process::id();
-        let mut chosen = None;
         for _ in 0..MAX_INSTALL_TMP_ATTEMPTS {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let cand = parent.join(format!(".gndli-spec-{pid}-{seq}.tmp"));
             match OpenOptions::new().write(true).create_new(true).open(&cand) {
                 Ok(mut f) => {
-                    if let Err(err) = f.write_all(data).and_then(|()| f.sync_data()) {
-                        drop(f);
+                    let res = f.write_all(data).and_then(|()| f.sync_data());
+                    drop(f);
+                    if let Err(err) = res.and_then(|()| fs::rename(&cand, dest)) {
                         let _rm = fs::remove_file(&cand);
                         return Err(SpecFetchError::Io(err));
                     }
-                    chosen = Some(cand);
-                    break;
+                    return Ok(true);
                 }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(SpecFetchError::Io(err)),
             }
         }
-        let Some(tmp) = chosen else {
-            return Err(SpecFetchError::Io(std::io::Error::new(
-                ErrorKind::AlreadyExists,
-                "exhausted temporary file names",
-            )));
-        };
-        if let Err(err) = fs::rename(&tmp, dest) {
-            let _rm = fs::remove_file(&tmp);
-            return Err(SpecFetchError::Io(err));
-        }
-        Ok(true)
+        Err(SpecFetchError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "temp names exhausted",
+        )))
     }
 
     fn collect_dir_files(
@@ -1032,23 +1051,17 @@ mod host {
         total_bytes: &mut usize,
         out: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<(), SpecFetchError> {
-        if depth > limits.max_depth {
-            return Err(limit_err(format!(
-                "directory depth exceeds max_depth ({})",
-                limits.max_depth
-            )));
-        }
-        let mut items = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            items.push(entry?);
-        }
+        ensure_ok(depth <= limits.max_depth, || {
+            limit_err("directory depth exceeds max_depth")
+        })?;
+        let mut items = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
         items.sort_by_key(fs::DirEntry::file_name);
         for entry in items {
             let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                return Err(upath(&entry.path(), "non-UTF-8 filename"));
-            };
             let full = entry.path();
+            let Some(name) = name_os.to_str() else {
+                return Err(upath(&full, "non-UTF-8 name"));
+            };
             let meta = reject_symlink(&full)?;
             let raw_rel = if prefix.is_empty() {
                 name.to_string()
@@ -1059,10 +1072,7 @@ mod host {
                 collect_dir_files(&full, &raw_rel, depth + 1, limits, total_bytes, out)?;
             } else if meta.is_file() {
                 let rel = normalize_rel_path(&raw_rel, limits.max_depth)?;
-                if meta.len() > limits.max_file_bytes as u64 {
-                    return Err(limit_err(format!("file `{rel}` exceeds max_file_bytes")));
-                }
-                let data = fs::read(&full)?;
+                let data = read_regular_bounded(&full, limits.max_file_bytes, &rel)?;
                 check_entry_limits(out, &rel, data.len(), total_bytes, limits, "dir")?;
                 let _prev = out.insert(rel, data);
             } else {
@@ -1079,14 +1089,10 @@ mod host {
         tree_blake3: String,
     ) -> Result<SpecInstallReport, SpecFetchError> {
         ensure_dir_no_symlink(dest_dir)?;
-        let mut installed = 0usize;
-        let mut skipped = 0usize;
-        let mut total_bytes = 0u64;
+        let (mut installed, mut skipped, mut total_bytes) = (0usize, 0usize, 0u64);
         for (rel, data) in files {
             let mut target = dest_dir.to_path_buf();
-            for seg in rel.split('/') {
-                target.push(seg);
-            }
+            rel.split('/').for_each(|seg| target.push(seg));
             if write_atomic_no_symlink(&target, data)? {
                 installed += 1;
             } else {
@@ -1166,19 +1172,10 @@ mod host {
         manifest: Option<&SpecManifest>,
         limits: &SpecFetchLimits,
     ) -> Result<SpecInstallReport, SpecFetchError> {
-        let meta = reject_symlink(bundle_path)?;
-        if !meta.is_file() {
-            return Err(upath(bundle_path, "bundle must be a regular file"));
-        }
         let max_bundle = limits
             .max_total_bytes
-            .saturating_add(super::TAR_HEADER_OVERHEAD_CAP) as u64;
-        if meta.len() > max_bundle {
-            return Err(limit_err(format!(
-                "bundle file exceeds max size ({max_bundle})"
-            )));
-        }
-        let bytes = fs::read(bundle_path)?;
+            .saturating_add(super::TAR_HEADER_OVERHEAD_CAP);
+        let bytes = read_regular_bounded(bundle_path, max_bundle, "bundle file")?;
         install_spec_bundle_bytes(&bytes, dest_dir, expected_bundle_blake3, manifest, limits)
     }
 

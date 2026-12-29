@@ -12,7 +12,9 @@ use gndli_ir::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueryError;
-use crate::simprocs::{CallDispatchArgs, SimHeapState, SimProcRegistry, dispatch_call_effect};
+use crate::simprocs::{
+    CallDispatchArgs, HeapFault, SimHeapState, SimProcRegistry, dispatch_call_effect,
+};
 use crate::smt::{
     DEFAULT_MAX_EXPR_NODES, SolverBackend, SolverResult, SymArena, SymBinaryOp, SymExprId,
     SymSolver, SymUnaryOp,
@@ -134,6 +136,9 @@ pub struct ConcolicReport {
     pub witnesses: Vec<Witness>,
     /// Cumulative solver statistics.
     pub solver_stats: SolverStats,
+    /// Heap misuse faults (`DoubleFree`/`InvalidFree`) observed by `SimProcedure` `free` calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heap_faults: Vec<HeapFault>,
 }
 
 #[derive(Clone)]
@@ -319,6 +324,7 @@ impl ConcolicEngine {
             exhausted_reason: None,
             witnesses: Vec::new(),
             solver_stats: SolverStats::default(),
+            heap_faults: Vec::new(),
         };
         let mut summaries = Vec::new();
         if !root_func.blocks.contains_key(&root_func.entry) {
@@ -493,7 +499,11 @@ impl ConcolicEngine {
                     &mut st,
                     &mut fresh_counter,
                 ) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(fault) = st.heap.take_last_fault() {
+                            report.heap_faults.push(fault);
+                        }
+                    }
                     Err(QueryError::BudgetExhausted { kind, .. }) => {
                         report.budget_exhausted = true;
                         report.exhausted_reason = Some(kind);

@@ -31,18 +31,58 @@ pub enum SolverBackend {
 }
 
 impl SolverBackend {
-    /// Return `true` when `binary` can be located as an existing file on the host `PATH`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_executable_file(path: &std::path::Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            const EXEC_ANY: u32 = 0o111;
+            (meta.permissions().mode() & EXEC_ANY) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), windows))]
+    fn find_in_dir(dir: &std::path::Path, binary: &str) -> bool {
+        if Self::is_executable_file(&dir.join(binary)) {
+            return true;
+        }
+        if let Some(exts) = std::env::var_os("PATHEXT") {
+            return exts
+                .to_string_lossy()
+                .split(';')
+                .filter(|e| !e.is_empty())
+                .any(|ext| Self::is_executable_file(&dir.join(format!("{binary}{ext}"))));
+        }
+        false
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(windows)))]
+    fn find_in_dir(dir: &std::path::Path, binary: &str) -> bool {
+        Self::is_executable_file(&dir.join(binary))
+    }
+
+    /// Return `true` when `binary` can be located as an executable file on the host `PATH`.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn is_cli_available(binary: &str) -> bool {
         let candidate = std::path::Path::new(binary);
         if candidate.is_absolute() || binary.contains(std::path::MAIN_SEPARATOR) {
-            return candidate.is_file();
+            return Self::is_executable_file(candidate);
         }
         let Some(paths) = std::env::var_os("PATH") else {
             return false;
         };
-        std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
+        std::env::split_paths(&paths).any(|dir| Self::find_in_dir(&dir, binary))
     }
 
     /// Always returns `false` on `wasm32` where external subprocess solvers cannot run.
@@ -113,8 +153,13 @@ impl SymSolver for FallbackSolver {
         timeout_ms: u64,
     ) -> SolverResult {
         match self.primary.check_sat(arena, constraints, timeout_ms) {
-            SolverResult::Unknown(_reason) => {
-                self.fallback.check_sat(arena, constraints, timeout_ms)
+            SolverResult::Unknown(primary_reason) => {
+                match self.fallback.check_sat(arena, constraints, timeout_ms) {
+                    SolverResult::Unknown(fallback_reason) => SolverResult::Unknown(format!(
+                        "primary: {primary_reason}; fallback: {fallback_reason}"
+                    )),
+                    decisive => decisive,
+                }
             }
             decisive => decisive,
         }
@@ -727,6 +772,36 @@ fn propagate_coupled(
     true
 }
 
+fn collect_vars_checked(
+    arena: &SymArena,
+    roots: &[SymExprId],
+) -> Result<BTreeMap<String, u16>, String> {
+    let mut visited: BTreeSet<SymExprId> = BTreeSet::new();
+    let mut stack: Vec<SymExprId> = roots.to_vec();
+    let mut vars: BTreeMap<String, u16> = BTreeMap::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            SymExpr::Var { name, bits, .. } => {
+                let w = (*bits).clamp(1, 128);
+                if let Some(&prev) = vars.get(name) {
+                    if prev != w {
+                        return Err(format!(
+                            "variable `{name}` used with conflicting widths {prev} and {w}"
+                        ));
+                    }
+                } else {
+                    let _prev = vars.insert(name.clone(), w);
+                }
+            }
+            other => other.for_each_child(|c| stack.push(c)),
+        }
+    }
+    Ok(vars)
+}
+
 impl SymSolver for PureRustBvSolver {
     fn check_sat(
         &self,
@@ -743,7 +818,10 @@ impl SymSolver for PureRustBvSolver {
                 "QF_ABV array nodes require an array-capable SMT solver".to_string(),
             );
         }
-        let vars = arena.collect_vars(&flat);
+        let vars = match collect_vars_checked(arena, &flat) {
+            Ok(v) => v,
+            Err(reason) => return SolverResult::Unknown(reason),
+        };
         if vars.is_empty() {
             let empty = BTreeMap::new();
             return if arena.verify_model(&flat, &empty) {

@@ -205,6 +205,8 @@ fn is_known_c_symbol(name: &str) -> bool {
             | "strncat"
             | "memcpy"
             | "memmove"
+            | "memset"
+            | "memcmp"
             | "gets"
             | "fgets"
             | "malloc"
@@ -231,6 +233,7 @@ fn is_known_c_symbol(name: &str) -> bool {
             | "tmpnam"
             | "puts"
             | "strcmp"
+            | "strncmp"
             | "strlen"
     )
 }

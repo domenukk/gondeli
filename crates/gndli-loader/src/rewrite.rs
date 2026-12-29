@@ -25,7 +25,8 @@ use crate::recipe::BinaryFormat;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::patch::{
-    PatchExportOptions, PatchMode, PatchResult, ReadbackReport, patch_export_verified,
+    MAX_PATCH_FILE_BYTES, PatchExportOptions, PatchMode, PatchResult, ReadbackReport,
+    patch_export_verified,
 };
 
 /// Minimum ELF64 header length in bytes.
@@ -272,7 +273,7 @@ pub fn rewrite_elf_file(
     out_path: impl AsRef<std::path::Path>,
     hooks: &[RewriteHook],
 ) -> Result<RewriteFileReport, LoaderError> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -286,7 +287,28 @@ pub fn rewrite_elf_file(
             in_ref.display()
         )));
     }
-    let elf_bytes = std::fs::read(in_ref)?;
+    if in_meta.len() > MAX_PATCH_FILE_BYTES {
+        return Err(LoaderError::Patch(format!(
+            "rewrite input size {:#x} exceeds limit {MAX_PATCH_FILE_BYTES:#x}",
+            in_meta.len()
+        )));
+    }
+    let in_file = std::fs::File::open(in_ref)?;
+    if !in_file.metadata()?.is_file() {
+        return Err(LoaderError::Patch(format!(
+            "rewrite input `{}` must be a regular file",
+            in_ref.display()
+        )));
+    }
+    let mut elf_bytes = Vec::with_capacity((in_meta.len() as usize).min(1024 * 1024));
+    in_file
+        .take(MAX_PATCH_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut elf_bytes)?;
+    if (elf_bytes.len() as u64) > MAX_PATCH_FILE_BYTES {
+        return Err(LoaderError::Patch(format!(
+            "rewrite input exceeded limit {MAX_PATCH_FILE_BYTES:#x} during read"
+        )));
+    }
     let plan = plan_elf_rewrite(&elf_bytes, hooks)?;
 
     let parent = out_ref

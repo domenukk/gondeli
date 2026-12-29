@@ -257,3 +257,45 @@ fn tar_targz_zip_verification_and_security_guards() {
     ));
     let _rm2 = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn audit_regressions_tar_base256_control_chars_and_osx_zip() {
+    let limits = SpecFetchLimits::default();
+
+    // Control characters (newline injection) rejected in paths and manifests.
+    let mut bad_files = BTreeMap::new();
+    let _p = bad_files.insert("x86/a\nb.sla".to_string(), b"hi".to_vec());
+    assert!(matches!(
+        build_spec_manifest("12.2", &bad_files),
+        Err(SpecFetchError::UnsafePath { .. })
+    ));
+
+    // GNU tar base-256 overflow (> u64::MAX) rejected cleanly.
+    let mut hdr = [0u8; 512];
+    hdr[..5].copy_from_slice(b"a.sla");
+    hdr[124] = 0x80; // base-256 marker
+    hdr[125] = 0x01; // 2^80 -> overflows u64
+    hdr[148..156].copy_from_slice(b"        ");
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut tar = hdr.to_vec();
+    tar.resize(1536, 0);
+    assert!(matches!(
+        extract_and_verify_bundle_bytes(&tar, Some(&blake3_hex(&tar)), None, &limits),
+        Err(SpecFetchError::LimitExceeded(_))
+    ));
+
+    // macOS (version_made_by host = 19) ZIP symlink rejected.
+    let mut osx_sym = build_zip(&[("link.sla", b"target", false, 0o120_777 << 16)]);
+    let cd_pos = osx_sym
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("cd");
+    osx_sym[cd_pos + 5] = 19; // ZIP_HOST_OSX
+    assert!(matches!(
+        extract_and_verify_bundle_bytes(&osx_sym, Some(&blake3_hex(&osx_sym)), None, &limits),
+        Err(SpecFetchError::InvalidArchive(_))
+    ));
+}

@@ -598,3 +598,247 @@ fn core_simprocs_and_concolic_wiring() {
         .expect("explore_auto");
     assert_eq!(rep_auto.witnesses.len(), 1);
 }
+
+#[test]
+fn audit_regressions_width_conflict_depth_and_simprocs() {
+    let solver = PureRustBvSolver::default();
+
+    // 1. BLOCKER 1 panic counterexample: conflicting widths for variable `x`.
+    let mut a1 = SymArena::default();
+    let x8 = a1.var("x", 8).expect("x8");
+    let x16 = a1.var("x", 16).expect("x16");
+    let y16 = a1.var("y", 16).expect("y16");
+    let cat = a1.concat(x16, x8).expect("cat");
+    let y24 = a1.zext(24, y16).expect("zext");
+    let ne = a1.binary(SymBinaryOp::Ne, cat, y24).expect("ne");
+    let c200 = a1.bv_const(8, 200).expect("200");
+    let ule = a1.binary(SymBinaryOp::ULe, x8, c200).expect("ule");
+    assert!(matches!(
+        solver.check_sat(&a1, &[ne, ule], 1_000),
+        SolverResult::Unknown(_)
+    ));
+
+    // 2. BLOCKER 1 spurious-Unsat counterexample.
+    let mut a2 = SymArena::default();
+    let ax8 = a2.var("x", 8).expect("x8");
+    let ax16 = a2.var("x", 16).expect("x16");
+    let ay = a2.var("y", 16).expect("y");
+    let ylo = a2.extract(0, 8, ay).expect("ylo");
+    let yhi = a2.extract(8, 8, ay).expect("yhi");
+    let e1 = a2.binary(SymBinaryOp::Eq, ylo, ax8).expect("e1");
+    let xr = a2.binary(SymBinaryOp::BitXor, ax16, ay).expect("xr");
+    let c100 = a2.bv_const(16, 0x100).expect("100");
+    let e2 = a2.binary(SymBinaryOp::Eq, xr, c100).expect("e2");
+    let z8 = a2.bv_const(8, 0).expect("z8");
+    let e3 = a2.binary(SymBinaryOp::Eq, yhi, z8).expect("e3");
+    assert!(matches!(
+        solver.check_sat(&a2, &[e1, e2, e3], 1_000),
+        SolverResult::Unknown(_)
+    ));
+
+    // 3. MAJOR 5: deep 10,000-node linear chain must not stack-overflow.
+    let mut deep = SymArena::default();
+    let mut cur = deep.var("d", 8).expect("d");
+    let one8 = deep.bv_const(8, 1).expect("1");
+    for _ in 0..10_000 {
+        cur = deep.binary(SymBinaryOp::Add, cur, one8).expect("add");
+    }
+    let zero8 = deep.bv_const(8, 0).expect("0");
+    let eq0 = deep.binary(SymBinaryOp::Eq, cur, zero8).expect("eq0");
+    let res = solver.check_sat(&deep, &[eq0], 2_000);
+    assert!(matches!(
+        res,
+        SolverResult::Sat(_) | SolverResult::Unknown(_)
+    ));
+
+    // 4. MAJOR 2: 8-bit symbolic malloc size must not narrow path_condition to `n <= 0`.
+    let mut arena = SymArena::default();
+    let mut mem = SymMem::new(false);
+    let mut heap = SimHeapState::new();
+    let mut pc = Vec::new();
+    let mut fresh = 0u32;
+    let cfg = SimProcConfig::default();
+    let n8 = arena.var("n", 8).expect("n");
+    let c10 = arena.bv_const(8, 10).expect("10");
+    let n_eq_10 = arena.binary(SymBinaryOp::Eq, n8, c10).expect("eq");
+    pc.push(n_eq_10);
+    let out_m = {
+        let args = [n8];
+        let mut ctx = SimProcContext::standalone(StandaloneSimProcParts {
+            arena: &mut arena,
+            mem: &mut mem,
+            heap: &mut heap,
+            path_condition: &mut pc,
+            space: DEFAULT_RAM_SPACE,
+            view: None,
+            args: &args,
+            ret_bits: 64,
+            config: &cfg,
+            fresh: &mut fresh,
+        });
+        apply_builtin(SimProcKind::Malloc, &mut ctx).expect("malloc")
+    };
+    assert!(!out_m.complete);
+    assert_eq!(pc.len(), 1); // no `n <= 0` constraint pushed
+    assert!(matches!(
+        solver.check_sat(&arena, &pc, 1_000),
+        SolverResult::Sat(_)
+    ));
+
+    // 5. MAJOR 3: truncated memcmp/strlen/strcmp/strncmp return symbolic tail, never fabricated 0/len.
+    let small_cfg = SimProcConfig {
+        max_scan_bytes: 8,
+        ..SimProcConfig::default()
+    };
+    let s1 = 0x6000u64;
+    let s2 = 0x6100u64;
+    mem.write_concrete(addr(s1), b"AAAAAAAAAAAAX\0");
+    mem.write_concrete(addr(s2), b"AAAAAAAAAAAAY\0");
+    let ps1 = arena.bv_const(64, u128::from(s1)).expect("s1");
+    let ps2 = arena.bv_const(64, u128::from(s2)).expect("s2");
+    let n14 = arena.bv_const(64, 14).expect("14");
+    for (kind, args) in [
+        (SimProcKind::Memcmp, vec![ps1, ps2, n14]),
+        (SimProcKind::Strcmp, vec![ps1, ps2]),
+        (SimProcKind::Strncmp, vec![ps1, ps2, n14]),
+        (SimProcKind::Strlen, vec![ps1]),
+    ] {
+        let mut ctx = SimProcContext::standalone(StandaloneSimProcParts {
+            arena: &mut arena,
+            mem: &mut mem,
+            heap: &mut heap,
+            path_condition: &mut pc,
+            space: DEFAULT_RAM_SPACE,
+            view: None,
+            args: &args,
+            ret_bits: 64,
+            config: &small_cfg,
+            fresh: &mut fresh,
+        });
+        let r = apply_builtin(kind, &mut ctx).expect("sp");
+        assert!(!r.complete, "{kind:?} should be incomplete on truncation");
+        assert!(
+            arena.as_const(r.return_val.expect("rv")).is_none(),
+            "{kind:?} must not fabricate a concrete result on truncation"
+        );
+    }
+
+    // 6. MAJOR 4: 32-bit malloc stays non-null in 32-bit space and 32-bit calloc detects u32 overflow.
+    let mut heap32 = SimHeapState::new();
+    let sz16 = arena.bv_const(32, 16).expect("16");
+    let m32 = {
+        let args = [sz16];
+        let mut ctx = SimProcContext::standalone(StandaloneSimProcParts {
+            arena: &mut arena,
+            mem: &mut mem,
+            heap: &mut heap32,
+            path_condition: &mut pc,
+            space: DEFAULT_RAM_SPACE,
+            view: None,
+            args: &args,
+            ret_bits: 32,
+            config: &cfg,
+            fresh: &mut fresh,
+        });
+        apply_builtin(SimProcKind::Malloc, &mut ctx).expect("m32")
+    };
+    let p32 = arena.as_const(m32.return_val.expect("rv")).expect("const");
+    assert_eq!(p32.0, 32);
+    assert_ne!(p32.1 & 0xffff_ffff, 0);
+    assert!(p32.1 <= u128::from(u32::MAX));
+
+    let c64k = arena.bv_const(32, 0x1_0000).expect("64k");
+    let ov32 = {
+        let args = [c64k, c64k];
+        let mut ctx = SimProcContext::standalone(StandaloneSimProcParts {
+            arena: &mut arena,
+            mem: &mut mem,
+            heap: &mut heap32,
+            path_condition: &mut pc,
+            space: DEFAULT_RAM_SPACE,
+            view: None,
+            args: &args,
+            ret_bits: 32,
+            config: &cfg,
+            fresh: &mut fresh,
+        });
+        apply_builtin(SimProcKind::Calloc, &mut ctx).expect("c32")
+    };
+    assert_eq!(
+        arena.as_const(ov32.return_val.expect("null")),
+        Some((32, 0))
+    );
+
+    // 7. MINOR 3: heap_base == 0 never returns NULL; _memset resolves; __memcpy_chk is excluded;
+    // leading non-matching symbol `$x` does not mask `free@plt`; ConcolicReport surfaces HeapFault.
+    let zero_cfg = SimProcConfig {
+        heap_base: 0,
+        ..SimProcConfig::default()
+    };
+    let mut hz = SimHeapState::new();
+    let ptr_z = hz.allocate(8, &zero_cfg).expect("alloc");
+    assert_ne!(ptr_z, 0);
+    assert_eq!(
+        SimProcKind::from_symbol("_memset"),
+        Some(SimProcKind::Memset)
+    );
+    assert_eq!(
+        SimProcKind::from_symbol("_memcmp"),
+        Some(SimProcKind::Memcmp)
+    );
+    assert_eq!(
+        SimProcKind::from_symbol("_strncmp"),
+        Some(SimProcKind::Strncmp)
+    );
+    assert_eq!(SimProcKind::from_symbol("__memcpy_chk"), None);
+    assert!(
+        SimProcRegistry::default()
+            .resolve("__memcpy_chk@plt")
+            .is_none()
+    );
+
+    let mut db = ProgramDb::new(ArchId::X86_64, Endianness::Little);
+    {
+        let mut tx = db.begin();
+        let prov = Provenance::certain(ProvenanceKind::Loader, "test");
+        let _s0 = tx
+            .add_symbol("$x", addr(0x5000), 0, SymbolKind::Label, None, prov.clone())
+            .expect("s0");
+        let _s1 = tx
+            .add_symbol("free@plt", addr(0x5000), 0, SymbolKind::Import, None, prov)
+            .expect("s1");
+        tx.commit().expect("commit");
+    }
+    let view = db.view();
+    let (mut func, _ps) = make_mid("bad_free", &[]);
+    let bad_ptr = func.const_expr(64, 0xdead);
+    let eff = func.alloc_effect(
+        EffectOp::Call {
+            target: CallTarget::Direct(addr(0x5000)),
+            args: vec![bad_ptr],
+            rets: Vec::new(),
+            in_mem: MemVer(0),
+            out_mem: MemVer(1),
+        },
+        Some(addr(0x1004)),
+    );
+    let _b = func.blocks.insert(
+        BlockId(0),
+        MidBlock {
+            id: BlockId(0),
+            origin_range: AddrRange::new(DEFAULT_RAM_SPACE, 0x1000, 0x1010).expect("range"),
+            phis: Vec::new(),
+            mem_phi: None,
+            effects: vec![eff],
+            term: Terminator::Return(Vec::new()),
+            is_internal: false,
+        },
+    );
+    let rep = ConcolicEngine::default()
+        .explore_auto(&func, Some(&view), SymTarget::Return)
+        .expect("explore");
+    assert_eq!(
+        rep.heap_faults,
+        vec![HeapFault::InvalidFree { ptr: 0xdead }]
+    );
+}
