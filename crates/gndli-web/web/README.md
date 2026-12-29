@@ -1,6 +1,6 @@
 # Gondeli Browser Workbench (`gndli-web`)
 
-Static TypeScript frontend for `gndli-web` with zero external CDN assets, zero npm runtime dependencies, strict Content-Security-Policy compliance, and a zero-import `wasm32-unknown-unknown` engine (`gndli_web.wasm`).
+Static TypeScript frontend for `gndli-web` with no external CDN assets, no npm runtime dependencies, strict Content-Security-Policy headers, and a self-contained `wasm32-unknown-unknown` engine (`gndli_web.wasm`).
 
 ## Overview
 

@@ -1,114 +1,66 @@
-# Full-System Boards and Hypervisors
+# Full-System Boards & Hypervisors
 
-`gndli-sys` emulates full-system boards, multi-chip SoCs, and multi-machine networks using the same SLEIGH P-Code and W^X JIT core as user-mode emulation. By default, execution advances in deterministic `StrictQuantum` virtual time ordered by `(SimTime, chip_id, device_id, seq)`.
+`gndli sys` boots bare-metal firmware, RTOS images, hypervisors, and full Linux kernels across single-core, SMP, and multi-chip boards. Virtual time advances deterministically by default so multi-core runs, snapshots, and time-travel recordings reproduce bit-for-bit.
 
-## Board Presets
+## Built-In Board Presets
 
-`gndli sys` ships 7 clean-room board presets (default RAM is 16 MiB unless configured otherwise):
-
-| Board | Architecture | Key Peripherals |
+| Board | Architecture | Included Peripherals |
 | --- | --- | --- |
-| `x86_64_pc` | x86-64 | LAPIC, IOAPIC, legacy PC I/O, COM1 (`Uart16550`), x86 paging/SMM |
-| `aarch64_virt` | AArch64 (EL1) | GICv3, PL011 UART, PL031 RTC, ARM Generic Timer, SMMUv3, VirtIO-MMIO |
-| `aarch64_virt_el2` | AArch64 (EL2) | Same base layout as `aarch64_virt` booted at EL2 for hypervisors/pKVM |
-| `arm_virt` | ARMv7 / AArch32 | ARMv7 VMSA/LPAE, UART, timer, interrupt controller, VirtIO-MMIO |
-| `riscv64_virt` | RISC-V 64 | Sv39/Sv48 MMU, CLINT, PLIC, SBI boot support, UART, VirtIO-MMIO |
-| `cortex_m33_tz` | ARMv8-M (Thumb) | NVIC, Cortex-M timers, SAU/TrustZone security attribution |
-| `dual_chip_soc` | Multi-chip | Two chips connected over 64 KiB shared SRAM and IPC mailboxes |
+| `x86_64_pc` | x86-64 | LAPIC, IOAPIC, legacy PC I/O, COM1 (`16550` UART), x86 paging & SMM |
+| `aarch64_virt` | AArch64 (EL1) | GICv3, PL011 UART, PL031 RTC, Generic Timer, SMMUv3, VirtIO-MMIO |
+| `aarch64_virt_el2` | AArch64 (EL2) | `aarch64_virt` booted at EL2 with Stage-2 MMU & virtual GIC list registers |
+| `arm_virt` | ARMv7 / AArch32 | ARMv7 VMSA/LPAE MMU, UART, timer, interrupt controller, VirtIO-MMIO |
+| `riscv64_virt` | RISC-V 64 | Sv39/Sv48 MMU, CLINT, PLIC, SBI firmware boot, UART, VirtIO-MMIO |
+| `cortex_m33_tz` | ARMv8-M (Thumb) | NVIC, SysTick/timers, ARMv8-M SAU & IDAU TrustZone partitioning |
+| `dual_chip_soc` | Multi-chip | Application + coprocessor chips sharing 64 KiB SRAM and IPC mailboxes |
 
-Boot a bare-metal firmware blob or a Linux kernel with initrd and DTB:
+Booting bare-metal firmware or a Linux kernel:
 
 ```bash
-# Bare-metal firmware on riscv64_virt
+# Run bare-metal RISC-V firmware for 50 scheduling quanta
 gndli sys riscv64_virt --image ./fw.bin --quanta 50
 
-# AArch64 EL2 kernel with SMP, initrd, and live browser workbench console
+# Boot a 4-core AArch64 Linux kernel at EL2 with an interactive console
 gndli sys aarch64_virt --el2 --smp 4 \
   --kernel ./Image --initrd ./initramfs.cpio.gz \
-  --cmdline "console=ttyAMA0" --interactive --workbench-ws 127.0.0.1:8081
+  --cmdline "console=ttyAMA0" --interactive
 ```
 
-For autonomous firmware bring-up, `gndli rehost` runs `RehostAgent` against a board preset and exports a replayable TOML or JSON `RehostProfile` alongside a `RehostFidelityReport` and optional fuzz seed configuration.
+When bringing up unknown raw firmware whose peripheral map is incomplete, `gndli rehost` runs an automated stubbing pass to identify polling loops, synthesize MMIO stub responses, and export a reusable TOML/JSON board profile. Custom peripherals can also be scripted in Lua (`--lua-script`; see [Lua Scripting & Hooks](lua-scripting.md)) or loaded as native shared libraries (`--plugin`).
 
-## SoftMMU and Two-Stage Hypervisors
+## Virtualization, TrustZone & Two-Stage MMUs
 
-Every board runs over `gndli-emu`'s `SoftMmu` paired with architectural page-table walkers in `gndli_sys::mmu`:
+Gondeli models privilege isolation and nested/two-stage address translation across major architectures:
 
-- **ARM / AArch64:** ARMv7 VMSA and LPAE, ARMv8-M SAU (TrustZone), AArch64 VMSA Stage-1 and Stage-2 (EL1/EL2/pKVM), and EL3 system-control transitions (`Aarch64El3`, `ScrEl3`).
-- **Generic `TwoStageTranslator<S1, S2>`:** Reusable guest-VA to GPA to HPA walker (`Stage2WalkMem`) where every Stage-1 descriptor read translates through Stage-2 with `AccessKind::Read` (and A/D updates with `AccessKind::Write`), intersecting permissions (`combine_two_stage_perms`), taking `page_size.min(...)`, and tagging `stage = 2` faults with the exact IPA.
-- **RISC-V H-Extension (`RiscvHExtMmu`):** VS-stage (`vsatp`, Sv39/Sv48) composed with `RiscvGStage` (`hgatp`, Sv39x4/Sv48x4 with 16 KiB root alignment and 14-bit VMID-tagged TLB) and `hstatus` (`SPV`/`SPVP`), built on `TwoStageTranslator<RiscvSv, RiscvGStage>`.
-- **x86-64 AMD SVM (`SvmNestedMmu`):** 4 KiB `Vmcb` control and state-save areas, `validate_for_vmrun` and `#VMEXIT` intercept checks (`CPUID`, `HLT`, `IOIO` via IOPM, `MSR` via MSRPM, nested page fault), and 4-level Nested Page Tables (`nCR3`) built on `TwoStageTranslator<X86Paging, X86Paging>`.
+- **ARM & AArch64:** EL1/EL2/EL3 exception levels, Stage-1 + Stage-2 VMSA translation (for KVM / pKVM hypervisors), virtual GICv3 list registers, `CNTVOFF_EL2` / hypervisor timers, PAN, ARMv9 RME Granule Protection Tables, and Cortex-M33 SAU/IDAU TrustZone Secure vs. Non-Secure memory attribution.
+- **RISC-V Hypervisor Extension (`H`):** two-stage translation combining VS-stage (`vsatp` Sv39/Sv48) with G-stage (`hgatp` Sv39x4/Sv48x4, 16 KiB root alignment, VMID-isolated TLBs, `hfence.gvma` / `hfence.vvma`, and `hstatus`).
+- **x86-64 AMD SVM & SMM:** 4 KiB `VMCB` control/save areas, `VMRUN` / `#VMEXIT` instruction, I/O, and MSR intercept bitmaps, 4-level Nested Page Tables (`nCR3`), plus x86 System Management Mode (`SMRAM`).
 
-`DomainSlotTable` maps domain slots onto distinct `SoftMmu` `MmuMode` banks (`Chip::switch_domain_slot` / `Machine::switch_chip_domain`) so cached domain hits skip `flush_all_tlbs`, while misses and evictions flush fail-closed.
+## IOMMUs, Bus Firewalls & Kernel Sanitizers
 
-## IOMMUs and Bus Firewalls
+DMA-capable devices (VirtIO block/network/GPU/input, PCI, I2C, SPI, SPMI, GPIO) route physical memory accesses through modeled IOMMUs (ARM SMMUv3, RISC-V IOMMU, Apple DART, x86 VT-d) and bus firewalls keyed by initiator ID and security state (`Secure` / `NonSecure` / `Realm`).
 
-DMA initiators and cross-bus transactions can be gated behind modeled IOMMUs and privilege-aware fabric firewalls:
+For kernel and bare-metal bug hunting, `gndli sys` provides four hardware-level memory checkers that operate without recompiling the guest kernel:
 
-- **IOMMUs:** ARM SMMUv3 (`StreamID -> STE -> CD -> Stage-1/2`, IOTLB, `CMDQ` shootdowns, `EventQueue`), RISC-V IOMMU, Apple DART, SART filter, UAT, S2MPU, and x86 VT-d (`SharedIommu` unified facade).
-- **Firewalls and RME:** `SharedFabricFirewall` rules keyed by `InitiatorId`, `SecurityState`, `AccessKind`, and `AccessPerms`; `RegionFirewallPeriph` and `RegisterFirewallPeriph` MMIO controllers; and an ARMv9 RME Granule Protection Table model.
-- **Buses:** PCI, I2C, SPI, SPMI, and GPIO controllers alongside VirtIO block, console, network, RNG, GPU (`GDFB`), and input (`GDKB`/`GDPT`) devices, plus optional `SimpleFb` (`--simplefb`).
-
-## Kernel Sanitizers
-
-`gndli-sys` implements deterministic, snapshot- and TTD-safe kernel memory checkers attachable to a `Machine` or `Chip` via `SysSanitizerSuite`:
-
-- **`KASAN` (`KasanState`):** granule-mapped kernel shadow memory checks (granule mapping, injectivity, and tail checks are verified in `Gondeli.Memory` in Lean 4).
-- **`KMSAN` (`KmsanState`):** uninitialized kernel memory read detection.
-- **`KTSAN` (`KtsanState` / `CrossChipTsan`):** cross-chip / cross-core kernel data-race detection.
-- **`kmemleak` (`KmemleakScanner`):** conservative pointer scanner for unreachable kernel heap allocations.
-
-While any per-access hook (`kasan`, `kmsan`, or `ktsan`) is enabled, `Machine::enable_sanitizers` keeps attached chips on Tier-0 so the `CodeInjector` observes every access. Enable them directly from `gndli sys`:
+- **`--kasan`:** shadow-memory out-of-bounds and use-after-free checks on kernel heap regions.
+- **`--kmsan`:** uninitialized kernel memory read detection.
+- **`--ktsan`:** cross-core / cross-chip data-race detection across shared memory.
+- **`--kmemleak`:** conservative pointer scan reporting unreachable kernel heap blocks.
 
 ```bash
-gndli sys aarch64_virt --kernel ./Image --kasan --kmsan --ktsan --kmemleak --quanta 200
+gndli sys aarch64_virt --kernel ./Image --kasan --kmsan --ktsan --kmemleak --quanta 200 --json
 ```
 
-## Lua 5.4 Scripted MMIO Peripherals
+## Multi-Machine Topologies (`gndli world`)
 
-When built with `--features lua` (portable interpreter) or `--features lua-jit` (`cit-lua` W^X JIT), `gndli-lua` runs sandboxed Lua 5.4 scripts for hooks, syscalls, `CALLOTHER` handlers, and custom MMIO peripherals. Host escape libraries (`os`, `io`, `package`, `require`, `debug`, `collectgarbage`, `loadfile`, `dofile`, `load`, `coroutine`, `string.dump`) are stripped, and every invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps.
-
-A `LuaPeripheral` implements `on_read` and `on_write`, with optional `on_reset`, `on_snapshot`, and `on_restore` callbacks and `raise_irq` / `clear_irq` helpers:
-
-```lua
-local status = 0
-
-function on_read(offset, size)
-  if offset == 0x00 then
-    return status
-  end
-  return 0
-end
-
-function on_write(offset, size, val)
-  if offset == 0x04 then
-    status = val
-    periph.raise_irq(0)
-  elseif offset == 0x08 then
-    status = 0
-    periph.clear_irq(0)
-  end
-end
-```
-
-Attach a script to `gndli sys` (or `gndli emu`):
-
-```bash
-gndli sys riscv64_virt --image ./fw.bin --lua-script ./my_periph.lua --lua-fuel 500000
-```
-
-Lua scripts and native `GndliPluginV1` plugins (`--plugin PATH[@HEX_ADDR]`) are strictly forbidden under `--secure`.
-
-## `WorldRuntime` Multi-Chip and Multi-Machine Simulation
-
-`WorldRuntime` (`gndli world`) links multiple `Machine` instances and coherent shared-RAM SMP/heterogeneous clusters across virtual switches with configurable latency, packet loss, and partition profiles. Snapshots are BLAKE3-authenticated across 5 granularities (`chip`, `cluster`, `machine`, `switch`, `world`).
+`gndli world` connects multiple full-system `Machine` instances and shared-RAM clusters over simulated network switches with configurable latency, packet loss, and link partitions, supporting atomic snapshots across an entire distributed topology:
 
 ```toml
 quantum_ps = 1000000
-stopped = true
+stopped = false
 
 [[machines]]
-name = "node0"
+name = "gateway"
 
 [[machines.chips]]
 id = 0
@@ -116,46 +68,37 @@ name = "cpu0"
 isa = "aarch64"
 
 [[switches]]
-name = "lan0"
+name = "wan0"
 ```
 
 ```bash
 gndli world run ./topology.toml --quanta 100 --save-snapshot ./world.snap
 gndli world inspect-snapshot ./world.snap --json
-gndli world serve ./topology.toml --bind 127.0.0.1:8090
 ```
 
-`world serve` binds to loopback by default, enforces `Host` and `Origin` checks, supports bearer authentication via `--token` or `GNDLI_WORLD_TOKEN`, and is forbidden under `--secure`.
+## Fault Injection & Side-Channel Simulation
 
-## Fault Injection and Side-Channel Probes
+Test firmware resilience against physical fault injection and microarchitectural side channels using `--attack` on `gndli sys` or `gndli emu`:
 
-Run deterministic hardware-attack engines with `--attack MODE` on `gndli sys` (and `gndli emu`):
-
-| Mode | Scope | Purpose |
-| --- | --- | --- |
-| `glitch` | `emu`, `sys` | Voltage/clock glitch instruction-skip and fault sweeps |
-| `rowhammer` | `emu`, `sys` | Bit-flip fault simulation across adjacent memory rows |
-| `weakmem` | `emu`, `sys` | Weak memory-ordering exploration |
-| `spectre` | `emu`, `sys` | Speculative execution leakage analysis (alias: `speculation`) |
-| `dma-toctou` | `emu`, `sys` | DMA time-of-check to time-of-use probes |
-| `stale-iotlb` | `emu`, `sys` | Stale IOTLB entry exploitation checks |
-| `revizor` | `emu`, `sys` | Contract-based speculative leakage check (`--taint-reg` on `emu`) |
-| `ct` | `emu` | Constant-time verification against secret `--taint-reg` inputs |
+| Mode | What It Simulates |
+| --- | --- |
+| `glitch` | Voltage/clock glitch instruction-skip sweeps across security checks (e.g., Secure Boot signature verification) |
+| `rowhammer` | Adjacent-row DRAM bit-flip sweeps against page tables or privilege flags |
+| `weakmem` | Store-buffer reordering exploration under weak memory models |
+| `spectre` | Speculative branch/bounds-bypass leakage detection |
+| `dma-toctou` | Double-fetch DMA race detection between peripheral DMA and CPU reads |
+| `stale-iotlb` | Accesses permitted by uninvalidated IOMMU IOTLB mappings after unmap |
+| `revizor` | Contract-based speculative leakage fuzzing |
+| `ct` | Constant-time verification (`gndli emu` with `--taint-reg` marking secret inputs, flagging secret-dependent branches or memory addresses) |
 
 ```bash
-gndli sys cortex_m33_tz --image ./boot.bin --attack glitch --quanta 200 --json
+# Sweep a Cortex-M33 Secure Boot image for single-glitch bypasses
+gndli sys cortex_m33_tz --image ./secboot.bin --attack glitch --quanta 200 --json
+
+# Check that a crypto routine runs in constant time with respect to key pointer RSI
+gndli emu ./crypto.elf --taint-reg RSI --attack ct --json
 ```
 
-`--attack` cannot be combined with `--gdb`, and unimplemented modes fail closed with exit code `2`.
+## Retro Console & Handheld Sub-Workspace (`platforms/`)
 
-## Retro `platforms/` Sub-Workspace
-
-Retro console and handheld emulators live outside the root Cargo manifest in [platforms/](https://github.com/domenukk/gondeli/blob/main/platforms/README.md) so core analysis builds stay lean. Every library crate is `#![forbid(unsafe_code)]`, `#![no_std]` + `alloc`, deterministic, `wasm32`-clean, and contains no copyrighted ROMs or BIOS dumps.
-
-- **16 full emulators:** CHIP-8, SUPER-CHIP, Atari 2600, Atari 5200, Atari 7800, ColecoVision, MSX1, MSX2, Sega SG-1000, Master System, Game Gear, NES, Famicom Disk System, Game Boy, Game Boy Color, and Game Boy Advance.
-- **22 catalog-only entries:** ROM header metadata and maturity tags (returning `NotImplemented` when instantiated so stubbed entries are never mistaken for working emulators).
-
-```bash
-cd platforms
-cargo run -p gndli-plat-cli -- --list
-```
+A separate [platforms/](https://github.com/domenukk/gondeli/blob/main/platforms/README.md) Cargo workspace implements 16 `#![no_std]` retro console and handheld emulators (CHIP-8, Atari 2600/5200/7800, ColecoVision, MSX1/2, SG-1000, Master System, Game Gear, NES, Famicom Disk System, Game Boy, Game Boy Color, and Game Boy Advance) without bloating default `gndli` builds.

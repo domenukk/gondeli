@@ -1,107 +1,67 @@
-# Architecture and Formal Proofs
+# Architecture & Formal Proofs
 
-Gondeli enforces its layering, memory-safety, portability, licensing, and semantic invariants mechanically in CI and Lean 4 rather than relying on convention.
+This chapter summarizes how Gondeli's crates fit together, how static analysis and dynamic execution share state without coupling, and what is mechanically verified in Lean 4.
 
-## Acyclic Crate DAG (17 Crates, Layers `L0`–`L5`)
+## Crate Organization
 
-The root workspace has 17 crates across 6 numbered layers (`L0` through `L5`). Static analysis (`L2`) and dynamic execution (`L3`) sit in parallel with zero direct dependencies between them, forming a 5-step maximum path from `L0` to `L5`. They exchange discoveries strictly through transactional `ProgramDb` revisions with explicit `Provenance` and a checksummed WAL.
+The workspace is split into 17 focused crates so you can embed just the pieces you need (for example, `gndli-sleigh` alone for disassembly/assembly, or `gndli-emu` + `gndli-jit` for user-mode emulation):
 
 ```text
-  L5   gndli-sandbox-launch <-- gndli-cli --> gndli-agent <-- gndli-ffi    gndli-web
-                                               /       \                      |
-  L4                                   gndli-query   gndli-lua     (L0-L3 + gndli-query)
-                                        /      \         |
-  L2   gndli-decomp <------------------+        |        |   L3   gndli-sys <-+
-            |                                   |        +------>    |
-       gndli-ir                                 |                 gndli-jit
-            |                                   v                    |
-            |                              gndli-emu <---------------+
-            +---------------------+--------------------+
-                                  |  (no L2 <-> L3 edge)
-  L1   gndli-specs           gndli-lift ---> gndli-sleigh
-  (optional via gndli-agent)      |
-  L0                         gndli-loader -> gndli-core (#![no_std] + alloc)
+  Interfaces     gndli-cli   gndli-ffi   gndli-agent   gndli-web   gndli-sandbox-launch
+                                         /         \
+  Analysis &     gndli-query (GNDQL, SAT, CPG)   gndli-lua (Lua 5.4 hooks & peripherals)
+  Scripting               /              \             |
+  Static         gndli-decomp             \            v
+  Pipeline       gndli-ir                  +---->  gndli-sys  (boards, MMU/IOMMU, GDB, worlds)
+                    \                     /        gndli-jit  (W^X cit + Cranelift + Wasm JIT)
+                     \                   /         gndli-emu  (interpreter, SoftMMU, TTD, Linux)
+                      v                 v             /
+  Frontend           gndli-lift  <-------------------+
+                     gndli-sleigh   gndli-specs (built-in .sla specs)
+                     gndli-loader
+                     gndli-core     (#![no_std] + alloc ProgramDb, types, symbols, patterns)
 ```
 
-`scripts/lint_hygiene.py` checks every `crates/*/Cargo.toml` against `ALLOWED_INTERNAL_DEPS` on every run so accidental cross-layer edges fail immediately. `gndli-specs` is pulled in as an optional default dependency (`bundled-specs`) of `gndli-agent`.
+Static decompilation (`gndli-ir`, `gndli-decomp`) and dynamic emulation (`gndli-emu`, `gndli-jit`, `gndli-sys`) do not depend on each other directly. Instead, both read from the shared SLEIGH/P-Code frontend and exchange discovered facts (indirect call targets, stack heights, symbols, memory maps) through transactional `ProgramDb` snapshots in `gndli-core`.
 
-Three IR tiers sit inside those crates:
+## Memory Safety & W^X JIT Isolation
 
-- **L0 IR (`gndli-sleigh`, `gndli-lift`):** canonical `PcodeInst` and `Varnode` with explicit `AddressSpaceId` (`Ram`, `Register`, `Unique`, `Constant`, `Stack`, `Overlay`, `Other`).
-- **L1 IR (`gndli-ir`):** pruned SSA Mid-IR, memory heritage, constraint-based type graph, bounded `egg` e-graph simplification, and CFF unflattening.
-- **L2 IR (`gndli-decomp`):** structured region IR and typed AST emitting deterministic ISO C11 or Rust Edition 2024.
+Twelve of the 17 crates forbid `unsafe` Rust entirely (`#![forbid(unsafe_code)]`), including the binary/firmware loaders, SLEIGH compiler and decoder, P-Code lifter, SSA optimizer, C11/Rust decompiler, Tier-0 emulator and `SoftMmu`, Datalog/SAT engine, Lua bridge, and MCP/CLI layers.
 
-## W^X Enforcement and `unsafe` Isolation
+The remaining 5 crates isolate `unsafe` to narrow OS and FFI boundaries:
 
-Every native executable page in Gondeli is allocated, published, patched, and retired through `domenukk/cit`. `cranelift-jit` is forbidden; `cranelift-codegen` acts only as a byte emitter targeting `cit::JitPageArena`. Zero `RWX` host mappings exist at any point, and indirect dispatch uses forward-edge CFI (`CodePointerTable` / `CodePointerTable64`) with `QsbrDomain` grace-period reclamation.
+- **`gndli-jit`:** executable code emission through `cit`. Host pages are never mapped writable and executable (`RWX`) simultaneously, and indirect jumps use forward-edge control-flow integrity tables.
+- **`gndli-ffi`:** the C11 `extern "C"` ABI boundary (`gondeli.h`), catching panics and exposing opaque generational handles rather than raw pointers.
+- **`gndli-sandbox-launch`:** OS sandbox syscalls (Linux Landlock/`seccomp-BPF`, macOS Seatbelt, Windows AppContainer/Job Objects, FreeBSD Capsicum, OpenBSD `pledge`/`unveil`).
+- **`gndli-web`:** the WebAssembly linear-memory ABI shim (`abi.rs` only).
+- **`gndli-sys`:** optional native `cdylib` peripheral loading (`plugin.rs` only, when built with `--features dynamic-plugins`).
 
-Out of 17 workspace crates, 12 enforce `#![forbid(unsafe_code)]` crate-wide (`gndli-core`, `gndli-loader`, `gndli-specs`, `gndli-sleigh`, `gndli-lift`, `gndli-ir`, `gndli-decomp`, `gndli-emu`, `gndli-query`, `gndli-lua`, `gndli-agent`, and `gndli-cli`). The remaining 5 restrict `unsafe` to explicit low-level boundaries:
+## Equivalence Verification (`gndli verify`)
 
-| Crate | `unsafe` Boundary |
-| --- | --- |
-| `gndli-jit` | Executable JIT code memory, `cit` runtime calls, and compiled helper dispatch |
-| `gndli-ffi` | C11 ABI boundary (safe adapter modules enforce `#![forbid(unsafe_code)]`) |
-| `gndli-sandbox-launch` | Four target-gated syscall files (`linux_sys`, `macos_sys`, `windows_sys`, `bsd_sys`); `#![forbid(unsafe_code)]` on all other targets including `wasm32` |
-| `gndli-web` | `abi.rs` only (Wasm linear-memory exports); all other modules forbid `unsafe` |
-| `gndli-sys` | `plugin.rs` only (optional `dynamic-plugins` `cdylib` loader); all other modules forbid `unsafe` |
+When decompiling, patching, or rewriting a function, `gndli verify` checks how closely a candidate matches the original binary across progressive confidence levels:
 
-Every `unsafe` block and `unsafe fn` requires a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `scripts/lint_hygiene.py`).
-
-## `F0`–`F5` Verification Rungs
-
-`gndli-query` avoids presenting unverified guesses as proven facts by tagging every claim with an explicit rung (`F0` lowest through `F5` highest).
-
-For recompilation and equivalence verification (`gndli verify`, `gndli_query::verify::Rung`):
-
-| Rung | Check |
-| :---: | --- |
-| `F0` | Complete symbol accounting: every non-exempt function is exported; exemptions are grounded in `ProgramView` facts. |
-| `F1` | Normalized structural similarity between original and candidate Mid-IR in basis points (`0..=10_000`). |
-| `F2` | Bounded symbolic effect equivalence (returns `Inconclusive` on budget hit rather than false pass). |
-| `F3` | Differential execution comparing original vs. candidate with deterministic binary-search counterexample shrinking. |
-| `F4` | Whole-program parity and deterministic TTD replay digest verification. |
-| `F5` | Pinned-address cross-target relink span and overlap verification. |
-
-Security findings (`FindingFidelity`) follow the parallel `F0`–`F5` scale from address-referenced hypothesis (`F0`) and static `GNDQL` path (`F1`) through SMT witness (`F2`), concrete reproduction (`F3`), deterministic TTD replay (`F4`), and verified patch elimination (`F5`).
+1. **Symbol & structural parity (`f0`, `f1`):** checks that non-exempt functions are accounted for and compares normalized SSA Mid-IR structure.
+2. **Bounded symbolic equivalence (`f2`):** uses the built-in CDCL bit-vector solver (or `z3`) to search for any input that produces different register or memory effects.
+3. **Differential execution & replay (`f3`, `f4`):** runs original and candidate code on concrete test vectors (shrinking counterexamples automatically) or compares deterministic TTD execution traces.
+4. **Relink layout checks (`f5`):** validates pinned address ranges and overlap constraints for binary patching.
 
 ```bash
-# Run F0-F4 verification rungs with explicit F3 input vectors
-gndli verify ./prog.elf --rungs f0,f1,f2,f3,f4 --func main --candidate main_v2 --f3-input arg0=7
-
-# Run sandboxed recompilation verification with a C11 profile (forbidden under --secure)
-gndli verify ./prog.elf --recomp --profile c11
+gndli verify ./prog.elf --rungs f0,f1,f2,f3 --func parse_hdr --candidate parse_hdr_patched --f3-input arg0=64
 ```
 
-## Gate P+, Typed JSON, and CI Invariants
+## Lean 4 Formal Proofs
 
-Every pull request and push to `main` runs `.github/workflows/ci.yml`:
+Critical low-level invariants are proved in [formal/lean4/](https://github.com/domenukk/gondeli/blob/main/formal/lean4/README.md) using the Lean 4 kernel (205 theorems across 5 modules, with zero `sorry` or custom axioms):
 
-- **Hygiene (`scripts/lint_hygiene.py`):** `< 1,200` lines per `.rs`, `.py`, `.js`, `.ts`, and `.md` file; zero silent `.ok()`, unlogged `Err(_) =>`, or unannotated `let _ =` discards; relative Markdown link checking; license/copyleft header firewall; crate-layer DAG validation; and zero-CDN/XSS checks on `crates/gndli-web/web/`.
-- **Gate P+ (`--gate-p-plus`):** Detects phantom modules, unwired islands, and top-level `pub` items without a production caller in `crates/*/src/`. Intentional unconsumed library exports must be annotated with `// PUBLIC-SDK: <reason>`.
-- **Typed JSON (`--check-typed-json`):** Rejects `json!` / `serde_json::json!` unconditionally and requires `// HYGIENE: <reason>` on any `serde_json::{Value, Map}` in production `src/`.
-- **No stray stderr (`--check-print-stderr`):** Pairs with `clippy::print_stderr = "deny"` on libraries and binaries so structured `--json` stdout stays clean (logs go through `tracing` on `stderr`).
-- **Portability & RSS:** Checks 12 default `wasm32-unknown-unknown` crates, 7 feature-isolated/`no_std` targets (including `thumbv7em-none-eabihf`), `wasm32-wasip1`, `wasm32-wasip2`, and the full `x86_64-unknown-linux-musl` workspace; enforces `<= 1,024 MiB` process-tree peak RSS during `cargo test --workspace` via `scripts/check_rss.py`.
-- **Licenses:** `cargo-deny` (`deny.toml`) audits licenses, bans, and sources across the root workspace, `--all-features`, `fuzz/`, and `platforms/`.
+- **`Gondeli.BitVec`:** arbitrary-width bit-vector masking, sign extension, shifts, and unsigned division-by-multiplication identities used by `gndli-ir`.
+- **`Gondeli.Policy`:** lattice monotonicity laws ensuring `--secure` and `--no-decompile` policies can never be weakened once enabled.
+- **`Gondeli.Memory`:** power-of-two page alignment, virtual page number rounding, range containment, and `KASAN` shadow-granule bounds.
+- **`Gondeli.Shadow`:** combined ASan + taint shadow-byte encoding invariants and Kleene logic propagation laws (`x ^ x = 0`, `x & 0 = 0` clearing taint cleanly).
+- **`Gondeli.TypeStore`:** deterministic type-ID bijection and collision-free three-way type-table merging.
 
-## Lean 4 Mechanized Proofs
-
-[formal/lean4/](https://github.com/domenukk/gondeli/blob/main/formal/lean4/README.md) contains zero-dependency Lean 4 kernel proofs covering **205 theorems** across 5 modules:
-
-| Module | Theorems | Verified Rust Targets |
-| --- | ---: | --- |
-| `Gondeli.BitVec` | 48 | `bit_mask`, `mask_u128`, `sext_u128`, shifts, unsigned magic-multiplier division (`gndli-ir`) |
-| `Gondeli.Policy` | 43 | `DecompilePolicy` and `AnalysisPolicy` semilattice laws, monotonic merge (`gndli-core`) |
-| `Gondeli.Memory` | 42 | `2^k` alignment, `AlignedVpn`, `align_up`, `AddrRange`, `KasanShadowCheck` (`gndli-core`, `gndli-jit`, `gndli-sys`) |
-| `Gondeli.Shadow` | 36 | `AsanAndTaint` `0x80`/`0x7F` disjointness, `ShadowTagMode`, Kleene cancellation, `0x84` smear lattice (`gndli-emu`, `gndli-jit`, `gndli-core`) |
-| `Gondeli.TypeStore` | 36 | `next_nonzero_u64` bijection, `TypeStore::put_with_id` monotonicity, `merge_type_uids` injectivity (`gndli-core`, `gndli-agent`) |
-
-Drift between Lean models and Rust code is closed in two ways:
-
-1. **BLAKE3 span pins:** `formal/lean4/manifest.toml` pins **41 Rust `[[span]]` entries** (brace-balanced items including outer `#[...]` attributes) plus **1 `[[harness]]` pin** for the cross-crate reference replay module. Any unreviewed edit to a pinned Rust item fails verification.
-2. **Differential vector replay:** `lake exe dump_vectors` emits 6 TSV files under `formal/lean4/vectors/` totaling **3,515 lines** (3,495 differential vector rows plus 20 header comment lines). `crates/gndli-core/tests/lean_diff.rs` replays every vector bit-for-bit against Rust during `cargo test`.
-
-Run the fail-closed verifier (which forbids `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, and `private theorem`, and audits every theorem's axioms against `{propext, Classical.choice, Quot.sound}`):
+To prevent the Rust implementation from drifting away from the Lean proofs, `formal/verify_lean.py` checks BLAKE3 digests of the corresponding Rust functions and `cargo test -p gndli-core --test lean_diff` replays 3,495 Lean-generated test vectors directly against the Rust code:
 
 ```bash
 python3 formal/verify_lean.py
+cargo test -p gndli-core --test lean_diff
 ```

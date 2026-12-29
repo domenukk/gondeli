@@ -1,166 +1,155 @@
-# Reversing and Decompilation
+# Reverse Engineering & Decompilation
 
-Gondeli loads ELF (including relocatable `.o` and `.ko` objects), PE/COFF, Mach-O (thin, universal, and `MH_FILESET`), UPX-packed binaries, firmware formats (Intel HEX, S-Record, UF2, Android `boot.img`, Apple IM4P/FTAB, Qualcomm MBN, and raw blobs), and polyglot runtime containers (Android APK/DEX/AXML/ARSC, Wasm, Hermes, Dart AOT, IL2CPP, Electron ASAR, and Python `.pyc`).
+Gondeli loads ELF (including relocatable `.o` and `.ko` kernel modules), PE/COFF, Mach-O (thin, fat/universal, and `MH_FILESET` kernel caches), UPX-packed binaries, firmware images (Intel HEX, S-Record, UF2, Android `boot.img`, Apple IM4P/FTAB, Qualcomm MBN, and raw blobs), and application containers (Android APK/DEX/AXML/ARSC, WebAssembly, Hermes, Dart AOT, Unity IL2CPP, Electron ASAR, and Python `.pyc`).
 
-## Inspecting, Disassembling, and Assembling
+## Disassembly, Assembly & Pattern Search
 
-### Container Inspection and Pattern Scanning
+### Binary Summary and Masked Byte Patterns
+
+Inspect sections, segments, imports/exports, and scan for byte signatures with `??` byte wildcards or `4?` nibble masks:
 
 ```bash
 gndli info ./prog.elf
-gndli info ./prog.elf --scan-pattern "48 89 ?? b8" --json
+gndli info ./prog.elf --scan-pattern "48 89 ?? b8 ?? ?? 00 00" --json
 ```
-
-Patterns support exact hex bytes, `??` or `**` wildcards, and masked nibbles such as `4?` through `gndli_core::BytePattern`.
 
 ### GNU `objdump` Drop-In
 
-`gndli objdump` (or `gndli-objdump`) accepts clustered short flags (`-dC`, `-dr`, `-fh`, `-xC`, `-j.text`, `-Mintel`), demangling (`-C`), inline relocations (`-r`), DWARF source interleaving (`-S`), and raw binary input (`-b binary -m <arch> --adjust-vma=<hex>`). Remember that `-h` prints section headers; pass `--help` for usage.
+`gndli objdump` (or `gndli-objdump`) supports familiar `objdump` flags including clustered short options (`-dC`, `-dr`, `-fh`, `-xC`, `-j.text`, `-Mintel`), C++/Rust symbol demangling (`-C`), inline relocations (`-r`), DWARF source interleaving (`-S`), and raw firmware blobs (`-b binary -m <arch> --adjust-vma=<hex>`):
 
 ```bash
 gndli objdump -dC -M intel ./prog.elf
-gndli objdump -x -j .text ./prog.elf
 gndli objdump -D -b binary -m aarch64 --adjust-vma=0x400000 ./fw.bin
 ```
 
-### Capstone-Style Disassembly
+### Raw Disassembly & Two-Tier Assembly
 
-`gndli disasm` works on binaries or raw hex bytes with syntax selection (`sleigh`, `intel`, `att`), mode flags (`arm`, `thumb`, `16`, `32`, `64`, `le`, `be`), P-Code output (`--pcode`), and structured semantic details (`--detail`: instruction groups, explicit/implicit register read and write sets, and branch targets).
+`gndli disasm` disassembles files or hex strings in Intel, AT&T, or SLEIGH syntax and can print lifted P-Code (`--pcode`) or Capstone-style instruction metadata (`--detail`: explicit/implicit registers read and written, instruction groups, and branch targets):
 
 ```bash
 gndli disasm --arch x86_64 --hex "55 48 89 e5 b8 2a 00 00 00 5d c3" --addr 0x1000 --detail
-gndli disasm --arch MIPS:BE:32:default --hex "2402002a 03e00008" --pcode --json
+gndli disasm --arch MIPS:BE:32:default --hex "2402002a 03e00008" --pcode
 ```
 
-### Keystone-Style Two-Tier Assembly
-
-`gndli asm` combines fast direct encoders (`MiniAssembler`) for major ISAs with a general SLEIGH inverse solver (`SleighAssembler`) across all supported architectures, verifying output with a decode round-trip when `--verify` or a spec directory is active.
+`gndli asm` pairs direct encoders for common architectures with a general SLEIGH assembler across all 137+ processor specs:
 
 ```bash
 gndli asm --arch x86_64 --addr 0x1000 "mov eax, 42; ret"
 gndli asm --arch aarch64 --format c "mov w0, #7; ret"
 ```
 
-## C11 and Rust 2024 Decompilation
+## C11 & Rust Decompilation (with Deobfuscation)
 
-Lifted instructions move through `gndli-ir` (pruned SSA Mid-IR, memory heritage, stack-slot promotion, constraint-based type inference, bounded `egg` e-graph algebraic and linear-MBA simplification, and control-flow-flattening unflattening) and `gndli-decomp` (SAILR-style optimization reversal, layered region structuring, call-graph ABI recovery, and deterministic printing).
+Instructions lift through SLEIGH into SSA Mid-IR, where Gondeli runs stack and register recovery, constraint-based type inference, algebraic and Mixed Boolean-Arithmetic (MBA) simplification, control-flow unflattening (for switch/dispatcher-flattened binaries), and structured region recovery before emitting ISO C11 or Rust (Edition 2024):
 
 ```bash
-# Inspect raw/optimized Mid-IR or flat P-Code (allowed under --no-decompile)
-gndli ir ./prog.elf --func main --opt
-
-# Decompile one function to ISO C11 or Rust Edition 2024
+# Decompile a single function by name or address to C11 or Rust
 gndli decompile ./prog.elf --func main --format c
 gndli decompile ./prog.elf --func 0x401120 --format rs
 
-# Import C headers or Ghidra .gdt type archives before decompiling
-gndli decompile ./prog.elf --func parse_pkt --type-archive ./proto.h --format c
+# Supply C struct/prototype headers (.h) or a Ghidra type archive (.gdt)
+gndli decompile ./prog.elf --func parse_packet --type-archive ./protocol.h --format c
 
-# Export a full translation unit and control statically linked stdlib bodies
-gndli decompile ./prog.elf --func all --format export-rs --static-stdlib-mode extern --out ./decompiled
+# Export an entire binary as a Rust project, turning static libc helpers into extern stubs
+gndli decompile ./prog.elf --func all --format export-rs --static-stdlib-mode extern --out ./out_rs
+
+# Inspect the underlying optimized SSA Mid-IR directly
+gndli ir ./prog.elf --func main --opt
 ```
 
-`--static-stdlib-mode` accepts `keep`, `extern`, or `idiomatic`. Pass `--lift-cache-dir DIR` on `disasm`, `ir`, or `decompile` to reuse a persistent `PackedShardCache` (`GLSH` v1) across runs (opened read-only under `--secure`).
+Pass `--lift-cache-dir ./cache` on large firmware images to reuse lifted P-Code across runs.
 
-## `GNDQL` Queries, CWE Packs, and CPG Slicing
+## `GNDQL` Vulnerability Queries & Program Slicing
 
-`GNDQL` is a clean-room stratified-Datalog engine in `gndli-query` (supporting `postdom`, `controls`, and `unguarded_by` relations evaluated lazily). The built-in security pack includes 9 rules (`CWE-121`, `CWE-190`, `CWE-134`, `CWE-416`, `CWE-078`, `CWE-693/RWX`, `CWE-676`, `UnresolvedIndirect`, and `UnmodeledUserOp`) and can emit OASIS SARIF 2.1.0.
+`gndli query` runs Datalog queries over recovered CFGs, call graphs, dominance/control-dependence relations (`postdom`, `controls`, `unguarded_by`), and SSA def-use chains.
+
+### Built-In CWE Scan & SARIF Export
+
+The built-in security pack checks for stack/heap buffer overflows, integer overflows reaching allocation/copy sizes, format-string bugs, command injection, use-after-free patterns, `RWX` segments, dangerous functions, and unmodeled indirect jumps:
 
 ```bash
-# Run the built-in CWE scan and export SARIF
+# Emit SARIF 2.1.0 for GitHub Code Scanning or IDE viewers
 gndli query ./prog.elf --cwe-scan --format sarif > findings.sarif
 
-# Attempt F1 -> F3 witness promotion with concrete replay
+# Attempt to confirm static candidates dynamically with concrete execution witnesses
 gndli query ./prog.elf --cwe-scan --promote-f3
-
-# Run a custom GNDQL rule inline or from a file
-gndli query ./prog.elf --expr '
-rule hit(F, S, N) :- call_norm(F, S, N), N = "gets".
-select F, S, N from hit(F, S, N).
-'
 ```
 
-### Bounded CPG Slicing
+### Custom `GNDQL` Queries & Code Property Graph Slices
 
-Extract a deterministic Code Property Graph slice combining CFG, control-dependence, and SSA def-use edges around any address:
+Write custom Datalog queries inline (`--expr`) or in a file, or extract a backward/forward Code Property Graph (CFG + control-dependence + SSA dataflow) slice around a sensitive sink:
 
 ```bash
+gndli query ./prog.elf --expr '
+rule dangerous_copy(Func, CallSite, Callee) :-
+    call_norm(Func, CallSite, Callee),
+    Callee = "memcpy".
+select Func, CallSite, Callee from dangerous_copy(Func, CallSite, Callee).
+'
+
+# Backward program slice 4 hops out from an address
 gndli query ./prog.elf --cpg-slice 0x401284 --dir backward --max-hops 4 --max-nodes 128 --json
 ```
 
-`--dir` accepts `backward` (default), `forward`, or `both`. Results set `truncated: true` when hitting `--max-hops` (default `3`, cap `64`), `--max-nodes` (default `256`), or `--max-edges` (default `1024`).
+## Binary Diffing & Collaborative `jj` Projects
 
-### Fleet Queries
+### Function Matching & Library Identification (`gndli diff`)
 
-Run an expression or CWE scan across a persisted read-only `FleetIndex` directory without naming a single binary:
+Compare two builds of a binary or firmware image with `--mode fast` (4-pass structural matcher) or `--mode bsim` (11-stage feature cascade with struct-offset drift detection). Pass `--fid-db` with a function-ID database or reference library to label statically linked library routines first:
 
 ```bash
-gndli query --fleet ./fleet_idx --cwe-scan --json
+gndli diff ./fw_v1.elf ./fw_v2.elf --mode bsim --fid-db ./libc_fid.json --json
 ```
 
-## BinDiff, BSim, FID, and `jj-lib` Project VCS
+### Versioned Annotations & Team Merge (`gndli project vcs`)
 
-Compare two binaries with the 4-pass `--mode fast` matcher or the 11-stage `--mode bsim` cascade (including `StructDriftAnalyzer`). Supply `--fid-db PATH` (a JSON `FidIndex` or a reference binary) to seed `LIB:*` library demarcations and enable the `FidMatch` stage:
-
-```bash
-gndli diff ./v1.elf ./v2.elf --mode bsim --fid-db ./libc_fid.json --json
-```
-
-Persistent reverse-engineering projects store symbols, types, comments, and patches inside an embedded non-colocated `jj-lib` repository under `.gndli/jj/` with lazy sharded TOML (`targets/<id>/shards/<kind>/<bucket_3hex>.toml`), BLAKE3 CAS blobs, a rebuildable `.gndli/index.redb`, and strict `WAL -> TOML -> jj` commit ordering:
+Reverse-engineering sessions store renamed functions, struct definitions, comments, bookmarks, and byte patches in an embedded Jujutsu (`jj`) repository under `.gndli/`, so teammates or parallel agents can work offline and three-way merge annotations without clobbering each other:
 
 ```bash
-gndli project vcs init ./proj --project-name firmware
-gndli project vcs commit ./proj -m "Name UART init and register map" --binary ./v1.elf --target fw
+gndli project vcs init ./proj --project-name modem_fw
+gndli project vcs commit ./proj -m "Label UART and DMA descriptors" --binary ./fw_v1.elf --target modem
 gndli project vcs diff-rev ./proj @- @ --ir
-gndli project vcs merge ./proj rev_a rev_b -m "Merge partner annotations"
+gndli project vcs merge ./proj rev_alice rev_bob -m "Merge Alice and Bob reversing notes"
 ```
 
-Disjoint semantic edits auto-merge. Conflicts remain explicit and are resolved with `project vcs conflicts` and `project vcs resolve`.
-
-## Source Overlays and Audit Tiers
-
-Mount external source trees without copying files into `ProgramDb`, remap build paths with `--path-remap`, and audit source-to-binary alignment and layout drift:
+When a new firmware version drops, you can also mount partial C source trees to check source-to-binary struct layout drift:
 
 ```bash
 gndli project source-mount ./prog.elf --root ./src --id upstream --path-remap /build/src=. --project ./proj
 gndli project source-audit ./prog.elf --root ./src --scope both --json
 ```
 
-`--scope` accepts `binary`, `source`, or `both`, running Tier-A ingestion (`--tier-a`), alignment (`--align FILE:LINE=FUNC`), layout drift (`--layouts`), and JNI linkage (`--jni`). Opt into sandboxed `compile_commands.json` parsing via `--allow-tier-b --compile-commands` (rejected under `--secure`).
+## Unpacking, ROP/Crypto Discovery & Binary Rewriting
 
-## Unpacking, ROP/Crypto Scanning, and Binary Rewriting
+### Static UPX & Firmware Transform Chains
 
-### UPX Unpacking and Transform Chains
-
-`gndli unpack` statically unpacks UPX-compressed binaries using pure-Rust `NRV2B`/`NRV2D`/`NRV2E` and `LZMA1` decompression across ELF (including AArch64 LE/BE and ARM32-BE), PE32/PE32+, and thin 64-bit Mach-O (`x86_64`/`arm64`) with strict `MAX_UNPACK_BYTES` caps. Pass repeatable `--transform` stages (up to 16) for custom firmware pipelines (`upx`, `xor`, `zlib`, `gzip`, `slice`, `ihex`, `srec`, `uf2`, `uimage`, `esp_idf`, `fit`, `emulate_unpack`, `lua`):
+`gndli unpack` unpacks UPX-compressed ELF (x86/x64, ARM, AArch64), PE32/PE32+, and 64-bit Mach-O binaries (both `NRV` and `LZMA` compression), and chains up to 16 composable `--transform` stages (`upx`, `xor`, `zlib`, `gzip`, `slice`, `ihex`, `srec`, `uf2`, `uimage`, `esp_idf`, `fit`, `emulate_unpack`, and [`lua`](./lua-scripting.md)):
 
 ```bash
 gndli unpack ./packed.elf -o ./unpacked.elf
-gndli unpack ./blob.bin -o ./kernel.bin --transform xor:5a --transform zlib --transform uimage
+gndli unpack ./container.bin -o ./payload.bin --transform xor:5a --transform zlib --transform uimage
 ```
 
-### ROP/JOP Gadgets and Crypto Constants
+### ROP/JOP Gadgets & Cryptographic Constants
 
-Scan binaries for ROP/JOP/syscall tail gadgets (`x86_64`, `AArch64`, `RISC-V` 32/64 including RVC `c.ret`/`c.jr`/`c.jalr`) and known cryptographic constants (AES S-box/inverse S-box/Rcon, SHA-1/SHA-256/SHA-512/MD5 IVs, SHA-256 `K` round constants, ChaCha20 sigma, Salsa20 tau, CRC32 IEEE/Castagnoli, and Curve25519):
+Locate ROP, JOP, and syscall gadgets (`x86_64`, `AArch64`, `RISC-V` 32/64 including compressed RVC instructions) or known cryptographic tables (AES S-boxes/Rcon, SHA-1/256/512/MD5 IVs, ChaCha20, Salsa20, CRC32, Curve25519):
 
 ```bash
 gndli query ./prog.elf --rop --max-prefix 8 --max-gadgets 200 --json
 gndli query ./prog.elf --crypto-scan --json
 ```
 
-### Atomic Patching and Trampoline Rewriting
+### Binary Patching & Trampoline Instrumentation (`gndli patch`, `gndli rewrite`)
 
-`gndli patch` performs atomic copy-on-write edits with container fixups (PE checksum update and Authenticode stripping, Mach-O ad-hoc re-signing, SUID/SGID/sticky stripping) and post-write BLAKE3 verification:
+Apply atomic assembled patches (with automatic PE checksum fixups, Mach-O ad-hoc re-signing, or BPS/IPS patch export), or use `gndli rewrite` on little-endian ELF64 (`x86_64` and `AArch64`) binaries to append an executable trampoline segment and retrofit stack canaries, return-address range guards, or custom machine-code hooks onto existing functions:
 
 ```bash
+# In-place assembly patch at a virtual address
 gndli patch ./prog.elf -o ./patched.elf --at 0x401140 --asm "xor eax, eax; ret" --verify
-gndli patch ./prog.elf --caves --min-len 64
-gndli patch ./prog.elf -o ./patched.elf --apply ./fix.bps
-```
 
-For structured little-endian ELF64 (`x86_64` and `AArch64`) instrumentation, `gndli rewrite` allocates a new `PF_R | PF_X` `PT_LOAD` trampoline segment, emits architectural detour stubs (`jmp rel32` on `x86_64`, `ldr x16, #8; br x16; .quad target` on `AArch64`, rejecting PC-relative displaced instructions), and runs `patch_export_verified`. Pass one or more `--hook VA:LEN[:STUB]` specs where `STUB` is `none`, `canary=HEX`, `ret-guard=LOW..HIGH`, or `hex=BYTES` (use `--dry-run` to plan without writing, or `--out PATH` to emit the rewritten binary; writing is denied under `--secure`):
+# Retrofit a stack canary check onto function 0x401100 (displacing a 5-byte x86-64 prologue)
+gndli rewrite ./prog.elf --out ./hardened.elf --hook 0x401100:5:canary=0xdeadbeefcafebabe
 
-```bash
-gndli rewrite ./prog.elf --out ./rewritten.elf --hook 0x401100:5:canary=0xdeadbeef
-gndli rewrite ./prog.elf --dry-run --hook 0x401100:16:ret-guard=0x401000..0x402000 --json
+# Preview an AArch64 return-address range guard without writing to disk
+gndli rewrite ./a64.elf --dry-run --hook 0x400800:16:ret-guard=0x400000..0x410000 --json
 ```

@@ -885,9 +885,13 @@ impl<'a> GdbServer<'a> {
         let Ok(cmd) = String::from_utf8(bytes) else {
             return "E22".to_string();
         };
-        let mut output = match self.monitor.as_mut() {
-            Some(handler) => handler(&cmd),
-            None => self.builtin_monitor(cmd.trim()),
+        let trimmed = cmd.trim();
+        let mut output = match trimmed {
+            "info" | "ttd" => self.builtin_monitor(trimmed),
+            _ => match self.monitor.as_mut() {
+                Some(handler) => handler(&cmd),
+                None => self.builtin_monitor(trimmed),
+            },
         };
         if output.is_empty() {
             return "OK".to_string();

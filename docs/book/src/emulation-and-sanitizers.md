@@ -1,120 +1,90 @@
-# Emulation and Sanitizers
+# Emulation, Sanitizers & Concolic Execution
 
-Gondeli executes the same canonical SLEIGH P-Code produced by its static lifter (`gndli-lift`). Missing instructions or privileged behaviors are declared through versioned `SystemOverlaySpec` entries or sandboxed Lua `CALLOTHER` handlers rather than forked `.slaspec` files.
+Because Gondeli's emulator executes the same SLEIGH P-Code produced by its lifter, you can run binaries across any supported architecture without a separate CPU backend.
 
-## Tier-0 Interpreter and W^X Multi-Tier JIT
+## Multi-Tier W^X JIT
 
-`gndli-emu` and `gndli-jit` organize execution across four tiers (`ExecTier`):
+Execution automatically tiers from a deterministic P-Code interpreter up to native machine code while keeping host memory strictly W^X (no page is ever writable and executable at the same time):
 
-| Tier | Crate / Backend | Notes |
-| --- | --- | --- |
-| `Tier0` | `gndli-emu` P-Code interpreter | Deterministic oracle, `#![forbid(unsafe_code)]`, `wasm32`-clean. |
-| `Tier1` | `gndli-jit` baseline native emitter (`cit`) | Fast compile into `SlabPoolClass::Cold`. |
-| `Tier2` | `gndli-jit` + `cranelift-codegen` `0.138` | Optimizing native compiler writing into `SlabPoolClass::Hot`. |
-| `Wasm` | `gndli-jit` + `cit::wasm` | Dynamic WebAssembly 2.0 + SIMD128 JIT for `wasm32-unknown-unknown`. |
-
-Every executable page is managed strictly by `domenukk/cit` (`cranelift-jit` is never used). Host mappings are never simultaneously writable and executable (`RWX`), verified at runtime by `cit::find_rwx_mappings()`. `TierPolicy` supports both deterministic hit-count thresholds (zero host-clock reads) and adaptive `cit::CostDuels<16>` arbitration between Tier-1 and Tier-2.
+- **Interpreter (`Tier0`):** exact instruction-by-instruction stepping, full taint/sanitizer hooks, works everywhere including WebAssembly.
+- **Baseline & Optimizing JIT (`--jit`):** compiles hot blocks through `cit` (fast baseline) and Cranelift (optimizing Tier-2), or a dynamic WebAssembly SIMD JIT when running inside the browser.
 
 ```bash
-# Run under Tier-0 interpreter with syscall summary
+# Interpret with a system-call trace
 gndli emu ./prog.elf --strace
 
-# Promote hot blocks to the W^X JIT and print tier counters
+# Run with the multi-tier JIT and print compilation statistics
 gndli emu ./prog.elf --jit --jit-stats
 ```
 
-## Cross-OS User-Mode Linux Execution
+## Cross-Architecture Linux User-Mode (`gndli emu` & `gndli run`)
 
-`gndli-emu`'s `LinuxUserEnv` provides a clean-room `qemu-user`-style Linux ABI shim covering `x86_64`, `aarch64`, `arm`, `riscv64`, `i386`, MIPS (O32/N64), `ppc64`, and `loongarch64`. It is hermetic by default (compatible with `wasm32-unknown-unknown`) and supports dynamically linked `PT_INTERP` (`ld.so`) ELFs with a confined host `--sysroot` via `gndli run` (or the `gndli-run` multi-call applet):
+Gondeli emulates Linux user-mode syscalls, signals, threads/TLS, and auxiliary vectors across `x86_64`, `i386`, `aarch64`, `arm`, `riscv64`, `mips` (O32 and N64), `ppc64` (ELFv1/v2), and `loongarch64`:
+
+- Use **`gndli emu`** for self-contained or statically linked binaries with rich observability flags (`--taint`, `--drcov`, `--record-ttd`, `--gdb`, `--lua-script`).
+- Use **`gndli run`** (or `gndli-run`) for `qemu-user`-style execution of **dynamically linked** (`PT_INTERP` / `ld.so`) Linux binaries against a confined guest `--sysroot`, with live streaming `stdin`/`stdout`/`stderr` and transparent exit-code forwarding:
 
 ```bash
-# Run a statically linked ELF via gndli emu with argv and environment variables
-gndli emu ./static.elf --env MODE=check -- arg1 arg2
+# Run a static ELF with guest arguments and environment variables
+gndli emu ./static_arm64.elf --env MODE=test -- input_arg
 
-# Run a dynamically linked cross-arch ELF against a confined read-only sysroot
-gndli run ./aarch64_dyn.elf --host-fs --sysroot /path/to/aarch64-sysroot --jit -- --flag value
+# Run a dynamically linked AArch64 ELF on an x86-64/macOS host using a guest sysroot
+gndli run ./aarch64_app --host-fs --sysroot /opt/sysroots/aarch64-linux-gnu --jit -- --help
 ```
 
-`gndli run` accepts `--sysroot DIR` (read-only) or `--rw-sysroot DIR` (read-write), both requiring explicit `--host-fs` opt-in (denied under `--secure`), along with repeatable `--env KEY=VAL`, `--jit`, `--sanitize`, and `--max-insns` (default `100000000`). It streams stdio live and propagates the guest exit code.
+`--sysroot DIR` mounts the guest root filesystem read-only (symlink escapes outside `DIR` are re-rooted inside the sysroot); `--rw-sysroot DIR` allows guest writes capped at 256 MiB per file. Both require explicit `--host-fs` opt-in and are refused under `--secure`.
 
-## Binary-Only Sanitizers and Shadow Taint
+## Drop-In Binary-Only Sanitizers
 
-Enable one or more dynamic sanitizers on `gndli emu` (or `gndli run`) with `--sanitize MODE[,MODE...]`. Allocator hooks detect heap routines automatically, even on stripped binaries (`--deep-alloc-detect`), or accept explicit overrides.
+You can turn on compiler-grade memory and thread sanitizers on **already-compiled, stripped binaries** with `--sanitize`:
 
-| Mode | Detection |
+| Sanitizer | Catches |
 | --- | --- |
-| `asan` | Heap redzones (default 16 bytes), quarantine (default 256 chunks), UAF/OOB faults |
-| `msan` | Uninitialized-byte reads via `SoftMmu` shadow tracking |
-| `tsan` | Multi-thread data-race tracking |
-| `ubsan` | Undefined behavior checks (`--ubsan-align`, `--ubsan-trap`) |
-| `scs` | Shadow call stack return-address verification (default depth 4,096) |
-| `mte` | Memory tagging checks |
-| `lsan` | Leak detection at exit |
+| `asan` | Heap out-of-bounds, use-after-free, double-free, invalid free (redzones + quarantine) |
+| `msan` | Reads of uninitialized heap or stack memory |
+| `tsan` | Unsynchronized data races across guest threads |
+| `ubsan` | Misaligned loads/stores (`--ubsan-align`) and signed arithmetic overflow |
+| `scs` | Return-address corruption via a separate shadow call stack |
+| `mte` | Pointer tag mismatches (ARM Memory Tagging Extension semantics) |
+| `lsan` | Unreachable heap allocations at program exit (`gndli emu`) |
 
-Allocator policies (`--alloc-mode`): `native`, `redzone`, `guard`, and `guard-underflow`.
+Gondeli locates `malloc`/`free`/`calloc`/`realloc` symbols automatically and can fingerprint stripped allocators (`--deep-alloc-detect`) or accept explicit function addresses (`--alloc-fn`):
 
 ```bash
-# Combine ASan and UBSan with guard-page allocator hooks on a stripped binary
-gndli emu ./stripped.elf --sanitize asan,ubsan --alloc-mode guard --deep-alloc-detect
+# Hunt heap OOB/UAF and undefined behavior on a stripped binary using guard pages
+gndli emu ./stripped_target --sanitize asan,ubsan --alloc-mode guard --deep-alloc-detect
 
-# Override a custom allocator address manually
-gndli emu ./custom.elf --sanitize asan --alloc-fn 0x401800=malloc --alloc-fn 0x401940=free
+# Bind a custom embedded allocator manually
+gndli emu ./firmware_elf --sanitize asan \
+  --alloc-fn 0x401800=malloc \
+  --alloc-fn 0x401940=free
 ```
 
-### Shadow Taint Tracking
+## Byte-Level Taint Tracking & Coverage
 
-`ShadowState` runs over a lazily initialized 64-way striped `AtomicShadowPlane` (zero allocations until the first write) with four modes: `Off`, `BitExact` (1 bit per guest byte, 512 bytes per 4 KiB page), `LabelU32` (4 bytes per byte backed by a deduplicated `ShadowLabelDag` capped at `1,048,576` labels), and `ConcolicSymId`. A 64-bit `reg_shadow_nonzero_mask` lets the JIT take an O(1) fast path whenever the register file is untainted.
+Track how untrusted register or memory bytes propagate through arithmetic, loads/stores, and branches, or export basic-block coverage in standard DrCov v2 format (compatible with Lighthouse / Binja / Ghidra coverage plugins):
 
 ```bash
+# Mark RDI tainted at entry and check whether tainted bits reach RAX
 gndli emu ./prog.elf --taint --taint-reg RDI --taint-sink-reg RAX --json
+
+# Export a DrCov trace for coverage visualization
+gndli emu ./prog.elf --drcov ./run.drcov
 ```
 
-For coverage-guided workflows, pass `--drcov trace.drcov` to emit a standard DrCov v2 file (`DRCOV FLAVOR: gondeli`), or run `gndli fuzz` with `--engine builtin` (default) or `--engine libafl` (backed by the external `fuzz/` sub-workspace).
+For high-speed in-process fuzzing, `gndli fuzz` pairs Copy-on-Write snapshots (~1 µs restore) with either the built-in mutation engine or the `LibAFL` sub-workspace (`fuzz/`, supporting CmpLog, 8-bit hitcounters, and multi-core launching).
 
-## Pure-Rust Concolic Solving and `SimProcedure`s
+## Concolic Execution & Built-In SAT Solver
 
-`gndli-query` pairs bounded concolic execution with a deterministic, `#![forbid(unsafe_code)]`, pure-Rust bit-blaster and two-watched-literal CDCL SAT solver (`PureRustBvSolver`, with 1-UIP conflict analysis, non-chronological backtracking, phase saving, and Luby restarts). Under `SolverBackend::Auto` (the default) or `SolverBackend::PureRust`, concolic execution and `F2` equivalence checks run with zero external binaries, including under `--secure` and on `wasm32`, and `FallbackSolver` also falls back automatically when `z3` or `bitwuzla` is absent or returns `Unknown`.
-
-Built-in `SimProcedure` summaries model core `libc` routines (`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `malloc`, `calloc`, `free`) to avoid byte-loop path explosion.
+`gndli query` includes a built-in pure-Rust bit-vector bit-blaster and CDCL SAT solver, along with symbolic summaries (`SimProcedure`s) for standard C string and heap routines (`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `malloc`, `calloc`, `free`). Concolic exploration works out of the box with no external `z3` install (and can optionally delegate to `z3` or `bitwuzla` when installed):
 
 ```bash
-# Solve for reaching a target function using the built-in pure-Rust solver
-gndli query ./prog.elf --symbex-target check_license
-
-# Taint-guided concolic run seeded from emulation
+# Solve for an input reaching a target function or address
+gndli query ./prog.elf --symbex-target unlock_vault
 gndli query ./prog.elf --taint-concolic --target-addr 0x4013a0 --json
 
-# Optionally delegate solving to external z3 or bitwuzla (forbidden under --secure)
-gndli query ./prog.elf --symbex-target check_license --z3
+# Optionally use external Z3 instead of the built-in solver
+gndli query ./prog.elf --symbex-target unlock_vault --z3
 ```
 
-## CoW Snapshots and Time-Travel Debugging
-
-`SoftMmu` supports full copy-on-write snapshots (`EmuSnapshot`, `Send + Sync`) and dirty-page logging (`begin_dirty_log` / `restore_dirty`), restoring CPU and memory state in roughly a microsecond for fuzzing loops.
-
-Deterministic time-travel debugging (`TtdSession`, header magic `GNDLITTD`) records nondeterministic inputs into a BLAKE3-checksummed event log paired with periodic CoW checkpoints (default interval `1,000,000` instructions). It supports `reverse_step`, `reverse_continue`, `reverse_watchpoint`, and `F4` parity replay.
-
-```bash
-gndli emu ./prog.elf --record-ttd --gdb 127.0.0.1:1234
-```
-
-## GDB RSP and Synthetic DWARF Source Debugging
-
-Both `gndli emu` and `gndli sys` expose a built-in GDB Remote Serial Protocol server supporting `target.xml`, `multiprocess+`, `vCont`, software/hardware breakpoints and watchpoints (`Z0`–`Z4`), `monitor` (`qRcmd`) commands (`help`, `info`, `ttd`), and `bc`/`bs` reverse execution when `--record-ttd` is enabled. TCP listeners (`--gdb`) are rejected under `--secure`.
-
-To step through decompiled source lines inside GDB without original debug symbols, pass `--gdb-source DIR`. Gondeli writes `<stem>.c`, a section-header-only `<stem>.debug.elf` (`.symtab` plus DWARF v4 `.debug_line`, `SHT_NOBITS` `.text`), and a helper `load.gdb` script:
-
-```bash
-gndli emu ./stripped.elf --record-ttd --gdb 127.0.0.1:1234 --gdb-source ./dbg_out
-```
-
-Inside GDB:
-
-```text
-(gdb) target remote 127.0.0.1:1234
-(gdb) monitor info
-(gdb) monitor decomp 0x401120
-(gdb) reverse-stepi
-```
-
-Both `--gdb-source` and `monitor decomp <addr|name>` are strictly gated on `DecompilePolicy::Allowed` and refused when `--no-decompile` is active.
+For interactive GDB debugging, reverse execution (`reverse-continue` / `reverse-stepi`), and decompiled-C stepping on stripped binaries, see [Debugging & Reverse Debugging](debugging-and-ttd.md). For scripting hooks in Lua, see [Lua Scripting & Hooks](lua-scripting.md).

@@ -13,7 +13,7 @@ Gondeli (`gndli`) is a pure-Rust reverse-engineering, decompilation, and emulati
 - **One CPU spec for static and dynamic work.** Any of Ghidra's 137+ SLEIGH architectures gets disassembly, assembly, decompilation, queries, and emulation from one spec, with no separate emulator backend to maintain. Common specs (x86/x64, AArch64, ARM, RISC-V, and MIPS) are compiled into the binary, so no Ghidra install is required.
 - **Sanitizers and reverse debugging on stripped binaries.** Run unmodified targets under a zero-`RWX` multi-tier JIT (`cit` + Cranelift) with drop-in ASan/MSan/TSan/UBSan, byte-level taint, ~1 µs CoW snapshots, and time-travel GDB (`reverse-step` / `reverse-continue`).
 - **User-mode ELFs to multi-machine SoCs.** Execute Linux binaries with `PT_INTERP` and confined `--sysroot` trees, or boot full kernels and bare-metal firmware with Stage-1/2 MMUs, hypervisors (EL2, RISC-V H, AMD SVM), IOMMUs, bus firewalls, and Lua-scripted peripherals.
-- **Built for CLI, scripts, browsers, and agents.** Clean-room `MIT OR Apache-2.0` Rust accessible from the `gndli` CLI, Python and C11 SDKs, a zero-import WebAssembly browser app, or an async stdio MCP server (with `--no-decompile` clean-room mode and `--secure-os` sandboxing).
+- **Built for CLI, scripts, browsers, and agents.** Dual-licensed `MIT OR Apache-2.0` Rust accessible from the `gndli` CLI, Lua 5.4 hooks, Python and C11 SDKs, a standalone WebAssembly browser app, or an async stdio MCP server (with `--no-decompile` dynamic-only mode and `--secure-os` sandboxing).
 
 ## Quick Start
 
@@ -48,18 +48,18 @@ Optional setup: `just install-links` creates standalone `gndli-objdump`, `gndli-
 | **Queries & Diffing** | `GNDQL` Datalog & CPG slicing, SARIF CWE packs, pure-Rust or `z3` concolic execution, `BinDiff`/`BSim` matching, `jj`-backed project merge |
 | **User-Mode & JIT** | Tier-0 interpreter, `cit` + Cranelift + Wasm W^X JITs, dynamic Linux user-mode, ASan/MSan/TSan/UBSan/MTE/SCS, shadow taint, TTD + GDB RSP |
 | **Full-System & Fuzzing** | x86-64 / AArch64 / ARMv7 / RISC-V / Cortex-M33 boards, two-stage MMUs & IOMMUs, `WorldRuntime` clusters, Lua 5.4 hooks, `LibAFL` (`fuzz/`) |
-| **SDKs, Web & Proofs** | Panic-safe C11 ABI ([gondeli.h](crates/gndli-ffi/include/gondeli.h)), zero-dep [Python SDK](python/README.md), zero-import [Wasm workbench](crates/gndli-web/web/README.md), [Lean 4 proofs](formal/lean4/README.md) |
+| **SDKs, Web & Proofs** | C11 ABI ([gondeli.h](crates/gndli-ffi/include/gondeli.h)), zero-dep [Python SDK](python/README.md), standalone [Wasm workbench](crates/gndli-web/web/README.md), [Lean 4 proofs](formal/lean4/README.md) |
 
 ## Documentation
 
-- [Gondeli Book](https://domenukk.github.io/gondeli/) and [Rust API Reference](https://domenukk.github.io/gondeli/api/gndli_core/index.html)
+- [Gondeli Book](https://domenukk.github.io/gondeli/) — Guides for [reverse debugging](https://domenukk.github.io/gondeli/debugging-and-ttd.html), [Lua hooks & peripherals](https://domenukk.github.io/gondeli/lua-scripting.html), decompilation, sanitizers, boards, and SDKs
+- [Rust API Reference](https://domenukk.github.io/gondeli/api/gndli_core/index.html) — Workspace `rustdoc` API docs
 - [docs/CLI.md](docs/CLI.md) — CLI subcommand and flag reference
 - [python/README.md](python/README.md) — Python SDK quickstart
 - [crates/gndli-web/web/README.md](crates/gndli-web/web/README.md) — Browser WebAssembly workbench
 - [platforms/README.md](platforms/README.md) — `#![no_std]` retro console and handheld emulators
-- [docs/adr/0001_architecture_and_learnings.md](docs/adr/0001_architecture_and_learnings.md) — Architecture decisions and crate layering
-- [CONTRIBUTING.md](CONTRIBUTING.md) — Clean-room rules, coding standards, and verification commands
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Coding standards and verification commands
 
 ## License
 
-Clean-room codebase (zero copyleft code), dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT). Bundled Tier-1 Ghidra processor specifications in [crates/gndli-specs](crates/gndli-specs) are licensed under `Apache-2.0` (see [NOTICE](crates/gndli-specs/NOTICE)).
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), with no GPL/LGPL dependencies. Bundled Tier-1 Ghidra processor specifications in [crates/gndli-specs](crates/gndli-specs) are licensed under `Apache-2.0` (see [NOTICE](crates/gndli-specs/NOTICE)).

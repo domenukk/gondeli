@@ -1,10 +1,8 @@
 # Getting Started
 
-Gondeli requires Rust `1.97.1` or newer (Edition `2024`). Optional features require no C compiler except when verifying or linking the C11 FFI header.
+Gondeli requires Rust `1.97.1` or newer. No C compiler or external solver is required to build and run the core CLI.
 
 ## Building from Source
-
-Clone the repository and build the release `gndli` binary:
 
 ```bash
 git clone https://github.com/domenukk/gondeli.git
@@ -13,135 +11,84 @@ cargo build --release -p gndli-cli
 ./target/release/gndli --version
 ```
 
-Optional Cargo features on `gndli-cli` (and `gndli-agent`):
+Optional Cargo features on `gndli-cli`:
 
-| Feature | Effect |
+| Feature | Purpose |
 | --- | --- |
-| `bundled-specs` (default) | Embeds the 13 Tier-1 Ghidra `12.2_PUBLIC` `.sla` specs via `gndli-specs`. |
-| `lua` | Enables fuel-bounded Lua 5.4 scripting (portable interpreter). |
-| `lua-jit` | Enables Lua 5.4 with the `cit-lua` W^X Cranelift JIT backend. |
-| `dynamic-plugins` | Enables native `GndliPluginV1` MMIO `cdylib` plugins on `gndli sys`. |
-| `pdb` | Enables PDB debug-symbol loading in `gndli-cli`. |
+| `bundled-specs` (default) | Compiles x86/x64, ARM/AArch64, RISC-V, and MIPS specs into the binary |
+| `lua` | Enables sandboxed Lua 5.4 hooks, custom instructions, MMIO peripherals, and unpack transforms |
+| `lua-jit` | Enables Lua 5.4 with the `cit-lua` W^X JIT compiler for faster hook execution |
+| `pdb` | Enables Microsoft PDB debug-symbol loading for PE/COFF binaries |
+| `dynamic-plugins` | Enables native shared-library MMIO peripheral plugins (`--plugin`) on `gndli sys` |
 
-Non-`wasm32` CLI builds automatically enable `vcs-jj` (embedded `jj-lib` project VCS) and `polyglot` (APK/DEX, Wasm, Hermes, Dart AOT, IL2CPP, ASAR, and `.pyc` container inspection).
+For example, to build with JIT-accelerated Lua scripting and PDB symbol support:
 
 ```bash
-# Build with Lua 5.4 JIT and PDB support
 cargo build --release -p gndli-cli --features lua-jit,pdb
 ```
 
-If you have `just` installed, `just probe-tools` checks which optional external tools (`gcc`, cross-compilers, `gdb-multiarch`, `qemu-user`, `z3`, `bitwuzla`, `bwrap`, `lean`) are available on your machine.
+## Standalone Command Links (`gndli-*`)
 
-## BusyBox Multi-Call Links
-
-The single `gndli` binary acts as standalone tools when invoked via a symlink, hardlink, or copy whose `argv[0]` basename matches an applet name. Install them with `spec install-bins` (or `just install-links`):
+The `gndli` binary can be invoked directly or through BusyBox-style symlinks such as `gndli-objdump`, `gndli-disasm`, `gndli-asm`, `gndli-decompile`, `gndli-run`, and `gndli-mcp`:
 
 ```bash
 ./target/release/gndli spec install-bins --dest "$HOME/.local/bin" --force
-# Or via just:
+# Or, if you use `just`:
 just install-links
 ```
 
-Pass `--mode symlink|hardlink|copy` to choose the link type, or `--dry-run` to preview changes without touching disk.
+Common command links:
 
-Common applet names:
-
-| Applet | Equivalent `gndli` Command |
+| Link | Equivalent Command |
 | --- | --- |
-| `gndli-objdump` | `gndli objdump` (`-h` selects section headers) |
+| `gndli-objdump` | `gndli objdump` (note: `-h` prints section headers, matching GNU `objdump`; use `--help` for usage) |
 | `gndli-disasm` | `gndli disasm` |
 | `gndli-asm` | `gndli asm` |
-| `gndli-decomp`, `gndli-decompile` | `gndli decompile` |
+| `gndli-decompile` | `gndli decompile` |
 | `gndli-run` | `gndli run` |
-| `gndli-emu` | `gndli emu` |
-| `gndli-sys` | `gndli sys` |
-| `gndli-world` | `gndli world` |
-| `gndli-mcp` | `gndli serve mcp` (defaults to compact `v2` profile) |
-| `gndli-diff`, `gndli-query`, `gndli-fuzz`, `gndli-patch`, `gndli-info` | Matching subcommands |
+| `gndli-emu` / `gndli-sys` / `gndli-world` | `gndli emu` / `gndli sys` / `gndli world` |
+| `gndli-mcp` | `gndli serve mcp` |
 
-Multi-call dispatch runs before `--secure-os` re-exec, so sandboxed children receive canonical `gndli` arguments.
+## Adding All 137+ Ghidra Processor Specs
 
-## Installing Full Ghidra Processor Specs
-
-Bundled Tier-1 specs cover x86, ARM/AArch64, RISC-V, and MIPS. For all 137 Ghidra processor architectures, point Gondeli at a local `Ghidra/Processors` directory or install a verified spec tree into `$XDG_DATA_HOME/gndli/specs` (defaulting to `$HOME/.local/share/gndli/specs`).
-
-### Offline Directory Install
+To analyze architectures beyond the built-in set, point Gondeli at a local `Ghidra/Processors` directory once:
 
 ```bash
 gndli spec install /path/to/Ghidra/Processors
-# Pin the expected root digest before writing any file
-gndli spec install /path/to/Ghidra/Processors --expected-blake3 <64-hex-digest>
 ```
 
-`spec install` rejects symlinks and non-regular files, refuses to write inside its source directory, and verifies every copied file's BLAKE3 digest after atomic replacement.
-
-### Verified Archive/Manifest Fetch (`spec fetch`)
-
-When consuming a packaged spec bundle (directory, `tar`, `tar.gz`, or `zip` archive with a BLAKE3 manifest or pinned digest), use `gndli spec fetch` to verify before installing into the spec directory (unpinned bundles, symlinks, hardlinks, and path traversal are rejected):
+You can also verify and install a packaged `.tar`, `.tar.gz`, or `.zip` spec bundle against a pinned BLAKE3 digest or manifest:
 
 ```bash
-gndli spec fetch ./ghidra-specs.tar.gz --expected-blake3 <64-hex-digest> --dest "$HOME/.local/share/gndli/specs"
-gndli spec fetch ./ghidra-specs.tar.gz --manifest ./specs.manifest --verify-only --json
+gndli spec fetch ./ghidra-specs.tar.gz \
+  --expected-blake3 <64-hex-digest> \
+  --dest "$HOME/.local/share/gndli/specs"
 ```
 
-### Spec Resolution Order
-
-When `--sleigh-dir` is omitted, `gndli` checks:
+When `--sleigh-dir` is not passed explicitly, Gondeli looks for processor specs in this order:
 
 1. `GONDELI_SLEIGH_DIR`
 2. `GONDELI_GHIDRA_SLA_DIR`
-3. `$XDG_DATA_HOME/gndli/specs` (or `$HOME/.local/share/gndli/specs`), skipped when `--secure` is active
-4. The compiled-in Tier-1 `gndli-specs` bundle
+3. `$XDG_DATA_HOME/gndli/specs` (or `$HOME/.local/share/gndli/specs`), skipped under `--secure`
+4. The built-in specs compiled into `gndli`
 
-## Sandboxing and Clean-Room Policies
+## Sandboxing and Dynamic-Only Mode
 
-Gondeli enforces strict, monotonic policy flags. Once enabled earlier on the command line, a trailing `--secure=false`, `--secure-os=false`, or `--no-decompile=false` exits with code `2`.
+When analyzing untrusted samples or restricting what an automated agent can do, Gondeli provides three policy flags that apply across the CLI, web server, and MCP server:
 
-### `--no-decompile`
-
-Disables C11/Rust source recovery across CLI (`decompile`), `project index query` (strips `decompiled_c_zlib`), `gndli web` (`/gndli-config.json` and `X-Gndli-Decompile: forbidden`), GDB `monitor decomp`, and MCP tools. Disassembly, IR/P-Code, queries, emulation, diffing, patching, and SARIF export stay available.
-
-### `--secure`
-
-Activates `SandboxMode::Secure` on any CLI subcommand or MCP server:
-
-- Rejects JIT compilation (`--jit`), external SMT solvers (`--z3`, `--bitwuzla`), dynamic plugins (`--plugin`), Lua scripts (`--lua-script`), and GDB TCP listeners (`--gdb`).
-- Blocks host writes outside explicit `--out` (such as `--wal`, `--drcov`, `--backup`, `--bps-out`, `--ips-out`, `spec install`, and `spec install-bins`).
-- Skips implicit XDG spec discovery and rejects symlinks, directories, FIFOs, sockets, and device nodes as regular file inputs.
-- Rejects `--workbench-ws`, `gndli world serve`, WebSocket upgrades on `gndli collab`, `--allow-non-loopback`, and `--kernels-dir`.
-- On Linux standalone `gndli` (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`), installs a post-exec `seccomp-BPF` filter (`PR_SET_NO_NEW_PRIVS`, `no_exec`, `no_rwx`, `no_new_exec`, and `no_net` except loopback server modes outside `--secure-os`).
-
-### `--secure-os`
-
-On Linux, `--secure-os` implies `--secure` and re-executes `gndli` inside an OS sandbox before parsing inputs. It prefers `bubblewrap` (`bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session`) and falls back to `gndli-sandbox-launch` when `bwrap` is absent. Explicit inputs are exposed read-only, and `--out` targets are staged in a `0o700` directory committed only on exit `0`.
+- **`--no-decompile` (dynamic-only / no-source mode):** disables C11 and Rust decompilation everywhere (CLI `decompile`, GDB `monitor decomp`, `--gdb-source`, web UI, and MCP) while keeping disassembly, P-Code/SSA inspection, `GNDQL` queries, emulation, sanitizers, fuzzing, diffing, and SARIF reporting active. Useful when you want to test or audit a binary dynamically without recovering source code.
+- **`--secure` (in-process lockdown):** disables the JIT, Lua scripts, native plugins, external `z3`/`bitwuzla` subprocesses, network listeners, and host writes outside an explicit `--out` path. On Linux (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`), it also installs an in-process `seccomp-BPF` filter blocking `execve`, `RWX` memory mappings, and outbound sockets.
+- **`--secure-os` (OS container wrapper on Linux):** implies `--secure` and re-executes `gndli` inside an unprivileged `bubblewrap` namespace (or `gndli-sandbox-launch`), mounting input binaries read-only and committing `--out` atomically only if the command exits cleanly:
 
 ```bash
-gndli decompile --secure-os ./untrusted.elf --func main --format c --out ./out
+gndli query --secure-os ./untrusted_sample.elf --cwe-scan --format sarif --out ./findings.sarif
 ```
 
-`--secure-os` fails closed if neither backend is available, when enforcement fails, or on non-Linux hosts.
-
-### Standalone `gndli-sandbox-launch`
-
-The pure-Rust `gndli-sandbox-launch` binary (`cargo build --release -p gndli-sandbox-launch`) confines any child process directly across five OS families:
-
-| OS | Mechanism |
-| --- | --- |
-| Linux (`x86_64`, `aarch64`, `riscv64`, `arm`, `x86`) | `PR_SET_NO_NEW_PRIVS`, Landlock ABI v1–v6, `seccomp-BPF` (`TSYNC`), optional `PR_SET_MDWE` |
-| macOS | Seatbelt (`/usr/bin/sandbox-exec` with generated SBPL profile) |
-| Windows | Per-launch AppContainer, Job Object, and process-mitigation policy |
-| FreeBSD | Capsicum `cap_enter` in-process confinement |
-| OpenBSD | `unveil` and `pledge` confinement |
-
-All policy generators are pure Rust and unit-tested on every host; unsupported targets (including `wasm32`) fail closed.
+For confining arbitrary commands on Linux, macOS (Seatbelt), Windows (AppContainer + Job Object), FreeBSD (Capsicum), or OpenBSD (`pledge` / `unveil`), build the standalone launcher:
 
 ```bash
-# Inspect kernel sandbox capabilities as JSON
-gndli-sandbox-launch --probe
-
-# Confine a command with no network, no RWX, and explicit read-only / read-write paths
-gndli-sandbox-launch --ro /usr --ro /lib --ro /lib64 --rw /tmp/work \
+cargo build --release -p gndli-sandbox-launch
+./target/release/gndli-sandbox-launch --probe
+./target/release/gndli-sandbox-launch --ro /usr --ro /lib --ro /lib64 --rw /tmp/work \
   --no-net --no-rwx -- /path/to/gndli info --secure /tmp/work/sample.elf
 ```
-
-The launcher opens every `--ro`, `--rw`, and `--chdir` component with `O_NOFOLLOW` on Linux (rejecting symlinks), strips dangerous environment variables (`LD_*`, `DYLD_*`, `GLIBC_TUNABLES`, `BASH_FUNC_*`, `IFS`, and related loader/shell variables), and denies execute rights on `--rw` mounts.

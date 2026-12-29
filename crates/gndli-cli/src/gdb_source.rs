@@ -231,10 +231,10 @@ fn handle_monitor_command(
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty() || trimmed == "help" {
         return if decompile_policy.is_forbidden() {
-            "monitor commands: help\n  decomp <addr|name>  (disabled by --no-decompile policy)\n"
+            "monitor commands:\n  help                Show available monitor commands\n  info                Show GDB server and target status\n  ttd                 Show time-travel debugging cursor\n  decomp <addr|name>  (disabled by --no-decompile policy)\n"
                 .to_string()
         } else {
-            "monitor commands:\n  help                Show available monitor commands\n  decomp <addr|name>  Decompile the function at addr or symbol name\n"
+            "monitor commands:\n  help                Show available monitor commands\n  info                Show GDB server and target status\n  ttd                 Show time-travel debugging cursor\n  decomp <addr|name>  Decompile the function at addr or symbol name\n"
                 .to_string()
         };
     }

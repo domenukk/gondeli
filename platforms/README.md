@@ -15,7 +15,7 @@ Every library crate in `platforms/` is `#![forbid(unsafe_code)]`, `#![no_std]` +
 | `gndli-plat-mos6502` | Cycle-accurate MOS 6502 core backing **NES**, **Famicom Disk System**, **Atari 2600**, **Atari 5200**, and **Atari 7800** |
 | `gndli-plat-sm83` | Sharp SM83 core backing **Game Boy** and **Game Boy Color** (PPU, 4-channel APU, DMA/HDMA, MBC0/1/3/5) |
 | `gndli-plat-z80` | Zilog Z80A core + TMS9918A/SMS/V9938 VDPs + SN76489/AY-3-8910 audio backing **SG-1000**, **Master System**, **Game Gear**, **ColecoVision**, **MSX1**, and **MSX2** |
-| `gndli-plat-arm7` | ARM7TDMI (ARM32 + Thumb) core backing **Game Boy Advance** (PPU Modes 0/3/4/5 + sprites, DMA, timers, FIFO audio, clean-room BIOS HLE) |
+| `gndli-plat-arm7` | ARM7TDMI (ARM32 + Thumb) core backing **Game Boy Advance** (PPU Modes 0/3/4/5 + sprites, DMA, timers, FIFO audio, built-in BIOS HLE) |
 | `gndli-plat-registry` | Unified ROM auto-detection and machine factory (`16` full emulators; returns `NotImplemented` for the `22` catalog-only entries) |
 | `gndli-plat-cli` | Standalone CLI runner (`--list`, headless `.ppm` frame dump, and loopback `/workbench/ws` streaming to the browser UI) |
 
