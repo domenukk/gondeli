@@ -380,7 +380,13 @@ impl JitEngine {
         }
         #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
         {
-            self.run_inner(emu, max_insns, None)
+            if max_insns == 0 {
+                return Ok(EmuExit::StepLimit);
+            }
+            if emu.cpu().halted {
+                return Ok(EmuExit::Halted);
+            }
+            self.run_tier0_only(emu, max_insns)
         }
     }
 
@@ -396,14 +402,12 @@ impl JitEngine {
         self.run_inner(emu, max_insns, Some(mmio))
     }
 
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     fn run_inner<'m>(
         &mut self,
         emu: &mut Emulator,
         max_insns: u64,
-        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))] mmio: Option<
-            &mut (dyn JitMmioHook + 'm),
-        >,
-        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))] _mmio: Option<&'m ()>,
+        mmio: Option<&mut (dyn JitMmioHook + 'm)>,
     ) -> Result<EmuExit, JitError> {
         if max_insns == 0 {
             return Ok(EmuExit::StepLimit);
@@ -414,7 +418,6 @@ impl JitEngine {
         if emu.config().sanitizers.shadow_call_stack {
             return self.run_tier0_only(emu, max_insns);
         }
-        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
         if self.cache.is_some() {
             return self.run_native(emu, max_insns, mmio);
         }
