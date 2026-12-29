@@ -1,12 +1,12 @@
-# Lua Scripting & Hooks
+# Lua Scripting, Hooks & Custom Instructions
 
-When built with `--features lua` (pure-Rust `cit-lua` portable interpreter) or `--features lua-jit` (`cit-lua` with its W^X Cranelift JIT), Gondeli embeds a sandboxed Lua 5.4 runtime for scripting dynamic analysis without recompiling Rust:
+When built with `--features lua` (pure-Rust `cit-lua` portable interpreter) or `--features lua-jit` (`cit-lua` with its W^X Cranelift JIT), Gondeli embeds a sandboxed Lua 5.4 runtime for scripting dynamic execution without recompiling Rust:
 
-- **Execution hooks (`gndli.hook_addr`, `gndli.hook_range`, `gndli.hook_block`):** inspect or mutate registers and memory, redirect control flow with `emu.set_pc`, stub out C functions, or take Copy-on-Write snapshots mid-run.
-- **On-the-fly custom instructions (`gndli.on_userop`):** implement missing vendor instructions, coprocessor registers, or SLEIGH `CALLOTHER` ops in a few lines of Lua.
+- **Execution hooks (`gndli.hook_addr`, `gndli.hook_range`, `gndli.hook_block`):** inspect or mutate registers and memory, redirect control flow with `emu.set_pc`, stub out firmware routines, or capture Copy-on-Write snapshots mid-run.
+- **On-the-fly custom instructions (`gndli.on_userop`):** implement missing vendor instructions, coprocessor registers, or SLEIGH `CALLOTHER` ops directly in Lua.
 - **Syscall and trace callbacks (`on_syscall`, `on_insn`, `on_edge`):** intercept system calls or log instruction and indirect-branch traces.
-- **Custom MMIO peripherals (`on_read` / `on_write`):** model board peripherals with IRQ assertion on `gndli sys`.
-- **Custom firmware unpackers (`transform`):** add custom decryption or deobfuscation stages to `gndli unpack --transform lua:./script.lua`.
+- **Scripted MMIO peripherals (`on_read` / `on_write`):** model board peripherals with IRQ assertion, reset, and snapshot/restore callbacks on `gndli sys`.
+- **Custom firmware transforms (`transform`):** add custom decoding or framing stages to `gndli unpack --transform lua:./script.lua`.
 
 ```bash
 # Build gndli with non-JIT cit-lua (also works under --secure)
@@ -15,30 +15,30 @@ cargo build --release -p gndli-cli --features lua
 # Or build gndli with JIT-accelerated cit-lua
 cargo build --release -p gndli-cli --features lua-jit
 
-# Run a Lua hook script on user-mode or full-system targets
+# Attach a Lua script to user-mode or full-system runs
 ./target/release/gndli emu ./target.elf --jit --lua-script ./hooks.lua
 ./target/release/gndli sys riscv64_virt --image ./fw.bin --lua-script ./periph.lua --lua-fuel 2000000
 ```
 
 ## Sandbox, `--secure`, and Fuel Model
 
-By default, `cit-lua` scripts run deterministically in strict hermetic isolation: `os`, `io`, `package`, `require`, `debug`, `collectgarbage`, `load`, `loadfile`, `dofile`, `coroutine`, and `string.dump` are removed, and `print(...)` is captured into the run report. Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps so a runaway loop inside a hook fails cleanly instead of hanging. Script files loaded from disk must be regular, non-symlink UTF-8 files up to `1 MiB`.
+By default, `cit-lua` scripts run deterministically in hermetic isolation: `os`, `io`, `package`, `require`, `debug`, `collectgarbage`, `load`, `loadfile`, `dofile`, `coroutine`, and `string.dump` are removed, and `print(...)` is captured into the run report. Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps so a runaway loop terminates cleanly. Script files loaded from disk must be regular, non-symlink UTF-8 files up to `1 MiB`.
 
-Under **`--secure`** (and `--secure-os`), `--lua-script` (and inline `lua_script` over MCP) is **allowed** when `gndli` is built with non-JIT `--features lua`: `cit-lua` runs strictly in `Interpreter` mode with zero JIT code generation and zero host disk I/O (under `--secure-os`, the script file is bind-mounted read-only). Because `--secure` forbids JIT code generation, builds with `--features lua-jit` reject `--lua-script` under `--secure` with an error pointing back to `--features lua`. Over MCP, host-file `lua_path` remains disabled under `--secure` (pass inline `lua_script` instead).
+Under **`--secure`** (and `--secure-os`), `--lua-script` (and inline `lua_script` over MCP) is **allowed** on non-JIT `--features lua` builds: `cit-lua` executes strictly in `Interpreter` mode with zero JIT code generation and zero host disk I/O (under `--secure-os`, the script file is bind-mounted read-only). Because `--secure` forbids JIT code generation, builds with `--features lua-jit` reject `--lua-script` under `--secure`. Over MCP, host-file `lua_path` remains disabled under `--secure` (pass inline `lua_script` instead).
 
 ## Virtual & Scoped Filesystem (`--lua-memfs` and `--lua-dir`)
 
 When a script needs Lua file I/O, helper modules, or coroutines, pass one of two mutually exclusive opt-in flags on `gndli emu` or `gndli sys` (both keep `debug`, `string.dump`, `collectgarbage`, binary chunk loading via `load(..., "b")`, `os.execute`, `os.exit`, and `io.popen` disabled; stackful `coroutine.create` fiber execution additionally requires `--features lua-jit` on native targets):
 
-- **`--lua-memfs`** *(also `lua_memfs: true` in MCP `emu` / `sys`)* — enables `cit-lua`'s pure in-memory virtual filesystem (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, plus `coroutine`) with **zero host disk access**. Safe and allowed under `--secure` (on non-JIT `--features lua` builds).
+- **`--lua-memfs`** *(also `lua_memfs: true` in MCP `emu` / `sys`)* — enables `cit-lua`'s pure in-memory virtual filesystem (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, plus `coroutine`) with **zero host disk access**. Allowed under `--secure` on non-JIT `--features lua` builds.
 - **`--lua-dir <DIR>`** — confines `io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, `require(...)`, and `coroutine` strictly inside an existing non-symlink directory `<DIR>`. Path traversal (`..`), absolute escapes, and symlinks leaving `<DIR>` are rejected. Because it grants host disk access inside `<DIR>`, `--lua-dir` is **rejected under `--secure`**.
 
 ```bash
 # Pure in-memory scratch filesystem (works under --secure with --features lua)
-gndli emu --secure ./target.elf --lua-script ./analyze.lua --lua-memfs
+gndli emu --secure ./target.elf --lua-script ./trace.lua --lua-memfs
 
-# Confined workspace directory for require("helpers") and dumping artifacts
-gndli emu ./target.elf --lua-script ./analyze.lua --lua-dir ./work
+# Confined workspace directory for require("helpers") and trace artifacts
+gndli emu ./target.elf --lua-script ./trace.lua --lua-dir ./work
 ```
 
 ## Registering Hooks (`gndli.*`)
@@ -52,14 +52,14 @@ Inside a `--lua-script` passed to `gndli emu` or `gndli sys` (or `lua_script` / 
 | `gndli.hook_block(fn)` (or global `on_block`) | At the entry of every basic block | `function(emu, addr)` |
 | `gndli.on_userop(name, fn)` | When a SLEIGH `CALLOTHER` op named `name` executes | `function(emu)` |
 
-### Typed Return Enums (`gndli.Action`, `gndli.UserOp`, `gndli.Syscall`)
+### Frozen Return Enums (`gndli.Action`, `gndli.UserOp`, `gndli.Syscall`)
 
 Gondeli exposes frozen, read-only enum tables on both `gndli` and `emu` (backed by tagged sentinel tables so they never collide with any 64-bit integer return value from `on_userop`):
 
 | Callback | Return Value | Meaning |
 | --- | --- | --- |
 | Code / range / block hook | `gndli.Action.Continue` (or `nil`) | Execute the hooked instruction (or resume at the new address if `emu.set_pc` / `emu.return_from_hook` was called) |
-| Code / range / block hook | `gndli.Action.Skip` | Skip the current instruction and advance `pc` to its fall-through address (if `emu.set_pc` or `emu.return_from_hook` was already called, the redirected target is preserved) |
+| Code / range / block hook | `gndli.Action.Skip` | Skip the current instruction and advance `pc` to its fall-through address (preserving any target set by `emu.set_pc` or `emu.return_from_hook`) |
 | Code / range / block hook | `gndli.Action.Stop` | Stop emulation cleanly before executing the instruction |
 | `gndli.on_userop` | integer or boolean (or `nil`) | Write the returned value to the instruction's output varnode (all 64-bit integers are preserved verbatim) |
 | `gndli.on_userop` | `gndli.UserOp.Unhandled` | Delegate to the fallback handler |
@@ -72,7 +72,7 @@ Gondeli exposes frozen, read-only enum tables on both `gndli` and `emu` (backed 
 
 ## Live Emulator API (`emu.*`)
 
-Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also available as a global during the callback, including aliases `emu.Action`, `emu.UserOp`, and `emu.Syscall`):
+Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also bound as a global during the callback, including aliases `emu.Action`, `emu.UserOp`, and `emu.Syscall`):
 
 | Method | Description |
 | --- | --- |
@@ -93,10 +93,10 @@ Every hook, `on_userop`, and `on_syscall` callback receives `emu` (also availabl
 
 ### Redirecting Control Flow with `emu.set_pc(addr)`
 
-Calling `emu.set_pc(new_addr)` inside `hook_addr`, `hook_range`, or `hook_block` redirects execution immediately to `new_addr` in both interpreter mode and `--jit`. It works cleanly whether you return `nil`, `gndli.Action.Continue`, or `gndli.Action.Skip`—returning `gndli.Action.Skip` after `emu.set_pc(new_addr)` or `emu.return_from_hook(...)` will **not** overwrite `new_addr` with the original instruction's fall-through address. If `new_addr` itself has a hook installed, that hook fires on entry.
+Calling `emu.set_pc(new_addr)` inside `hook_addr`, `hook_range`, or `hook_block` redirects execution immediately to `new_addr` in both interpreter mode and `--jit`. It works whether you return `nil`, `gndli.Action.Continue`, or `gndli.Action.Skip`—returning `gndli.Action.Skip` after `emu.set_pc(new_addr)` or `emu.return_from_hook(...)` will **not** overwrite `new_addr` with the original instruction's fall-through address. If `new_addr` itself has a hook installed, that hook fires on entry.
 
 ```lua
--- Skip an anti-debug check at 0x401120 and resume directly at 0x401190
+-- Skip a hardware calibration delay loop at 0x401120 and resume directly at 0x401190
 gndli.hook_addr(0x401120, function(emu, _addr)
   emu.set_pc(0x401190)
   return gndli.Action.Skip
@@ -105,20 +105,17 @@ end)
 
 ## Practical Recipes
 
-### 1. Stubbing Out a Function & Logging Arguments
+### 1. Stubbing a Frame Checksum During Fuzzing & Bring-Up
 
-Hook `check_license` at `0x401280`, log its C string argument from pointer `arg0`, and force it to return `1` without executing its body:
+Hook `verify_frame_crc` at `0x401280`, log the incoming frame header and byte length, and return `1` so fuzzing or bring-up reaches deeper command handlers in `handle_command_packet`:
 
 ```lua
-local function read_cstr(emu, ptr, max_len)
-  local raw = emu.mem_read(ptr, max_len)
-  local nul = string.find(raw, "\0", 1, true)
-  return nul and string.sub(raw, 1, nul - 1) or raw
-end
-
 gndli.hook_addr(0x401280, function(emu, addr)
-  local key_ptr = emu.call_arg(0)
-  print(string.format("[0x%x] check_license(%q) -> forcing 1", addr, read_cstr(emu, key_ptr, 64)))
+  local frame_ptr = emu.call_arg(0)
+  local frame_len = emu.call_arg(1)
+  local hdr = emu.mem_read(frame_ptr, math.min(frame_len, 4))
+  local magic = (#hdr == 4) and string.unpack("<I4", hdr) or 0
+  print(string.format("[0x%x] verify_frame_crc(magic=0x%08x, len=%d) -> 1", addr, magic, frame_len))
   emu.return_from_hook(1)
   return gndli.Action.Skip
 end)
@@ -126,7 +123,7 @@ end)
 
 ### 2. In-Script Micro-Fuzzing with CoW Snapshots
 
-Take a Copy-on-Write snapshot right at a parser entry point and test multiple candidate inputs in a single run:
+Take a Copy-on-Write snapshot at the entry of `handle_command_packet` (`0x401500`) and evaluate multiple candidate inputs in a single run:
 
 ```lua
 local snap = nil
@@ -152,9 +149,9 @@ gndli.hook_addr(0x401590, function(emu, _addr)
 end)
 ```
 
-### 3. Extending Missing Instructions (`gndli.on_userop`)
+### 3. Implementing Custom `CALLOTHER` Instructions (`gndli.on_userop`)
 
-When firmware executes a vendor-specific coprocessor instruction or unmodeled SLEIGH `CALLOTHER`, implement its behavior on the fly. Because `gndli.UserOp.*` uses tagged sentinel tables, returning any 64-bit integer (including `0`, `1`, `2`, `3`, or `-1`) is written directly to the output register without ambiguity:
+When firmware executes a vendor-specific coprocessor instruction or unmodeled SLEIGH `CALLOTHER`, implement its behavior on the fly. Because `gndli.UserOp.*` uses tagged sentinel tables, any 64-bit integer return value (including `0`, `1`, `2`, `3`, or `-1`) writes cleanly to the output register without ambiguity:
 
 ```lua
 gndli.on_userop("vendor_crc32_byte", function(emu)
@@ -185,21 +182,21 @@ function on_edge(from_addr, to_addr, is_indirect)
 end
 ```
 
-### 5. Scripting a Custom SoC MMIO Peripheral (`gndli sys`)
+### 5. Scripted MMIO Peripherals (`gndli sys`)
 
-On `gndli sys`, a script that defines `on_read(offset, size)` and `on_write(offset, size, val)` is mounted automatically as a memory-mapped peripheral on the system bus. (Peripheral scripts run in their own isolated Lua VM, so keep MMIO peripheral callbacks in a dedicated `.lua` file separate from `gndli.hook_*` CPU hooks.)
+On `gndli sys`, a script defining top-level `on_read(offset, size)` and `on_write(offset, size, val)` is mounted automatically as a memory-mapped peripheral on the system bus. (Peripheral scripts execute in a dedicated isolated Lua VM, so keep MMIO peripheral scripts in a separate `.lua` file from CPU hook scripts.)
 
 Configure the mapping with optional top-level globals:
 
 - `periph_name` — label in bus/fidelity reports (defaults to the script filename).
 - `periph_base` — physical base address (defaults to `0x6100_0000`, or `0x3100_0000` on `cortex_m33_tz`).
 - `periph_size` — byte size from `1` up to `16 MiB` (defaults to `0x1000`).
-- `periph_irq` — default interrupt line used when `raise_irq()` is called with no argument (defaults to `0`).
+- `periph_irq` — default interrupt line used when `raise_irq()` is called without an argument (defaults to `0`).
 
-Inside callbacks, call `raise_irq([irq])` / `clear_irq([irq])` (also aliased on `periph.raise_irq` / `periph.clear_irq`), and optionally implement `on_reset()`, `on_snapshot() -> string`, and `on_restore(bytes)` so your peripheral state participates in full-system snapshots and TTD rewind:
+Inside callbacks, call `raise_irq([irq])` / `clear_irq([irq])` (also available on `periph.raise_irq` / `periph.clear_irq`, alongside `periph.name()`, `periph.base()`, and `periph.size()`). Implement optional `on_reset()`, `on_snapshot() -> string`, and `on_restore(bytes)` so peripheral state participates in full-system snapshots and TTD rewind:
 
 ```lua
-periph_name = "crypto_mbox"
+periph_name = "telemetry_mbox"
 periph_base = 0x61000000
 periph_size = 0x1000
 periph_irq  = 42
@@ -233,9 +230,9 @@ function on_restore(blob)
 end
 ```
 
-### 6. Custom Firmware Unpacking Transforms (`gndli unpack`)
+### 6. Custom Firmware Transforms (`gndli unpack`)
 
-Define `function transform(bytes) -> bytes` to plug a custom cipher or framing decoder into `gndli unpack --transform`:
+Define `function transform(bytes) -> bytes` to plug a custom framing or decoding stage into `gndli unpack --transform`:
 
 ```lua
 -- decode_stage.lua
@@ -250,7 +247,7 @@ end
 ```
 
 ```bash
-gndli unpack ./encrypted_fw.bin -o ./fw.bin \
+gndli unpack ./framed_fw.bin -o ./fw.bin \
   --transform lua:./decode_stage.lua \
   --transform zlib
 ```

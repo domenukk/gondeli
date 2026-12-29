@@ -1,6 +1,6 @@
 # Gondeli CLI Reference (`gndli`)
 
-Clean-room reference for every `gndli` subcommand, global flag, sandbox mode, and MCP v2 profile.
+Reference for every `gndli` subcommand, global flag, sandbox mode, and MCP v2 profile.
 Every subcommand listed in `gndli_cli::args::ALL_SUBCOMMANDS` is automatically verified to appear
 in this file by `crates/gndli-cli/tests/cli_v2_tests.rs`.
 
@@ -14,7 +14,7 @@ in this file by `crates/gndli-cli/tests/cli_v2_tests.rs`.
 | `--format table\|json\|jsonl\|sarif` | Global output format selector (subcommand-specific `--format` on `decompile` and `query` remains accepted after the subcommand). |
 | `--secure[=true\|false]` | Strictly typed `SandboxMode` (`Secure` vs `Standard`). Only `true` and `false` are accepted (`--secure=false` alone yields `Standard`; any other value or a trailing `--secure=false` downgrading an earlier `--secure` exits `2`). |
 | `--secure-os[=true\|false]` | Strictly typed, monotonic OS-enforced isolation on Linux. Prefers `bubblewrap` (`bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session`, empty read-only `/usr/local`, read-only explicit inputs, `0o700`-staged `--out` files and directories), and falls back to the sibling/PATH pure-Rust `gndli-sandbox-launch` (Landlock + seccomp-BPF with `--no-net --no-rwx` and `0o700`-staged `--out`) when `bwrap` is unavailable. Implies `--secure`. Fails closed if neither backend is available, on non-Linux hosts, or when enforcement fails (never silently downgrades). |
-| `--no-decompile[=true\|false]` | Strictly typed, monotonic `DecompilePolicy`. When enabled, rejects `decompile` (C/Rust/`export-c`/`export-rs`), strips `decompiled_c_zlib` from `project index query`, advertises `"decompile":"forbidden"` via `gndli web` (`/gndli-config.json` and `X-Gndli-Decompile`), and hides/rejects MCP `decomp`, `decompile`, `export_c`, `export_rs`, `source_overlay`, `export` (`c`/`rs`), and `source` (`overlay`), while allowing `disasm`, `ir`/`pcode`, `query`, `emu`, `sys`, `diff`, `inspect`, `patch`, `fuzz`, and `export` (`sarif`). |
+| `--no-decompile[=true\|false]` | Strictly typed, monotonic `DecompilePolicy`. When enabled, rejects `decompile` (C/Rust/`export-c`/`export-rs`), `verify --recomp`, and `project vcs diff-rev --c/--rs`, strips `decompiled_c_zlib` from `project index query`, advertises `"decompile":"forbidden"` via `gndli web` (`/gndli-config.json` and `X-Gndli-Decompile`), and hides/rejects MCP `decomp`, `decompile`, `export_c`, `export_rs`, `source_overlay`, `export` (`c`/`rs`), `verify` (`recomp`), and `source` (`overlay`), while allowing `run`, `emu`, `sys`, `world`, `rehost`, `fuzz`, `rewrite`, `patch`, `diff`, `query`, `disasm`, `ir`/`pcode`, `inspect`, and `export` (`sarif`). |
 
 ### Exit Codes
 
@@ -72,6 +72,7 @@ A single compiled `gndli` binary also acts as standalone drop-in tools when invo
 | `gndli-asm` | `gndli asm` | Standalone Keystone-style two-tier assembler |
 | `gndli-decomp`, `gndli-decompile` | `gndli decompile` | Direct C11/Rust decompiler |
 | `gndli-emu` | `gndli emu` | User-mode P-Code/JIT emulator |
+| `gndli-run` | `gndli run` | Run static or dynamic (`PT_INTERP`) Linux ELFs via user-mode emulation |
 | `gndli-system` | `gndli sys` | Full-system board emulator |
 | `gndli-world` | `gndli world` | Multi-machine deterministic world runner/server |
 | `gndli-mcp` | `gndli serve mcp` | Defaults to compact `v2` (16-tool) profile; pass `--profile full` or `ghidra-compat` to switch |
@@ -152,7 +153,7 @@ gndli emu <binary> [--entry HEX] [--max-insns N] [--jit[=BOOL]] [--gdb HOST:PORT
 
 ### `sys`
 
-Boot a clean-room full-system board preset (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
+Boot a full-system board preset (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
 
 ```text
 gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb HOST:PORT]
@@ -173,6 +174,7 @@ gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb
 - `--interactive` (or `--quanta 0`) runs unbounded in single-quantum slices until guest halt/shutdown, sleeping `2 ms` while `waiting_for_irq` with no pending input/serial RX, draining `GDKB`/`GDPT`/`GDTX` RX on every slice, and streaming incremental UART TX (`GDTX`) and flushed `VirtioGpu`/`SimpleFb` frames (`GDFB`).
 - `--display WxH` selects display geometry (`1..=1920` × `1..=1080`, default `640x480` when `--workbench-ws` or `--simplefb` is active).
 - `--simplefb` additionally polls a RAM-backed `SimpleFb` framebuffer (XRGB8888 converted to RGBA8888, placed near the top of board RAM) and emits `GDFB` frames when contents change.
+- `--kasan`, `--kmsan`, `--ktsan`, and `--kmemleak` enable kernel-level memory and concurrency checks on guest RAM accesses without recompiling the guest (shadow-byte OOB/UAF, uninitialized reads, cross-chip data races, and an exit-time unreachable-allocation sweep). They cannot be combined with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, `--workbench-ws`, `--lua-script`, or `--attack`.
 - Combining `--lua-script` / `--lua-path` with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, or `--workbench-ws` fails closed with exit `2`.
 - User-mode observability flags (`--strace`, `--trace-blocks`, `--dump-blocks`, `--ltrace`, `--frontiers`, `--jit-stats`, `--jit-debug`, `--record-ttd`, `--taint`, `--taint-reg`, `--taint-sink-reg`, `--sanitize`, `--alloc-mode`, `--deep-alloc-detect`, `--alloc-fn`, `--ubsan-align`, `--ubsan-trap`, and `--drcov`) fail closed with exit `2` on `gndli sys` instead of being silently ignored or writing a 0-BB file; use `gndli emu` for user-mode observability.
 
@@ -198,7 +200,7 @@ gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb
 | `--frontiers[=BOOL]` | Report executed basic-block frontier summary. |
 | `--dump-blocks[=BOOL]` | Emit executed basic-block ranges (JSON or stderr). |
 | `--jit-debug[=BOOL]` | Enable verbose JIT diagnostic counters (implies `--jit-stats`). |
-| `--attack MODE` | Execute a `G19` attack/fault engine. `gndli emu` supports `none`, `rowhammer`, `weakmem`, `glitch`, `ct` (requires `--taint-reg`), `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor` (requires `--taint-reg`); `gndli sys` supports `none`, `glitch`, `rowhammer`, `weakmem`, `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor`. All other unexecuted modes fail closed with exit `2`, and non-`none` modes cannot be combined with `--gdb`. |
+| `--attack MODE` | Execute a `G19` hardware fault-injection or timing/speculation resilience engine. `gndli emu` supports `none`, `rowhammer`, `weakmem`, `glitch`, `ct` (requires `--taint-reg`), `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor` (requires `--taint-reg`); `gndli sys` supports `none`, `glitch`, `rowhammer`, `weakmem`, `spectre`/`speculation`, `dma-toctou`, `stale-iotlb`, and `revizor`. All other unexecuted modes fail closed with exit `2`, and non-`none` modes cannot be combined with `--gdb`. |
 | `--lua-script PATH`, `--lua-path PATH` | Attach a sandboxed `cit-lua` 5.4 script (hooks, `CALLOTHER` user-ops, syscalls, or MMIO peripheral handlers). Requires building with `--features lua` (or `--features lua-jit`) and cannot be combined with `--gdb`. Allowed under `--secure` on non-JIT `--features lua` builds (rejected on `--features lua-jit`). |
 | `--lua-fuel N` | Per-invocation Lua instruction/backedge fuel cap (`N > 0`, default `1_000_000`; requires `--lua-script` or `--lua-path`). |
 | `--lua-memfs[=BOOL]` | Enable `cit-lua`'s pure in-memory virtual filesystem (`io.*`, `loadfile`, `dofile`, `os.remove`, `os.rename`, `os.tmpname`, plus `coroutine`) with zero host disk access (requires `--lua-script` or `--lua-path`; mutually exclusive with `--lua-dir`; allowed under `--secure`). |
@@ -416,7 +418,7 @@ gndli mcp [--profile v2|full|ghidra-compat] [--tools core,static,decomp,dynamic,
 ```
 
 - `ToolGroup::Decomp` (`decomp`, `decompile`, `export_c`, `export_rs`, `source_overlay`) is split from `ToolGroup::Static` (`disasm`, `diff`, `source`, `export`) so `--tools core,static` enables disassembly, IR/P-Code, diff, and SARIF export without decompilation.
-- Composite actions include `disasm` (`disasm|asm|ir|pcode`), `diff` (`diff|migrate` with `mode=fast|bsim`), `query` (`gndql|cwe_scan|sarif|symbex|symbex_snapshot|taint_concolic|fleet|api_hash`), `verify` (`rungs|recomp`), `patch` (strictly read-only in-memory: `asm|caves|preview|apply|inject|detour|nop`; `preview` runs PE checksum/Authenticode and Mach-O ad-hoc re-sign fixups via `apply_patches_bytes_with_mode`, and `asm` runs `MiniAssembler::assemble_verified` whenever a compatible ISA is loaded or `verify: true`), `source` (`overlay|mount|unmount|list|audit|audit_ext|resolve`, with validated `path_remap` and `exclude_roles`), `sys` (`boot|world_run`; `boot` accepts optional `plugins` path list, forbidden under `--secure`), `world` (`load_spec|status|start|stop|run_quanta|step_world|step_machine|step_chip|pause_chip|resume_chip|pause_machine|resume_machine|pause_cluster|resume_cluster|set_link_profile|snapshot|restore|snapshot_machine|restore_machine|snapshot_cluster|restore_cluster|snapshot_chip|restore_chip|list_snapshots|serial_read|serial_write|reset|destroy`; strict schema with `--secure` checks on spec/snapshot paths), and `agents` (`wavefront_next|wavefront_complete|loader_analyze|spec_synth|deobf_probe|deobf_dyn|report_decode_problem|submit_loader_fixup|submit_spec_fixup|list_fixups|apply_fixup_and_reload|compile_repair|rehost`).
+- Composite actions include `disasm` (`disasm|asm|ir|pcode`), `diff` (`diff|diff_blocks|migrate` with `mode=fast|bsim`), `query` (`gndql|cwe_scan|sarif|symbex|symbex_snapshot|taint_concolic|fleet|api_hash|cpg_slice|rop|crypto_scan`; `cwe_scan` accepts `promote_f3` and `ground_identifiers`), `verify` (`rungs|recomp`), `patch` (strictly read-only in-memory: `asm|caves|rewrite|preview|apply|inject|detour|nop`; `rewrite` instruments ELF64 prologues in memory with `stack_canary`, `return_address_guard`, `custom_machine_code`, or `none` trampolines; `preview` runs PE checksum/Authenticode and Mach-O ad-hoc re-sign fixups via `apply_patches_bytes_with_mode`, and `asm` runs `MiniAssembler::assemble_verified` whenever a compatible ISA is loaded or `verify: true`), `source` (`overlay|mount|unmount|list|audit|audit_ext|audit_tiers|resolve`, with validated `path_remap` and `exclude_roles`), `sys` (`boot|world_run`; `boot` accepts optional `plugins` path list, forbidden under `--secure`, and `kasan`/`kmsan`/`ktsan`/`kmemleak` boolean kernel-sanitizer flags), `world` (`load_spec|status|start|stop|run_quanta|step_world|step_machine|step_chip|pause_chip|resume_chip|pause_machine|resume_machine|pause_cluster|resume_cluster|set_link_profile|snapshot|restore|snapshot_machine|restore_machine|snapshot_cluster|restore_cluster|snapshot_chip|restore_chip|list_snapshots|serial_read|serial_write|reset|destroy`; strict schema with `--secure` checks on spec/snapshot paths), and `agents` (`wavefront_next|wavefront_complete|loader_analyze|loader_plan|spec_synth|deobf_probe|deobf_dyn|report_decode_problem|submit_loader_fixup|submit_spec_fixup|list_fixups|apply_fixup_and_reload|compile_repair|rehost`). Built-in MCP prompts include `firmware_bringup` and `dynamic_bug_hunt` (both fully compatible with `--no-decompile`), plus `binary_triage` and `vuln_audit`.
 
 - `gndli mcp` (and `McpServer::new()`) defaults to **`--profile full`** (31 flat legacy tools) for backwards compatibility; pass `--profile v2` (or use `gndli serve mcp`) for the 16-tool compact profile.
 - `tools/call` accepts **both** the 16 composite `v2` tool names and all 31 flat legacy tool names (subject to any active `--tools` group filter).
@@ -499,6 +501,8 @@ gndli objdump [-d|-D|--disassemble[=SYM]] [-f|--file-headers] [-h|--section-head
 
 ### `run`
 
+Execute a static or dynamically linked (`PT_INTERP` / `ld.so`) Linux ELF in `qemu-user`-style user-mode emulation with streaming `stdin`/`stdout`/`stderr`, guest exit-code forwarding, optional confined sysroot, W^X JIT, and binary-only sanitizers.
+
 ```text
 Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
          [--env KEY=VAL]... [--jit[=BOOL]] [--sanitize MODE[,MODE...]] [--max-insns N]
@@ -513,6 +517,8 @@ Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
 ```
 
 ### `rewrite`
+
+Instrument a little-endian ELF64 (`x86_64` or `aarch64`) binary by appending an executable `PT_LOAD` trampoline segment and detouring specified function prologues (`LEN >= 5` on `x86_64`; `LEN >= 16` and 4-byte aligned on `aarch64`) through stack-canary, return-address guard, custom machine-code, or pass-through stubs.
 
 ```text
 Usage: gndli rewrite <input.elf> (--out <output.elf> | --dry-run) --hook <VA:LEN[:STUB]>... [--secure] [--json]

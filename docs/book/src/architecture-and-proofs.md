@@ -1,53 +1,62 @@
 # Architecture & Formal Proofs
 
-This chapter summarizes how Gondeli's crates fit together, how static analysis and dynamic execution share state without coupling, and what is mechanically verified in Lean 4.
+This chapter summarizes how Gondeli's 17 workspace crates fit together, how dynamic execution stays strictly decoupled from optional decompilation, how W^X JIT safety is enforced, and what is mechanically proved in Lean 4.
 
 ## Crate Organization
 
-The workspace is split into 17 focused crates so you can embed just the pieces you need (for example, `gndli-sleigh` alone for disassembly/assembly, or `gndli-emu` + `gndli-jit` for user-mode emulation):
+The workspace is split into 17 crates so embedders can pull in only the layers they need (for example, `gndli-emu` + `gndli-jit` for user-mode emulation, `gndli-system` for full-system boards and hypervisors, or `gndli-sleigh` alone for disassembly/assembly):
 
 ```text
   Interfaces     gndli-cli   gndli-ffi   gndli-agent   gndli-web   gndli-sandbox-launch
                                          /         \
-  Analysis &     gndli-query (GNDQL, SAT, CPG)   gndli-lua (Lua 5.4 hooks & peripherals)
-  Scripting               /              \             |
-  Static         gndli-decomp             \            v
-  Pipeline       gndli-ir                  +---->  gndli-system  (boards, MMU/IOMMU, GDB, worlds)
-                    \                     /        gndli-jit  (W^X cit + Cranelift + Wasm JIT)
-                     \                   /         gndli-emu  (interpreter, SoftMMU, TTD, Linux)
-                      v                 v             /
-  Frontend           gndli-lift  <-------------------+
-                     gndli-sleigh   gndli-specs (built-in .sla specs)
-                     gndli-loader
-                     gndli-core     (#![no_std] + alloc ProgramDb, types, symbols, patterns)
+  Scripting &    gndli-lua (cit-lua 5.4)         gndli-query (GNDQL, CDCL SAT, CPG)
+  Queries               |                       /              \
+  Execution             v                      /   Optional     \
+  Stack          gndli-system (boards, MMUs,  +    Static        gndli-decomp
+                 hypervisors, IOMMUs, GDB,    |    Pipeline      gndli-ir
+                 kernel sanitizers, worlds)   |                  /
+                 gndli-jit (W^X cit/CLIF/Wasm)|                 /
+                 gndli-emu (interp, SoftMMU,  |                /
+                 sanitizers, TTD, Linux user) |               /
+                        \                     |              /
+                         v                    v             v
+  Frontend              gndli-lift  (SLEIGH P-Code lifting)
+                        gndli-sleigh   gndli-specs (13 built-in Ghidra 12.2 specs)
+                        gndli-loader   (ELF/PE/Mach-O/firmware, patching, ELF64 rewrite)
+                        gndli-core     (#![no_std] + alloc ProgramDb, types, policies)
 ```
 
-Static decompilation (`gndli-ir`, `gndli-decomp`) and dynamic emulation (`gndli-emu`, `gndli-jit`, `gndli-system`) do not depend on each other directly. Instead, both read from the shared SLEIGH/P-Code frontend and exchange discovered facts (indirect call targets, stack heights, symbols, memory maps) through transactional `ProgramDb` snapshots in `gndli-core`.
+The execution stack (`gndli-emu`, `gndli-jit`, `gndli-system`, `gndli-lua`) has **no** dependency on `gndli-ir` or `gndli-decomp`. Both pipelines read from the shared SLEIGH/P-Code frontend and exchange discovered facts (indirect call targets, stack heights, symbols, memory maps) through transactional `ProgramDb` snapshots in `gndli-core`.
+
+Two excluded sub-workspaces keep specialized targets out of default builds: `fuzz/` (`LibAFL` 0.16 integration) and `platforms/` (16 `#![no_std]` retro console and handheld emulators).
 
 ## Memory Safety & W^X JIT Isolation
 
-Twelve of the 17 crates forbid `unsafe` Rust entirely (`#![forbid(unsafe_code)]`), including the binary/firmware loaders, SLEIGH compiler and decoder, P-Code lifter, SSA optimizer, C11/Rust decompiler, Tier-0 emulator and `SoftMmu`, Datalog/SAT engine, Lua bridge, and MCP/CLI layers.
+Twelve of the 17 workspace crates forbid `unsafe` Rust entirely (`#![forbid(unsafe_code)]`), including the binary/firmware loaders and ELF64 rewriter, SLEIGH compiler and decoder, P-Code lifter, Tier-0 emulator and `SoftMmu`, sanitizers, Lua bridge, Datalog/SAT engine, SSA optimizer, optional decompiler, and MCP/CLI layers.
 
-The remaining 5 crates isolate `unsafe` to narrow OS and FFI boundaries:
+The remaining 5 crates confine `unsafe` to narrow OS and FFI boundaries:
 
-- **`gndli-jit`:** executable code emission through `cit`. Host pages are never mapped writable and executable (`RWX`) simultaneously, and indirect jumps use forward-edge control-flow integrity tables.
+- **`gndli-jit`:** executable code emission through `cit` (x86-64 and AArch64 host Tier-1 baseline JITs, Cranelift Tier-2 with atomic inline `AtomicShadowPlane` shadow stores, and browser Wasm-in-Wasm JIT). Host pages are never mapped writable and executable (`RWX`) simultaneously, and indirect jumps use forward-edge control-flow integrity tables.
 - **`gndli-ffi`:** the C11 `extern "C"` ABI boundary (`gondeli.h`), catching panics and exposing opaque generational handles rather than raw pointers.
 - **`gndli-sandbox-launch`:** OS sandbox syscalls (Linux Landlock/`seccomp-BPF`, macOS Seatbelt, Windows AppContainer/Job Objects, FreeBSD Capsicum, OpenBSD `pledge`/`unveil`).
 - **`gndli-web`:** the WebAssembly linear-memory ABI shim (`abi.rs` only).
-- **`gndli-system`:** optional native `cdylib` peripheral loading (`plugin.rs` only, when built with `--features dynamic-plugins`).
+- **`gndli-system`:** optional native `cdylib` peripheral loading (`plugin.rs` only, enabled only under `--features dynamic-plugins`).
 
 ## Equivalence Verification (`gndli verify`)
 
-When decompiling, patching, or rewriting a function, `gndli verify` checks how closely a candidate matches the original binary across progressive confidence levels:
+When patching, rewriting, or optionally decompiling a function, `gndli verify` checks candidate fidelity across progressive rungs:
 
-1. **Symbol & structural parity (`f0`, `f1`):** checks that non-exempt functions are accounted for and compares normalized SSA Mid-IR structure.
-2. **Bounded symbolic equivalence (`f2`):** uses the built-in CDCL bit-vector solver (or `z3`) to search for any input that produces different register or memory effects.
-3. **Differential execution & replay (`f3`, `f4`):** runs original and candidate code on concrete test vectors (shrinking counterexamples automatically) or compares deterministic TTD execution traces.
+1. **Symbol & structural parity (`f0`, `f1`):** confirms non-exempt functions are accounted for and compares normalized SSA Mid-IR structure.
+2. **Bounded symbolic equivalence (`f2`):** uses the built-in CDCL bit-vector solver (or `z3`) to search for an input producing divergent register or memory effects.
+3. **Differential execution & replay (`f3`, `f4`):** executes original and candidate functions on concrete vectors (shrinking counterexamples automatically) or compares deterministic TTD replay traces.
 4. **Relink layout checks (`f5`):** validates pinned address ranges and overlap constraints for binary patching.
 
 ```bash
-gndli verify ./prog.elf --rungs f0,f1,f2,f3 --func parse_hdr --candidate parse_hdr_patched --f3-input arg0=64
+gndli verify ./prog.elf --rungs f0,f1,f2,f3 \
+  --func parse_hdr --candidate parse_hdr_patched --f3-input arg0=64
 ```
+
+(`f0`–`f5` are permitted under `--no-decompile`; `--recomp` recompilation parity is rejected under `--no-decompile` and `--secure`.)
 
 ## Lean 4 Formal Proofs
 
@@ -59,7 +68,7 @@ Critical low-level invariants are proved in [formal/lean4/](https://github.com/d
 - **`Gondeli.Shadow`:** combined ASan + taint shadow-byte encoding invariants and Kleene logic propagation laws (`x ^ x = 0`, `x & 0 = 0` clearing taint cleanly).
 - **`Gondeli.TypeStore`:** deterministic type-ID bijection and collision-free three-way type-table merging.
 
-To prevent the Rust implementation from drifting away from the Lean proofs, `formal/verify_lean.py` checks BLAKE3 digests of the corresponding Rust functions and `cargo test -p gndli-core --test lean_diff` replays 3,495 Lean-generated test vectors directly against the Rust code:
+To keep the Rust code aligned with the Lean proofs, `formal/verify_lean.py` verifies BLAKE3 digests of the corresponding Rust functions and `cargo test -p gndli-core --test lean_diff` replays 3,495 Lean-generated test vectors directly against the Rust implementation:
 
 ```bash
 python3 formal/verify_lean.py
