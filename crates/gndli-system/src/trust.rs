@@ -323,6 +323,10 @@ pub struct FirewallRule {
     /// When `true`, the rule cannot be modified or removed via `upsert_rule`/`remove_rule`.
     #[serde(default)]
     pub locked: bool,
+    /// When `true`, match only [`InitiatorId::Dma`] transactions (rejecting CPU transactions
+    /// even if a synthetic `BusTxn::cpu` carries an explicit `stream_id`).
+    #[serde(default)]
+    pub dma_only: bool,
 }
 
 impl Default for FirewallRule {
@@ -341,6 +345,7 @@ impl Default for FirewallRule {
             allowed_stream_ids: None,
             rule_id: 0,
             locked: false,
+            dma_only: false,
         }
     }
 }
@@ -430,8 +435,16 @@ pub struct FirewallAuditRecord {
     pub reason: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexedRule {
+    start: u64,
+    end: u64,
+    max_end: u64,
+    idx: usize,
+}
+
 /// Deterministic SoC bus firewall supporting default-deny, default-allow, explicit-deny,
-/// and bounded audit logging.
+/// `O(log R + k)` augmented-interval overlap lookup, and bounded audit logging.
 ///
 /// Evaluation rule:
 /// 1. Any overlapping `Deny` rule whose state/initiator/perms match rejects immediately.
@@ -440,7 +453,7 @@ pub struct FirewallAuditRecord {
 ///    Secure-only peripheral under `DefaultAllow`), a non-matching caller is denied so
 ///    partial-overlap straddling cannot bypass a rule.
 /// 4. Otherwise, fall back to [`FirewallPolicy`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BusFirewall {
     policy: FirewallPolicy,
     rules: Vec<FirewallRule>,
@@ -448,7 +461,24 @@ pub struct BusFirewall {
     max_audit_entries: usize,
     log_allows: bool,
     next_seq: u64,
+    #[serde(skip)]
+    interval_index: Vec<IndexedRule>,
+    #[serde(skip)]
+    index_valid: bool,
 }
+
+impl PartialEq for BusFirewall {
+    fn eq(&self, other: &Self) -> bool {
+        self.policy == other.policy
+            && self.rules == other.rules
+            && self.audit_log == other.audit_log
+            && self.max_audit_entries == other.max_audit_entries
+            && self.log_allows == other.log_allows
+            && self.next_seq == other.next_seq
+    }
+}
+
+impl Eq for BusFirewall {}
 
 impl Default for BusFirewall {
     fn default() -> Self {
@@ -467,7 +497,35 @@ impl BusFirewall {
             max_audit_entries: DEFAULT_MAX_AUDIT_ENTRIES,
             log_allows: false,
             next_seq: 0,
+            interval_index: Vec::new(),
+            index_valid: true,
         }
+    }
+
+    fn rebuild_interval_index(&mut self) {
+        self.interval_index.clear();
+        self.interval_index.reserve(self.rules.len());
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if rule.size == 0 {
+                continue;
+            }
+            if let Some(end) = rule.start.checked_add(rule.size) {
+                self.interval_index.push(IndexedRule {
+                    start: rule.start,
+                    end,
+                    max_end: end,
+                    idx,
+                });
+            }
+        }
+        self.interval_index
+            .sort_unstable_by_key(|entry| (entry.start, entry.idx));
+        let mut running_max = 0u64;
+        for entry in &mut self.interval_index {
+            running_max = running_max.max(entry.end);
+            entry.max_end = running_max;
+        }
+        self.index_valid = true;
     }
 
     /// Return the default policy.
@@ -492,6 +550,7 @@ impl BusFirewall {
     /// Append a [`FirewallRule`].
     pub fn add_rule(&mut self, rule: FirewallRule) {
         self.rules.push(rule);
+        self.rebuild_interval_index();
     }
 
     /// Insert or update a [`FirewallRule`].
@@ -515,6 +574,7 @@ impl BusFirewall {
         } else {
             self.rules.push(rule);
         }
+        self.rebuild_interval_index();
         Ok(())
     }
 
@@ -535,6 +595,7 @@ impl BusFirewall {
             ));
         }
         let _removed = self.rules.remove(idx);
+        self.rebuild_interval_index();
         Ok(true)
     }
 
@@ -550,12 +611,14 @@ impl BusFirewall {
         } else {
             self.rules.push(rule);
         }
+        self.rebuild_interval_index();
     }
 
     /// Remove a rule by non-zero `rule_id` during hardware peripheral reset (ignores `locked`).
     pub(crate) fn force_remove_rule(&mut self, rule_id: u32) {
         if rule_id != 0 {
             self.rules.retain(|r| r.rule_id != rule_id);
+            self.rebuild_interval_index();
         }
     }
 
@@ -610,6 +673,8 @@ impl BusFirewall {
         self.rules.clear();
         self.audit_log.clear();
         self.next_seq = 0;
+        self.interval_index.clear();
+        self.index_valid = true;
     }
 
     /// Serialize complete firewall state using canonical `postcard` encoding.
@@ -630,6 +695,7 @@ impl BusFirewall {
         while decoded.audit_log.len() > decoded.max_audit_entries {
             let _evicted = decoded.audit_log.pop_front();
         }
+        decoded.rebuild_interval_index();
         *self = decoded;
         Ok(())
     }
@@ -639,12 +705,22 @@ impl BusFirewall {
     /// Returns `Ok(Some(idx))` when matched by `self.rules()[idx]`, `Ok(None)` on
     /// default-allow fallback, or `Err(FirewallDeny)` on rejection.
     pub fn check_ro(&self, txn: &BusTxn) -> Result<Option<usize>, FirewallDeny> {
-        if txn.size == 0 || txn.addr.checked_add(u64::from(txn.size)).is_none() {
+        let Some(txn_end) = txn.addr.checked_add(u64::from(txn.size)) else {
             return Err(FirewallDeny {
                 rule_index: None,
                 rule_name: None,
                 reason: format!("invalid or overflowing range {:#x}+{}", txn.addr, txn.size),
             });
+        };
+        if txn.size == 0 {
+            return Err(FirewallDeny {
+                rule_index: None,
+                rule_name: None,
+                reason: format!("invalid or overflowing range {:#x}+{}", txn.addr, txn.size),
+            });
+        }
+        if self.index_valid {
+            return self.check_ro_indexed(txn, txn_end);
         }
         // Explicit deny takes strict precedence on any overlap.
         for (idx, rule) in self.rules.iter().enumerate() {
@@ -675,6 +751,82 @@ impl BusFirewall {
             }
         }
         if let Some((idx, rule)) = overlapped_allow {
+            return Err(FirewallDeny {
+                rule_index: Some(idx),
+                rule_name: Some(rule.name.clone()),
+                reason: format!(
+                    "access to protected region `{}` rejected for {} ({})",
+                    rule.name, txn.initiator, txn.security
+                ),
+            });
+        }
+        match self.policy {
+            FirewallPolicy::DefaultAllow => Ok(None),
+            FirewallPolicy::DefaultDeny => Err(FirewallDeny {
+                rule_index: None,
+                rule_name: None,
+                reason: format!(
+                    "default-deny at {:#x}+{} for {} ({})",
+                    txn.addr, txn.size, txn.initiator, txn.security
+                ),
+            }),
+        }
+    }
+
+    fn check_ro_indexed(&self, txn: &BusTxn, txn_end: u64) -> Result<Option<usize>, FirewallDeny> {
+        let upper = self
+            .interval_index
+            .partition_point(|entry| entry.start < txn_end);
+        let mut best_deny: Option<usize> = None;
+        let mut best_allow: Option<usize> = None;
+        let mut best_overlap: Option<usize> = None;
+        let mut pos = upper;
+        while pos > 0 && self.interval_index[pos - 1].max_end > txn.addr {
+            pos -= 1;
+            let entry = self.interval_index[pos];
+            if entry.end <= txn.addr {
+                continue;
+            }
+            let idx = entry.idx;
+            let rule = &self.rules[idx];
+            if !rule.overlaps(txn.addr, txn.size) {
+                continue;
+            }
+            match rule.action {
+                FirewallAction::Deny => {
+                    if best_deny.is_none_or(|cur| idx < cur)
+                        && matches_principal(rule, txn)
+                        && rule.perms.allows(txn.kind)
+                    {
+                        best_deny = Some(idx);
+                    }
+                }
+                FirewallAction::Allow => {
+                    if best_allow.is_none_or(|cur| idx < cur)
+                        && rule.covers(txn.addr, txn.size)
+                        && matches_principal(rule, txn)
+                        && rule.perms.allows(txn.kind)
+                    {
+                        best_allow = Some(idx);
+                    } else if best_overlap.is_none_or(|cur| idx < cur) {
+                        best_overlap = Some(idx);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = best_deny {
+            let rule = &self.rules[idx];
+            return Err(FirewallDeny {
+                rule_index: Some(idx),
+                rule_name: Some(rule.name.clone()),
+                reason: format!("denied by rule `{}`", rule.name),
+            });
+        }
+        if let Some(idx) = best_allow {
+            return Ok(Some(idx));
+        }
+        if let Some(idx) = best_overlap {
+            let rule = &self.rules[idx];
             return Err(FirewallDeny {
                 rule_index: Some(idx),
                 rule_name: Some(rule.name.clone()),
@@ -855,5 +1007,6 @@ fn matches_principal(rule: &FirewallRule, txn: &BusTxn) -> bool {
         }
         _ => true,
     };
-    state_ok && init_ok && priv_ok && vmid_ok && stream_ok
+    let dma_ok = !rule.dma_only || matches!(txn.initiator, InitiatorId::Dma { .. });
+    state_ok && init_ok && priv_ok && vmid_ok && stream_ok && dma_ok
 }

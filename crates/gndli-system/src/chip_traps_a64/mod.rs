@@ -16,7 +16,17 @@ use crate::a64_abort_iss::{
 };
 use crate::a64_sys_dec::is_a64_fp_or_simd_word;
 use crate::chip::Chip;
-use crate::mmu::{ChipTranslator, ExceptionFrame, ExceptionLevel};
+use crate::mmu::{ChipTranslator, ExceptionFrame, ExceptionLevel, GuardedLevel};
+
+/// Unallocated AArch64 opcode encoding for guarded-mode entry (`genter`).
+pub const A64_INSN_GENTER: u32 = 0x0020_1fe0;
+/// Unallocated AArch64 opcode encoding for guarded-mode exit (`gexit`).
+pub const A64_INSN_GEXIT: u32 = 0x0020_1fe1;
+
+struct GuardedEntryTarget {
+    level: GuardedLevel,
+    entry_pc: u64,
+}
 
 /// Cached `(offset, size)` for a single frequently polled architectural register.
 #[derive(Clone, Copy, Debug, Default)]
@@ -244,6 +254,10 @@ impl Chip {
     /// Deliver a synchronous exception to AArch64 `EL1` (or `EL2` when taken from `EL2`, or from
     /// `EL0` with `HCR_EL2.TGE == 1`) via `VBAR_ELx` when `auto_sync_paging` is enabled and
     /// `VBAR_ELx != 0`.
+    ///
+    /// For `EC == 0x00` (unallocated/unknown instruction), intercepts [`A64_INSN_GENTER`] and
+    /// [`A64_INSN_GEXIT`] when an enabled [`crate::Aarch64GuardedExt`] is attached (rejecting
+    /// `EL0` and invalid transitions so they fall through to `UND` / `DecodeError`).
     pub(crate) fn try_deliver_a64_sync(
         &mut self,
         ec: u8,
@@ -251,7 +265,13 @@ impl Chip {
         elr: u64,
         far: Option<u64>,
     ) -> bool {
-        if !self.auto_sync_paging || self.emu.isa_info().arch != ArchId::Aarch64 {
+        if self.emu.isa_info().arch != ArchId::Aarch64 {
+            return false;
+        }
+        if ec == 0x00 && self.try_handle_a64_guarded_insn(elr) {
+            return true;
+        }
+        if !self.auto_sync_paging {
             return false;
         }
         let from_el = self
@@ -266,6 +286,72 @@ impl Chip {
             ExceptionLevel::El3 => return false,
         };
         self.try_deliver_a64_sync_to(from_el, target_el, ec, iss, elr, far)
+    }
+
+    fn try_handle_a64_guarded_insn(&mut self, pc: u64) -> bool {
+        let enabled = self
+            .guarded_ext
+            .as_ref()
+            .is_some_and(crate::Aarch64GuardedExt::is_enabled);
+        if !enabled {
+            return false;
+        }
+        let priv_lvl = self.priv_level();
+        if priv_lvl == 0 {
+            return false;
+        }
+        let space = self.default_space();
+        let mut raw = [0u8; 4];
+        if self
+            .emu
+            .mmu_mut()
+            .read_bytes(Address::new(space, pc), &mut raw)
+            .is_err()
+        {
+            return false;
+        }
+        match u32::from_le_bytes(raw) {
+            A64_INSN_GENTER => {
+                let from_el = match priv_lvl {
+                    1 => ExceptionLevel::El1,
+                    2 => ExceptionLevel::El2,
+                    _ => ExceptionLevel::El3,
+                };
+                let spsr = self.pack_a64_spsr(from_el);
+                let return_pc = pc.wrapping_add(4);
+                let Some(ext) = self.guarded_ext.as_mut() else {
+                    return false;
+                };
+                let entry = if from_el == ExceptionLevel::El2 || ext.vbar_gl2 != 0 {
+                    GuardedEntryTarget {
+                        level: GuardedLevel::Gl2,
+                        entry_pc: ext.vbar_gl2,
+                    }
+                } else {
+                    GuardedEntryTarget {
+                        level: GuardedLevel::Gl1,
+                        entry_pc: ext.vbar_gl1,
+                    }
+                };
+                if entry.entry_pc == 0 || ext.enter_guarded(entry.level, return_pc, spsr).is_err() {
+                    return false;
+                }
+                self.emu.set_pc(Address::new(space, entry.entry_pc));
+                true
+            }
+            A64_INSN_GEXIT => {
+                let Some(ext) = self.guarded_ext.as_mut() else {
+                    return false;
+                };
+                let Ok(frame) = ext.exit_guarded(GuardedLevel::None) else {
+                    return false;
+                };
+                self.unpack_a64_pstate(frame.spsr);
+                self.emu.set_pc(Address::new(space, frame.pc));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn try_deliver_a64_sync_to(

@@ -686,6 +686,7 @@ impl FirewallSlot {
             allowed_stream_ids: None,
             rule_id,
             locked: self.is_locked(),
+            dma_only: false,
         }
     }
 }

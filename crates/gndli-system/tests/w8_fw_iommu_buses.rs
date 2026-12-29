@@ -199,6 +199,7 @@ fn firewall_privilege_vmid_stream_lock_and_audit() {
         allowed_stream_ids: Some(sids),
         rule_id: 42,
         locked: false,
+        dma_only: false,
     };
     fw.upsert_rule(rule.clone()).unwrap();
 

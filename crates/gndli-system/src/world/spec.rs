@@ -371,6 +371,7 @@ impl From<FirewallRuleSpec> for FirewallRule {
             allowed_stream_ids: s.allowed_stream_ids,
             rule_id: s.rule_id,
             locked: s.locked,
+            dma_only: false,
         }
     }
 }

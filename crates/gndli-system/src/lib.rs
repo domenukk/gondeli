@@ -28,6 +28,7 @@ pub mod chip_ttd;
 pub mod error;
 pub mod fidelity;
 pub mod firewall_ip;
+pub mod firewall_loaders;
 pub mod fuzz;
 pub mod gdb;
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,12 +101,19 @@ pub use bus::{
     checked_end,
 };
 pub use chip_snap::FastCoreSnapshot;
+pub use chip_traps_a64::{A64_INSN_GENTER, A64_INSN_GEXIT};
 pub use chip_ttd::ChipReplayBridge;
 pub use error::{SysError, SysExit};
 pub use fidelity::{FidelityHit, FidelityRecorder, FidelityReport, StubOverride};
 pub use firewall_ip::{
     FirewalledPhysMem, GptGpi, IommuPhysMem, RegionFirewallPeriph, RegisterFirewallPeriph, RmeGpt,
     VirtioDmaConfig,
+};
+pub use firewall_loaders::{
+    FirewallLoaderError, MAX_POLICY_ELF_BYTES, MAX_POLICY_FDT_BYTES, MAX_POLICY_FDT_DEPTH,
+    MAX_POLICY_FDT_TOKENS, MAX_POLICY_LOADER_RULES, load_elf64_ac_config_into,
+    load_fdt_firewall_into, load_rules_into_firewall, parse_elf64_ac_config_rules,
+    parse_fdt_firewall_rules,
 };
 pub use fuzz::{
     CmpLogEntry, CmpLogTable, DEFAULT_CMPLOG_CAPACITY, DEFAULT_COVERAGE_MAP_SIZE, EdgeCoverageMap,
