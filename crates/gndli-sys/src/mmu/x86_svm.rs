@@ -13,7 +13,7 @@ use gndli_sleigh::ExecutionFidelity;
 use serde::{Deserialize, Serialize};
 
 use crate::mmu::two_stage::{Stage2FaultPhase, TwoStageFault, TwoStageTranslator};
-use crate::mmu::x86_paging::{CR0_PG, CR0_WP, CR4_PAE, EFER_LME, EFER_NXE, X86Paging};
+use crate::mmu::x86_paging::{CR0_PG, CR0_WP, CR4_PAE, CR4_PCIDE, EFER_LME, EFER_NXE, X86Paging};
 use crate::mmu::{
     AddressTranslator, PhysMem, TranslateRequest, TranslationFault, TranslationFaultKind,
     TranslationResult,
@@ -123,6 +123,10 @@ pub const NPF_ERR_S1_WALK: u64 = 1 << 33;
 const TLB_CTRL_FLUSH_ALL: u8 = 0x01;
 /// `VMCB` `tlb_control` value: flush this guest ASID's TLB entries on `VMRUN`.
 const TLB_CTRL_FLUSH_ASID: u8 = 0x03;
+/// `VMCB` `tlb_control` value: flush this guest ASID's non-global TLB entries (AMD APM §15.16).
+const TLB_CTRL_FLUSH_ASID_NONGLOBAL: u8 = 0x07;
+/// `CR3` bit 63 (`PCIDE` no-flush hint), cleared when `VMRUN` explicitly requests a flush.
+const CR3_NO_FLUSH_BIT: u64 = 1 << 63;
 
 const PAGE_OFFSET_MASK: u64 = AlignedVpn::PAGE_SIZE - 1;
 const PAGE_BASE_MASK: u64 = AlignedVpn::PAGE_MASK;
@@ -752,6 +756,7 @@ pub struct SvmNestedMmu {
     pub update_ad_bits: bool,
     last_guest_asid: u32,
     last_n_cr3: u64,
+    last_np_enable: bool,
     last_vmexit: Option<VmExitInfo>,
     last_fault: Option<TwoStageFault>,
 }
@@ -785,6 +790,7 @@ impl SvmNestedMmu {
             update_ad_bits: true,
             last_guest_asid: 0,
             last_n_cr3: 0,
+            last_np_enable: false,
             last_vmexit: None,
             last_fault: None,
         }
@@ -802,20 +808,34 @@ impl SvmNestedMmu {
             return Err(exit);
         }
 
-        let flush_requested = matches!(
+        let np_enabled = self.vmcb.nested_paging_enabled();
+        let flush_nonglobal = self.vmcb.control.tlb_control == TLB_CTRL_FLUSH_ASID_NONGLOBAL;
+        let flush_all = matches!(
             self.vmcb.control.tlb_control,
             TLB_CTRL_FLUSH_ALL | TLB_CTRL_FLUSH_ASID
         ) || self.vmcb.control.guest_asid != self.last_guest_asid
-            || self.vmcb.control.n_cr3 != self.last_n_cr3;
+            || self.vmcb.control.n_cr3 != self.last_n_cr3
+            || np_enabled != self.last_np_enable;
 
         self.inner.stage1.cr0 = self.vmcb.save.cr0;
         self.inner.stage1.cr4 = self.vmcb.save.cr4;
         self.inner.stage1.efer = self.vmcb.save.efer;
         self.inner.stage1.rflags_ac = (self.vmcb.save.rflags & RFLAGS_AC) != 0;
         self.inner.stage1.update_ad_bits = self.update_ad_bits;
-        self.inner
-            .stage1
-            .reload_cr3(self.vmcb.save.cr3, flush_requested);
+        let guest_cr3 = if flush_nonglobal {
+            self.vmcb.save.cr3 & !CR3_NO_FLUSH_BIT
+        } else {
+            self.vmcb.save.cr3
+        };
+        if flush_nonglobal && !flush_all {
+            // Temporarily mask CR4.PCIDE so `reload_cr3` drops non-global entries across all
+            // guest PCIDs for this ASID while still preserving global entries when CR4.PGE=1.
+            self.inner.stage1.cr4 &= !CR4_PCIDE;
+            self.inner.stage1.reload_cr3(guest_cr3, false);
+            self.inner.stage1.cr4 = self.vmcb.save.cr4;
+        } else {
+            self.inner.stage1.reload_cr3(guest_cr3, flush_all);
+        }
 
         // AMD APM §15.25.5: NPT uses 4-level paging with user-level permission checks.
         self.inner.stage2.cr0 = CR0_PG | CR0_WP;
@@ -824,16 +844,16 @@ impl SvmNestedMmu {
         self.inner.stage2.update_ad_bits = self.update_ad_bits;
         self.inner
             .stage2
-            .reload_cr3(self.vmcb.control.n_cr3, flush_requested);
+            .reload_cr3(self.vmcb.control.n_cr3, flush_all || flush_nonglobal);
 
         self.inner
             .set_stage1_enabled((self.vmcb.save.cr0 & CR0_PG) != 0);
-        self.inner
-            .set_stage2_enabled(self.vmcb.nested_paging_enabled());
+        self.inner.set_stage2_enabled(np_enabled);
         self.inner.stage2_priv_level = NPT_PRIV_LEVEL_USER;
 
         self.last_guest_asid = self.vmcb.control.guest_asid;
         self.last_n_cr3 = self.vmcb.control.n_cr3;
+        self.last_np_enable = np_enabled;
         self.in_guest = true;
         Ok(())
     }
@@ -937,7 +957,15 @@ const fn encode_npf_error_code(kind: AccessKind, err: &TwoStageFault) -> u64 {
         code |= NPF_ERR_RESERVED;
     }
     match err.s2_phase {
-        Some(Stage2FaultPhase::Stage1Walk) => code |= NPF_ERR_S1_WALK,
+        Some(Stage2FaultPhase::Stage1Walk) => {
+            code |= NPF_ERR_S1_WALK;
+            if matches!(
+                err.s2_walk_access,
+                Some(AccessKind::Write | AccessKind::DmaWrite)
+            ) {
+                code |= NPF_ERR_WRITE;
+            }
+        }
         Some(Stage2FaultPhase::Leaf) | None => {
             code |= NPF_ERR_FINAL_GPA;
             if kind.is_write() {

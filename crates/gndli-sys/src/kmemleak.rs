@@ -834,6 +834,11 @@ impl Chip {
     /// active mode is switched, preserving sibling banks and [`SoftMmu::data_tlb_epoch`]. On
     /// [`DomainSwitchOutcome::Installed`], [`Self::flush_all_tlbs`] runs fail-closed before
     /// activating the newly assigned or evicted bank.
+    ///
+    /// Callers that invoke [`Self::flush_all_tlbs`] directly must also call
+    /// [`DomainSlotTable::flush_all`] (or [`Self::invalidate_domain_vmid`]) to keep residency
+    /// metadata synchronized; [`crate::Machine::reset`], [`crate::Machine::restore`], and
+    /// [`crate::Machine::invalidate_chip_domain_vmid`] already do so automatically.
     pub fn switch_domain_slot(
         &mut self,
         slots: &mut DomainSlotTable,

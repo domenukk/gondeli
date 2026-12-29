@@ -69,6 +69,8 @@ pub struct TwoStageFault {
     pub ipa: Option<u64>,
     /// Stage-2 fault phase when `fault.stage == 2` (`None` for Stage-1 faults).
     pub s2_phase: Option<Stage2FaultPhase>,
+    /// Stage-2 descriptor access kind when `s2_phase == Some(Stage2FaultPhase::Stage1Walk)`.
+    pub s2_walk_access: Option<AccessKind>,
     /// Original guest virtual address requested by the caller.
     pub gva: u64,
 }
@@ -82,19 +84,32 @@ impl TwoStageFault {
             fault,
             ipa: None,
             s2_phase: None,
+            s2_walk_access: None,
             gva,
         }
     }
 
-    /// Construct a Stage-2 [`TwoStageFault`] triggered while walking a Stage-1 descriptor.
+    /// Construct a Stage-2 [`TwoStageFault`] triggered while reading a Stage-1 descriptor.
     #[must_use]
     pub fn stage2_walk(gva: u64, ipa: u64, inner: TranslationFault) -> Self {
+        Self::stage2_walk_with_access(gva, ipa, AccessKind::Read, inner)
+    }
+
+    /// Construct a Stage-2 [`TwoStageFault`] triggered during a Stage-1 descriptor access with
+    /// explicit [`AccessKind`] (e.g. [`AccessKind::Write`] for hardware `A`/`D` updates).
+    #[must_use]
+    pub fn stage2_walk_with_access(
+        gva: u64,
+        ipa: u64,
+        access: AccessKind,
+        inner: TranslationFault,
+    ) -> Self {
         let fault = TranslationFault::s2(
             ipa,
             inner.kind,
             inner.level,
             format!(
-                "stage-2 walk (S1PTW) at IPA {ipa:#x} (GVA {gva:#x}): {}",
+                "stage-2 walk (S1PTW, {access:?}) at IPA {ipa:#x} (GVA {gva:#x}): {}",
                 inner.detail
             ),
         );
@@ -102,6 +117,7 @@ impl TwoStageFault {
             fault,
             ipa: Some(ipa),
             s2_phase: Some(Stage2FaultPhase::Stage1Walk),
+            s2_walk_access: Some(access),
             gva,
         }
     }
@@ -122,6 +138,7 @@ impl TwoStageFault {
             fault,
             ipa: Some(ipa),
             s2_phase: Some(Stage2FaultPhase::Leaf),
+            s2_walk_access: None,
             gva,
         }
     }
@@ -406,9 +423,10 @@ impl<S1: AddressTranslator, S2: AddressTranslator> TwoStageTranslator<S1, S2> {
                 Ok(res) => res,
                 Err(s1_fault) => {
                     if let Some(walk_fault) = walk_mem.take_fault() {
-                        return Err(TwoStageFault::stage2_walk(
+                        return Err(TwoStageFault::stage2_walk_with_access(
                             req.vaddr,
                             walk_fault.ipa,
+                            walk_fault.access,
                             walk_fault.fault,
                         ));
                     }

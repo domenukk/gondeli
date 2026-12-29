@@ -533,6 +533,10 @@ pub struct RiscvHExtMmu {
     last_htval: u64,
     /// Most recent two-stage fault recorded by [`Self::translate_detailed`].
     last_fault: Option<TwoStageFault>,
+    /// Last `hgatp.VMID` whose VS-stage (`RiscvSv`) TLB entries are resident in `inner.stage1`.
+    last_vmid: Option<u16>,
+    /// Last `hgatp.MODE` observed when syncing `inner.stage1` TLB residency.
+    last_hgatp_mode: Option<HgAtpMode>,
 }
 
 impl Default for RiscvHExtMmu {
@@ -545,13 +549,18 @@ impl RiscvHExtMmu {
     /// Construct a RISC-V H-extension MMU in virtualized mode (`V = 1`) with `vsatp` and `hgatp`.
     #[must_use]
     pub fn new(vsatp: u64, hgatp: u64) -> Self {
-        let inner = TwoStageTranslator::new(RiscvSv::new(vsatp), RiscvGStage::new(hgatp));
+        let gstage = RiscvGStage::new(hgatp);
+        let init_vmid = gstage.vmid();
+        let init_mode = gstage.mode();
+        let inner = TwoStageTranslator::new(RiscvSv::new(vsatp), gstage);
         Self {
             inner,
             hstatus: HSTATUS_VSXL_64 | HSTATUS_SPV | HSTATUS_SPVP,
             virtualized: true,
             last_htval: 0,
             last_fault: None,
+            last_vmid: Some(init_vmid),
+            last_hgatp_mode: init_mode,
         }
     }
 
@@ -584,9 +593,21 @@ impl RiscvHExtMmu {
         self.inner.stage2.hgatp
     }
 
-    /// Update `hgatp`.
-    pub const fn set_hgatp(&mut self, hgatp: u64) {
+    /// Update `hgatp`, flushing VS-stage (`RiscvSv`) TLB entries whenever `VMID` or `MODE`
+    /// changes so guest entries (including `G=1` globals) never alias across VMIDs.
+    pub fn set_hgatp(&mut self, hgatp: u64) {
         self.inner.stage2.hgatp = hgatp;
+        self.sync_vs_tlb_vmid();
+    }
+
+    fn sync_vs_tlb_vmid(&mut self) {
+        let cur_vmid = self.inner.stage2.vmid();
+        let cur_mode = self.inner.stage2.mode();
+        if self.last_vmid != Some(cur_vmid) || self.last_hgatp_mode != cur_mode {
+            self.inner.stage1.invalidate_all();
+            self.last_vmid = Some(cur_vmid);
+            self.last_hgatp_mode = cur_mode;
+        }
     }
 
     /// Return the active 14-bit `hgatp.VMID`.
@@ -628,11 +649,17 @@ impl RiscvHExtMmu {
         }
     }
 
-    /// Apply an HS-mode `SRET` return: if `hstatus.SPV == 1`, enters `V = 1` and returns the
-    /// guest privilege decoded from `hstatus.SPVP`; otherwise stays in `V = 0` and returns `None`.
+    /// Apply an HS-mode `SRET` return: if `hstatus.SPV == 1`, enters `V = 1`, clears
+    /// `hstatus.SPV` to `0` per RISC-V Privileged Spec H-ext §18.2.1, and returns the recorded
+    /// `hstatus.SPVP` value; otherwise stays in `V = 0` and returns `None`.
+    ///
+    /// Note: architecturally `sstatus.SPP` selects the returned privilege mode while
+    /// `hstatus.SPVP` governs `HLV`/`HSV` instructions; callers tracking `sstatus` externally
+    /// should obtain the target privilege mode from `sstatus.SPP`.
     pub const fn sret_from_hs(&mut self) -> Option<RiscvPriv> {
         if self.hstatus_spv() {
             self.virtualized = true;
+            self.set_hstatus_spv(false);
             Some(self.hstatus_spvp())
         } else {
             self.virtualized = false;
@@ -676,9 +703,21 @@ impl RiscvHExtMmu {
         self.inner.stage1.sfence_vma(va, asid);
     }
 
-    /// Execute `HFENCE.GVMA` (invalidating G-stage TLB entries).
+    /// Execute `HFENCE.GVMA` (invalidating G-stage TLB entries, and flushing the untagged
+    /// VS-stage `RiscvSv` TLB whenever `vmid` is `None` or matches the active/resident `VMID`
+    /// so remapped or unmapped VS-stage page-table pages cannot remain cached).
     pub fn hfence_gvma(&mut self, gpa: Option<u64>, vmid: Option<u16>) {
         self.inner.stage2.hfence_gvma(gpa, vmid);
+        let matches_active = match vmid {
+            None => true,
+            Some(raw_id) => {
+                let target = raw_id & (HGATP_VMID_MASK as u16);
+                Some(target) == self.last_vmid || target == self.vmid()
+            }
+        };
+        if matches_active {
+            self.inner.stage1.invalidate_all();
+        }
     }
 
     /// Return the most recent `htval` (`faulting_gpa >> 2`) latched on a G-stage fault.
@@ -706,6 +745,8 @@ impl RiscvHExtMmu {
             self.last_fault = None;
             return self.inner.translate_detailed(req, mem);
         }
+
+        self.sync_vs_tlb_vmid();
 
         let vs_mode = self.inner.stage1.mode().ok_or_else(|| {
             TwoStageFault::stage1(

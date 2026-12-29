@@ -4,7 +4,8 @@
 use gndli_core::AlignedVpn;
 use gndli_sys::mmu::PhysMem;
 use gndli_sys::mmu::x86_paging::{
-    CR0_PG, CR4_PAE, EFER_LME, EFER_NXE, PTE_A, PTE_D, PTE_NX, PTE_P, PTE_PS, PTE_U, PTE_W,
+    CR0_PG, CR4_PAE, CR4_PCIDE, CR4_PGE, EFER_LME, EFER_NXE, PTE_A, PTE_D, PTE_G, PTE_NX, PTE_P,
+    PTE_PS, PTE_U, PTE_W,
 };
 use gndli_sys::mmu::{
     AddressTranslator, EFER_SVME, HSTATUS_GVA, HSTATUS_SPV, HSTATUS_SPVP, HgAtpMode,
@@ -433,6 +434,7 @@ fn riscv_hext_sv39_sv39x4_walk_alignment_vmid_hstatus_and_faults() {
     assert_eq!(bypass.paddr, GVA);
     assert_eq!(mmu.sret_from_hs(), Some(RiscvPriv::User));
     assert!(mmu.virtualized);
+    assert!(!mmu.hstatus_spv());
 
     let m_req = TranslateRequest {
         vaddr: GVA,
@@ -791,4 +793,257 @@ fn x86_svm_vmcb_roundtrip_vmrun_intercepts_and_npt_vmexit() {
     assert_eq!(npf_walk.info2, G_PT + ((GVA >> 12) & 0x1ff) * PTE_BYTES);
     assert_eq!(npf_walk.info1 & NPF_ERR_S1_WALK, NPF_ERR_S1_WALK);
     assert_eq!(npf_walk.info1 & NPF_ERR_PRESENT, 0);
+}
+
+#[test]
+fn riscv_hext_vmid_switch_and_hfence_gvma_isolate_vs_stage_tlb() {
+    let mut mem = SparsePhysMem::new();
+
+    const G_ROOT_A: u64 = 0x0010_0000;
+    const G_ROOT_B: u64 = 0x0011_0000;
+    const G_L1_A: u64 = 0x0012_0000;
+    const G_L0_A: u64 = 0x0012_1000;
+    const G_L1_B: u64 = 0x0012_2000;
+    const G_L0_B: u64 = 0x0012_3000;
+
+    const VS_ROOT_A_GPA: u64 = 0x0001_0000;
+    const VS_L1_A_GPA: u64 = 0x0001_1000;
+    const VS_L0_A_GPA: u64 = 0x0001_2000;
+    const VS_ROOT_A_HPA: u64 = 0x0020_0000;
+    const VS_L1_A_HPA: u64 = 0x0020_1000;
+    const VS_L0_A_HPA: u64 = 0x0020_2000;
+
+    const VS_ROOT_B_GPA: u64 = 0x0002_0000;
+    const VS_L1_B_GPA: u64 = 0x0002_1000;
+    const VS_L0_B_GPA: u64 = 0x0002_2000;
+    const VS_ROOT_B_HPA: u64 = 0x0021_0000;
+    const VS_L1_B_HPA: u64 = 0x0021_1000;
+    const VS_L0_B_HPA: u64 = 0x0021_2000;
+    const VS_L0_B_NEW_HPA: u64 = 0x0021_3000;
+
+    const GVA: u64 = 0x0000_0000_0000_1000;
+    const GPA_A: u64 = 0x0000_0000_0000_2000;
+    const GPA_B: u64 = 0x0000_0000_0000_9000;
+    const HPA_A: u64 = 0x0000_0000_0030_2000;
+    const HPA_B: u64 = 0x0000_0000_0030_9000;
+    const HPA_B_NEW: u64 = 0x0000_0000_0030_a000;
+
+    let g_ro = RV_PTE_V | RV_PTE_R | RV_PTE_U | RV_PTE_A;
+    let vs_r = RV_PTE_V | RV_PTE_R | RV_PTE_A;
+
+    // Guest A maps GVA -> GPA_A (with ASID=0, and also tests G=1 global below).
+    mem.set_u64_le(VS_ROOT_A_HPA, rv_pte(VS_L1_A_GPA, RV_PTE_V));
+    mem.set_u64_le(VS_L1_A_HPA, rv_pte(VS_L0_A_GPA, RV_PTE_V));
+    mem.set_u64_le(VS_L0_A_HPA + PTE_BYTES, rv_pte(GPA_A, vs_r));
+    for (gpa, hpa) in [
+        (VS_ROOT_A_GPA, VS_ROOT_A_HPA),
+        (VS_L1_A_GPA, VS_L1_A_HPA),
+        (VS_L0_A_GPA, VS_L0_A_HPA),
+        (GPA_A, HPA_A),
+    ] {
+        map_rv_gstage_sv39x4_4k(&mut mem, G_ROOT_A, G_L1_A, G_L0_A, gpa, hpa, g_ro);
+    }
+
+    // Guest B maps BOTH GPA_A -> HPA_A (so a stale VS-stage entry would silently hit HPA_A!)
+    // and GPA_B -> HPA_B; its VS-stage maps GVA -> GPA_B.
+    mem.set_u64_le(VS_ROOT_B_HPA, rv_pte(VS_L1_B_GPA, RV_PTE_V));
+    mem.set_u64_le(VS_L1_B_HPA, rv_pte(VS_L0_B_GPA, RV_PTE_V));
+    mem.set_u64_le(VS_L0_B_HPA + PTE_BYTES, rv_pte(GPA_B, vs_r));
+    for (gpa, hpa) in [
+        (VS_ROOT_B_GPA, VS_ROOT_B_HPA),
+        (VS_L1_B_GPA, VS_L1_B_HPA),
+        (VS_L0_B_GPA, VS_L0_B_HPA),
+        (GPA_A, HPA_A),
+        (GPA_B, HPA_B),
+    ] {
+        map_rv_gstage_sv39x4_4k(&mut mem, G_ROOT_B, G_L1_B, G_L0_B, gpa, hpa, g_ro);
+    }
+
+    let vs_a = RiscvHExtMmu::encode_vsatp(SvMode::Sv39, 0, VS_ROOT_A_GPA >> PAGE_SHIFT);
+    let vs_b = RiscvHExtMmu::encode_vsatp(SvMode::Sv39, 0, VS_ROOT_B_GPA >> PAGE_SHIFT);
+    let hg_a = RiscvHExtMmu::encode_hgatp(HgAtpMode::Sv39x4, 1, G_ROOT_A >> PAGE_SHIFT);
+    let hg_b = RiscvHExtMmu::encode_hgatp(HgAtpMode::Sv39x4, 2, G_ROOT_B >> PAGE_SHIFT);
+    let mut mmu = RiscvHExtMmu::new(vs_a, hg_a);
+    let req = TranslateRequest {
+        vaddr: GVA,
+        kind: AccessKind::Read,
+        priv_level: PRIV_SUPERVISOR,
+        security: SecurityState::NonSecure,
+    };
+
+    assert_eq!(mmu.translate(req, &mut mem).expect("guest A").paddr, HPA_A);
+
+    // 1. Switching VMID (same ASID=0) via set_hgatp must not return Guest A's cached GPA_A.
+    mmu.set_hgatp(hg_b);
+    mmu.set_vsatp(vs_b);
+    assert_eq!(mmu.translate(req, &mut mem).expect("guest B").paddr, HPA_B);
+
+    // 2. Switching via direct field write with G=1 global entry & distinct ASIDs still isolates.
+    mem.set_u64_le(VS_L0_A_HPA + PTE_BYTES, rv_pte(GPA_A, vs_r | RV_PTE_G));
+    mmu.inner.stage2.hgatp = hg_a;
+    mmu.set_vsatp(RiscvHExtMmu::encode_vsatp(
+        SvMode::Sv39,
+        1,
+        VS_ROOT_A_GPA >> PAGE_SHIFT,
+    ));
+    assert_eq!(
+        mmu.translate(req, &mut mem).expect("guest A global").paddr,
+        HPA_A
+    );
+    mmu.inner.stage2.hgatp = hg_b;
+    mmu.set_vsatp(RiscvHExtMmu::encode_vsatp(
+        SvMode::Sv39,
+        2,
+        VS_ROOT_B_GPA >> PAGE_SHIFT,
+    ));
+    mem.set_u64_le(VS_L0_B_HPA + PTE_BYTES, 0);
+    let unmapped_err = mmu
+        .translate_detailed(req, &mut mem)
+        .expect_err("guest B must not inherit guest A G=1 entry");
+    assert_eq!(unmapped_err.fault.stage, 1);
+
+    // 3. HFENCE.GVMA flushes VS-stage TLB so remapping VS_L0_B_GPA in G-stage takes effect.
+    mem.set_u64_le(VS_L0_B_HPA + PTE_BYTES, rv_pte(GPA_B, vs_r));
+    assert_eq!(mmu.translate(req, &mut mem).expect("guest B").paddr, HPA_B);
+    mem.set_u64_le(VS_L0_B_NEW_HPA + PTE_BYTES, rv_pte(GPA_A, vs_r));
+    map_rv_gstage_sv39x4_4k(&mut mem, G_ROOT_B, G_L1_B, G_L0_B, GPA_A, HPA_B_NEW, g_ro);
+    map_rv_gstage_sv39x4_4k(
+        &mut mem,
+        G_ROOT_B,
+        G_L1_B,
+        G_L0_B,
+        VS_L0_B_GPA,
+        VS_L0_B_NEW_HPA,
+        g_ro,
+    );
+    mmu.hfence_gvma(None, Some(2));
+    assert_eq!(
+        mmu.translate(req, &mut mem)
+            .expect("guest B after hfence_gvma")
+            .paddr,
+        HPA_B_NEW
+    );
+}
+
+#[test]
+fn x86_svm_tlb_ctrl_nonglobal_np_toggle_and_s1_ad_write_npf() {
+    let mut mem = SparsePhysMem::new();
+
+    const G_PML4: u64 = 0x0001_0000;
+    const G_PDPT: u64 = 0x0001_1000;
+    const G_PD: u64 = 0x0001_2000;
+    const G_PT: u64 = 0x0001_3000;
+    const N_PML4: u64 = 0x0002_0000;
+    const N_PDPT: u64 = 0x0002_1000;
+    const N_PD: u64 = 0x0002_2000;
+    const N_PT: u64 = 0x0002_3000;
+
+    const GVA_GLOBAL: u64 = 0x0000_0000_0000_4000;
+    const GVA_LOCAL: u64 = 0x0000_0000_0000_5000;
+    const GPA_GLOBAL: u64 = 0x0000_0000_0003_0000;
+    const GPA_LOCAL: u64 = 0x0000_0000_0003_1000;
+    const HPA_GLOBAL: u64 = 0x0000_0000_0004_0000;
+    const HPA_LOCAL: u64 = 0x0000_0000_0004_1000;
+    const TLB_CTRL_FLUSH_ASID_NONGLOBAL: u8 = 0x07;
+    const CR3_NO_FLUSH: u64 = 1 << 63;
+
+    let g_tbls = X86Tables {
+        pml4: G_PML4,
+        pdpt: G_PDPT,
+        pd: G_PD,
+        pt: G_PT,
+    };
+    let n_tbls = X86Tables {
+        pml4: N_PML4,
+        pdpt: N_PDPT,
+        pd: N_PD,
+        pt: N_PT,
+    };
+    let g_flags = PTE_P | PTE_W | PTE_U | PTE_A | PTE_D;
+    map_x86_4k(&mut mem, g_tbls, GVA_GLOBAL, GPA_GLOBAL, g_flags | PTE_G);
+    map_x86_4k(&mut mem, g_tbls, GVA_LOCAL, GPA_LOCAL, g_flags);
+    for tbl in [G_PML4, G_PDPT, G_PD, G_PT] {
+        map_x86_4k(&mut mem, n_tbls, tbl, tbl, g_flags);
+    }
+    map_x86_4k(&mut mem, n_tbls, GPA_GLOBAL, HPA_GLOBAL, g_flags);
+    map_x86_4k(&mut mem, n_tbls, GPA_LOCAL, HPA_LOCAL, g_flags);
+
+    let mut vmcb = Vmcb::new();
+    vmcb.control.np_enable = VMCB_NP_ENABLE;
+    vmcb.control.n_cr3 = N_PML4;
+    vmcb.save.cr4 = CR4_PAE | CR4_PGE | CR4_PCIDE;
+    vmcb.save.cr3 = G_PML4 | 1;
+
+    let mut svm = SvmNestedMmu::new(vmcb);
+    svm.vmrun().expect("vmrun");
+
+    let req_g = TranslateRequest {
+        vaddr: GVA_GLOBAL,
+        kind: AccessKind::Read,
+        priv_level: PRIV_SUPERVISOR,
+        security: SecurityState::NonSecure,
+    };
+    let req_l = TranslateRequest {
+        vaddr: GVA_LOCAL,
+        kind: AccessKind::Read,
+        priv_level: PRIV_SUPERVISOR,
+        security: SecurityState::NonSecure,
+    };
+    assert_eq!(
+        svm.translate(req_g, &mut mem).expect("global").paddr,
+        HPA_GLOBAL
+    );
+    assert_eq!(
+        svm.translate(req_l, &mut mem).expect("local").paddr,
+        HPA_LOCAL
+    );
+
+    // Clear both guest PTEs and re-enter with TLB_CTRL_FLUSH_ASID_NONGLOBAL (0x07) plus a
+    // different PCID and CR3.no-flush bit: global stays cached, non-global is flushed.
+    mem.set_u64_le(G_PT + ((GVA_GLOBAL >> 12) & 0x1ff) * PTE_BYTES, 0);
+    mem.set_u64_le(G_PT + ((GVA_LOCAL >> 12) & 0x1ff) * PTE_BYTES, 0);
+    svm.vmcb.control.tlb_control = TLB_CTRL_FLUSH_ASID_NONGLOBAL;
+    svm.vmcb.save.cr3 = G_PML4 | 2 | CR3_NO_FLUSH;
+    svm.vmrun().expect("vmrun flush nonglobal");
+    // Return to PCID 1 with no-flush: its non-global entry was still evicted by 0x07 above.
+    svm.vmcb.control.tlb_control = 0;
+    svm.vmcb.save.cr3 = G_PML4 | 1 | CR3_NO_FLUSH;
+    svm.vmrun().expect("vmrun back to pcid 1");
+    assert_eq!(
+        svm.translate(req_g, &mut mem).expect("global kept").paddr,
+        HPA_GLOBAL
+    );
+    assert!(svm.translate(req_l, &mut mem).is_err());
+
+    // Toggling np_enable off flushes even global entries.
+    svm.vmcb.control.tlb_control = 0;
+    svm.vmcb.control.np_enable = 0;
+    svm.vmrun().expect("vmrun np off");
+    assert!(svm.translate(req_g, &mut mem).is_err());
+
+    // Stage-1 A/D update write against a read-only NPT page sets NPF_ERR_S1_WALK | NPF_ERR_WRITE.
+    map_x86_4k(
+        &mut mem,
+        g_tbls,
+        GVA_LOCAL,
+        GPA_LOCAL,
+        PTE_P | PTE_W | PTE_U,
+    );
+    map_x86_4k(&mut mem, n_tbls, G_PT, G_PT, PTE_P | PTE_U | PTE_A);
+    svm.vmcb.control.np_enable = VMCB_NP_ENABLE;
+    svm.vmcb.save.cr4 = CR4_PAE;
+    svm.vmcb.save.cr3 = G_PML4;
+    svm.update_ad_bits = true;
+    svm.vmrun().expect("vmrun ad write");
+    let ad_err = svm
+        .translate_detailed(req_l, &mut mem)
+        .expect_err("S1 A/D write fault on RO NPT page");
+    assert_eq!(ad_err.s2_phase, Some(Stage2FaultPhase::Stage1Walk));
+    assert_eq!(ad_err.s2_walk_access, Some(AccessKind::Write));
+    let npf = svm.last_vmexit().expect("NPF on S1 A/D write");
+    assert_eq!(npf.code, VMEXIT_NPF);
+    assert_eq!(
+        npf.info1,
+        NPF_ERR_USER | NPF_ERR_PRESENT | NPF_ERR_S1_WALK | NPF_ERR_WRITE
+    );
 }
