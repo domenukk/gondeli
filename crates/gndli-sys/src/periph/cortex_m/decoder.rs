@@ -143,7 +143,7 @@ impl CortexMSysDecoder {
             isa.unique_base.wrapping_add(UNIQ_PATCH_BASE_OFFSET)
         };
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gndli-cortex-m-sys-dec-v3\0");
+        hasher.update(b"gndli-cortex-m-sys-dec-v4\0");
         hasher.update(&[u8::from(fp_enabled), u8::from(check_stack_limit)]);
         hasher.update(&inner.spec_digest());
         let digest = *hasher.finalize().as_bytes();
@@ -646,6 +646,69 @@ impl CortexMSysDecoder {
         });
     }
 
+    fn emit_sat16(
+        &self,
+        ops: &mut Vec<PcodeInst>,
+        rn_vn: Varnode,
+        rd_vn: Varnode,
+        sat_imm: u32,
+        is_unsigned: bool,
+    ) {
+        let p = |op: PcodeOp, out: Varnode, inputs: Vec<Varnode>| PcodeInst {
+            op,
+            output: Some(out),
+            inputs,
+            target_space: None,
+            user_op: None,
+        };
+        let (lo, hi) = if is_unsigned {
+            (0i64, (1i64 << sat_imm) - 1)
+        } else {
+            let bits = sat_imm + 1;
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        };
+        // Low halfword `[15:0]`: sign-extend from `i16`, clamp, and zero-extend low 16 bits.
+        let lo16 = self.u(7, 2);
+        let lo_i64 = self.u(8, 8);
+        ops.push(p(PcodeOp::SubPiece, lo16, vec![rn_vn, self.c(0, 4)]));
+        ops.push(p(PcodeOp::IntSExt, lo_i64, vec![lo16]));
+        let (lo_clamped, sat1) = self.emit_clamp_i64(ops, lo_i64, lo, hi, 10);
+        let lo_out16 = self.u(25, 2);
+        let lo_out32 = self.u(26, 4);
+        ops.push(p(
+            PcodeOp::SubPiece,
+            lo_out16,
+            vec![lo_clamped, self.c(0, 4)],
+        ));
+        ops.push(p(PcodeOp::IntZExt, lo_out32, vec![lo_out16]));
+
+        // High halfword `[31:16]`: sign-extend from `i16`, clamp, and shift into `[31:16]`.
+        let hi16 = self.u(27, 2);
+        let hi_i64 = self.u(28, 8);
+        ops.push(p(PcodeOp::SubPiece, hi16, vec![rn_vn, self.c(2, 4)]));
+        ops.push(p(PcodeOp::IntSExt, hi_i64, vec![hi16]));
+        let (hi_clamped, sat2) = self.emit_clamp_i64(ops, hi_i64, lo, hi, 30);
+        let hi_out16 = self.u(45, 2);
+        let hi_out32 = self.u(46, 4);
+        let hi_shifted = self.u(47, 4);
+        ops.push(p(
+            PcodeOp::SubPiece,
+            hi_out16,
+            vec![hi_clamped, self.c(0, 4)],
+        ));
+        ops.push(p(PcodeOp::IntZExt, hi_out32, vec![hi_out16]));
+        ops.push(p(
+            PcodeOp::IntLeft,
+            hi_shifted,
+            vec![hi_out32, self.c(16, 4)],
+        ));
+
+        ops.push(p(PcodeOp::IntOr, rd_vn, vec![lo_out32, hi_shifted]));
+        let sat_any = self.u(48, 1);
+        ops.push(p(PcodeOp::BoolOr, sat_any, vec![sat1, sat2]));
+        self.emit_sticky_q(ops, sat_any, 49);
+    }
+
     fn emit_usat_ssat(
         &self,
         ops: &mut Vec<PcodeInst>,
@@ -663,6 +726,13 @@ impl CortexMSysDecoder {
         let imm2 = u32::from((hw2 >> 6) & 0x3);
         let sat_imm = u32::from(hw2 & 0x1f);
         let raw_shift = (imm3 << 2) | imm2;
+        if sh && raw_shift == 0 {
+            if (hw2 & 0x0010) != 0 {
+                return false;
+            }
+            self.emit_sat16(ops, rn_vn, rd_vn, sat_imm & 0xf, is_unsigned);
+            return true;
+        }
         let val = self.u(7, 8);
         ops.push(PcodeInst {
             op: PcodeOp::IntSExt,
@@ -672,12 +742,11 @@ impl CortexMSysDecoder {
             user_op: None,
         });
         let shifted = if sh {
-            let amt = u64::from(if raw_shift == 0 { 32 } else { raw_shift });
             let out = self.u(8, 8);
             ops.push(PcodeInst {
                 op: PcodeOp::IntSRight,
                 output: Some(out),
-                inputs: vec![val, self.c(amt, 4)],
+                inputs: vec![val, self.c(u64::from(raw_shift), 4)],
                 target_space: None,
                 user_op: None,
             });
@@ -829,16 +898,21 @@ impl CortexMSysDecoder {
             return;
         }
 
-        // `USAT` / `SSAT` (T1): fix 64-bit shift, `sat_imm + 1` on `SSAT`, and missing `ItCond`.
+        // `USAT`/`SSAT` (T1) and `USAT16`/`SSAT16` (T1, `sh == 1 && raw_shift == 0 && hw2[4] == 0`):
+        // fix 64-bit shift, `sat_imm + 1` on `SSAT`/`SSAT16`, dual-halfword lanes, and `ItCond`.
         if ((hw1 & 0xffd0) == 0xf300 || (hw1 & 0xffd0) == 0xf380) && (hw2 & 0x8020) == 0 {
-            let is_unsigned = (hw1 & 0x0080) != 0;
-            d.ops.clear();
-            if !self.emit_usat_ssat(&mut d.ops, hw1, hw2, is_unsigned) {
-                d.ops
-                    .push(self.callother_op(CM_OP_USAT_SSAT, packed, u64::from(is_unsigned)));
+            let sh = ((hw1 >> 5) & 1) != 0;
+            let raw_shift = (((hw2 >> 12) & 0x7) << 2) | ((hw2 >> 6) & 0x3);
+            if !(sh && raw_shift == 0 && (hw2 & 0x0010) != 0) {
+                let is_unsigned = (hw1 & 0x0080) != 0;
+                d.ops.clear();
+                if !self.emit_usat_ssat(&mut d.ops, hw1, hw2, is_unsigned) {
+                    d.ops
+                        .push(self.callother_op(CM_OP_USAT_SSAT, packed, u64::from(is_unsigned)));
+                }
+                self.prepend_missing_it_guard(d, entry_ctx);
+                return;
             }
-            self.prepend_missing_it_guard(d, entry_ctx);
-            return;
         }
 
         // `QADD` / `QDADD` / `QSUB` / `QDSUB` (T1): fix 32-bit pre-saturation wrapping.

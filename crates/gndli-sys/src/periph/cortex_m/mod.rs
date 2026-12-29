@@ -501,3 +501,88 @@ impl<P: Peripheral> Peripheral for SharedPeripheral<P> {
         self
     }
 }
+
+#[cfg(test)]
+mod sat_tests {
+    use super::sysops::{SatOutcome, eval_usat_ssat};
+
+    struct SatCase {
+        raw: u32,
+        hw1: u16,
+        hw2: u16,
+        is_unsigned: bool,
+        expected: SatOutcome,
+    }
+
+    #[test]
+    fn eval_ssat16_and_usat16_dual_halfword_lanes() {
+        let cases = [
+            SatCase {
+                raw: 0x0100_0005,
+                hw1: 0xf320,
+                hw2: 0x0107,
+                is_unsigned: false,
+                expected: SatOutcome {
+                    value: 0x007f_0005,
+                    saturated: true,
+                },
+            },
+            SatCase {
+                raw: 0xfffe_0005,
+                hw1: 0xf3a0,
+                hw2: 0x0207,
+                is_unsigned: true,
+                expected: SatOutcome {
+                    value: 0x0000_0005,
+                    saturated: true,
+                },
+            },
+            SatCase {
+                raw: 0x0100_ff00,
+                hw1: 0xf320,
+                hw2: 0x0107,
+                is_unsigned: false,
+                expected: SatOutcome {
+                    value: 0x007f_ff80,
+                    saturated: true,
+                },
+            },
+            SatCase {
+                raw: 0x8000_7fff,
+                hw1: 0xf320,
+                hw2: 0x010f,
+                is_unsigned: false,
+                expected: SatOutcome {
+                    value: 0x8000_7fff,
+                    saturated: false,
+                },
+            },
+            SatCase {
+                raw: 0x8000_7fff,
+                hw1: 0xf3a0,
+                hw2: 0x010f,
+                is_unsigned: true,
+                expected: SatOutcome {
+                    value: 0x0000_7fff,
+                    saturated: true,
+                },
+            },
+            SatCase {
+                raw: 0x0000_0ff0,
+                hw1: 0xf320,
+                hw2: 0x1107,
+                is_unsigned: false,
+                expected: SatOutcome {
+                    value: 0x0000_007f,
+                    saturated: true,
+                },
+            },
+        ];
+        for c in cases {
+            assert_eq!(
+                eval_usat_ssat(c.raw, c.hw1, c.hw2, c.is_unsigned),
+                c.expected
+            );
+        }
+    }
+}

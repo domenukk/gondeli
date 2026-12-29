@@ -530,42 +530,10 @@ fn handle_cm_synthetic(
             let hw1 = (word >> 16) as u16;
             let hw2 = (word & 0xffff) as u16;
             let rn = (hw1 & 0xf) as usize;
-            let sh = ((hw1 >> 5) & 1) != 0;
-            let imm3 = u32::from((hw2 >> 12) & 0x7);
             let rd = ((hw2 >> 8) & 0xf) as usize;
-            let imm2 = u32::from((hw2 >> 6) & 0x3);
-            let sat_imm = u32::from(hw2 & 0x1f);
-            let raw_shift = (imm3 << 2) | imm2;
-            let val = i64::from(read_gpr(ctx, rn) as i32);
-            let shifted = if sh {
-                let amt = if raw_shift == 0 { 32 } else { raw_shift };
-                val >> amt
-            } else {
-                val << raw_shift
-            };
-            let (res, saturated) = if is_unsigned {
-                let hi = (1i64 << sat_imm) - 1;
-                if shifted < 0 {
-                    (0u32, true)
-                } else if shifted > hi {
-                    (hi as u32, true)
-                } else {
-                    (shifted as u32, false)
-                }
-            } else {
-                let bits = sat_imm + 1;
-                let lo = -(1i64 << (bits - 1));
-                let hi = (1i64 << (bits - 1)) - 1;
-                if shifted < lo {
-                    (lo as u32, true)
-                } else if shifted > hi {
-                    (hi as u32, true)
-                } else {
-                    (shifted as u32, false)
-                }
-            };
-            write_gpr(ctx, rd, res);
-            if saturated {
+            let outcome = eval_usat_ssat(read_gpr(ctx, rn), hw1, hw2, is_unsigned);
+            write_gpr(ctx, rd, outcome.value);
+            if outcome.saturated {
                 write_reg_opt(ctx, "Q", 1);
             }
             Ok(CortexMSysOpAction::Outcome(UserOpOutcome::Continue(None)))
@@ -1064,6 +1032,72 @@ fn convert_f32_to_i32_bits(f: f32, is_signed: bool, rmode: u64) -> u32 {
         rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32 as u32
     } else {
         rounded.clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneClamp {
+    value: i64,
+    saturated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SatOutcome {
+    pub(super) value: u32,
+    pub(super) saturated: bool,
+}
+
+const fn clamp_sat_lane(val: i64, sat_imm: u32, is_unsigned: bool) -> LaneClamp {
+    let (lo, hi) = if is_unsigned {
+        (0i64, (1i64 << sat_imm) - 1)
+    } else {
+        let bits = sat_imm + 1;
+        (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+    };
+    if val < lo {
+        LaneClamp {
+            value: lo,
+            saturated: true,
+        }
+    } else if val > hi {
+        LaneClamp {
+            value: hi,
+            saturated: true,
+        }
+    } else {
+        LaneClamp {
+            value: val,
+            saturated: false,
+        }
+    }
+}
+
+pub(super) fn eval_usat_ssat(raw: u32, hw1: u16, hw2: u16, is_unsigned: bool) -> SatOutcome {
+    let sh = ((hw1 >> 5) & 1) != 0;
+    let imm3 = u32::from((hw2 >> 12) & 0x7);
+    let imm2 = u32::from((hw2 >> 6) & 0x3);
+    let sat_imm = u32::from(hw2 & 0x1f);
+    let raw_shift = (imm3 << 2) | imm2;
+    if sh && raw_shift == 0 {
+        let imm4 = sat_imm & 0xf;
+        let lo = clamp_sat_lane(raw as i16 as i64, imm4, is_unsigned);
+        let hi = clamp_sat_lane((raw >> 16) as i16 as i64, imm4, is_unsigned);
+        let packed = u32::from(lo.value as u16) | (u32::from(hi.value as u16) << 16);
+        return SatOutcome {
+            value: packed,
+            saturated: lo.saturated || hi.saturated,
+        };
+    }
+    let val = raw as i32 as i64;
+    let shifted = if sh {
+        val >> raw_shift
+    } else {
+        val << raw_shift
+    };
+    let clamped = clamp_sat_lane(shifted, sat_imm, is_unsigned);
+    SatOutcome {
+        value: clamped.value as u32,
+        saturated: clamped.saturated,
     }
 }
 

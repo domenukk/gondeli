@@ -432,3 +432,185 @@ fn chip_fast_mmio_respects_priv_level_and_user_code_injector() {
         writes.load(Ordering::Relaxed)
     );
 }
+
+#[test]
+fn cortex_m33_ssat16_usat16_t0_vs_jit_parity_and_it_blocks() {
+    let Some(dec) = load_fast_cm33_decoder() else {
+        return;
+    };
+
+    // Case 1: Dual-halfword SSAT16/USAT16 in a hot loop (40 iters so Tier-2 compiles natively),
+    // covering positive/negative lane saturation, negative low-lane masking, `rd == rn`,
+    // `#1`/`#16`/`#0`/`#15` boundary widths, regular `ssat ... asr #4`, and IT-block skip/take.
+    let loop_code = encode_thumb(&[
+        0x2428, // 0x00: movs r4, #40 (loop counter)
+        // loop (0x02):
+        0xf320, 0x0107, // 0x02: ssat16 r1, #8, r0   (0x0100_0005 -> 0x007f_0005, Q=1)
+        0xf3a3, 0x0207, // 0x06: usat16 r2, #7, r3   (0xfffe_0005 -> 0x0000_0005, Q=1)
+        0xf325, 0x0607, // 0x0a: ssat16 r6, #8, r5   (0x0100_ff00 -> 0x007f_ff80, Q=1)
+        0xf327, 0x0800, // 0x0e: ssat16 r8, #1, r7   (0x0005_fffb -> 0x0000_ffff, Q=1)
+        0xf3a9, 0x0a0f, // 0x12: usat16 r10, #15, r9 (0x8000_7fff -> 0x0000_7fff, Q=1)
+        0xf32b, 0x1b07, // 0x16: ssat   r11, #8, r11, asr #4 (0x0000_0ff0 -> 0x7f, then -> 7)
+        0x2c0a, //         0x1a: cmp r4, #10
+        0xbf0c, //         0x1c: itt eq
+        0xf320, 0x0c03, // 0x1e: ssat16eq r12, #4, r0 (taken once on r4==10: 0x0007_0005)
+        0x3400, //         0x22: addseq r4, #0 (verifies IT state advanced after ssat16eq)
+        0x3c01, //         0x24: subs r4, #1
+        0xd1ec, //         0x26: bne loop (0x02; PC=0x2a, offset=-0x28 -> -20 = 0xec)
+        0xbf00, //         0x28: nop (sentinel end)
+    ]);
+
+    let mut loop_snaps = Vec::new();
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33-sat16");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        chip.map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm");
+        chip.load_phys(u64::from(CODE_BASE), &loop_code)
+            .expect("code");
+        chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+            .expect("boot");
+
+        chip.emu_mut().set_reg("r0", 0x0100_0005).expect("r0");
+        chip.emu_mut().set_reg("r3", 0xfffe_0005).expect("r3");
+        chip.emu_mut().set_reg("r5", 0x0100_ff00).expect("r5");
+        chip.emu_mut().set_reg("r7", 0x0005_fffb).expect("r7");
+        chip.emu_mut().set_reg("r9", 0x8000_7fff).expect("r9");
+        chip.emu_mut().set_reg("r11", 0x0000_0ff0).expect("r11");
+        chip.emu_mut().set_reg("r12", 0xdead_beef).expect("r12");
+        chip.emu_mut().set_reg("Q", 0).expect("Q");
+
+        let end_pc = u64::from(CODE_BASE) + 0x28;
+        let space = chip.emu().isa_info().default_space;
+        if use_jit {
+            let ssat16_diag =
+                chip.diagnose_jit_inst(Address::new(space, u64::from(CODE_BASE) + 2), 1);
+            let usat16_diag =
+                chip.diagnose_jit_inst(Address::new(space, u64::from(CODE_BASE) + 6), 1);
+            assert!(
+                ssat16_diag.contains("OK("),
+                "ssat16 must lower natively: {ssat16_diag}"
+            );
+            assert!(
+                usat16_diag.contains("OK("),
+                "usat16 must lower natively: {usat16_diag}"
+            );
+        }
+        chip.emu_mut().add_breakpoint(Address::new(space, end_pc));
+        let exit = chip.run_instructions(2_000).expect("run");
+        assert!(
+            matches!(exit, SysExit::Breakpoint { addr, .. } if addr.offset == end_pc),
+            "use_jit={use_jit}: did not reach loop end, got {exit:?}"
+        );
+        loop_snaps.push([
+            reg_u32(&chip, "r1"),
+            reg_u32(&chip, "r2"),
+            reg_u32(&chip, "r6"),
+            reg_u32(&chip, "r8"),
+            reg_u32(&chip, "r10"),
+            reg_u32(&chip, "r11"),
+            reg_u32(&chip, "r12"),
+            reg_u32(&chip, "Q"),
+        ]);
+    }
+    assert_eq!(loop_snaps[0], loop_snaps[1], "JIT diverged from Tier-0");
+    assert_eq!(loop_snaps[0][0], 0x007f_0005, "ssat16 #8");
+    assert_eq!(loop_snaps[0][1], 0x0000_0005, "usat16 #7");
+    assert_eq!(loop_snaps[0][2], 0x007f_ff80, "ssat16 neg low lane mask");
+    assert_eq!(loop_snaps[0][3], 0x0000_ffff, "ssat16 #1");
+    assert_eq!(loop_snaps[0][4], 0x0000_7fff, "usat16 #15");
+    assert_eq!(loop_snaps[0][6], 0x0007_0005, "IT ssat16eq #4");
+    assert_eq!(loop_snaps[0][7], 1, "sticky Q set");
+
+    // Case 2: Non-saturating + skipped IT-block SSAT16/USAT16 must preserve Q=0 and Rd,
+    // and in-place `rd == rn` must saturate both lanes cleanly.
+    let q_zero_code = encode_thumb(&[
+        0xf320, 0x010f, // ssat16 r1, #16, r0 (0x8000_7fff -> 0x8000_7fff, Q stays 0)
+        0xf3a2, 0x0300, // usat16 r3, #0, r2  (0x0000_0000 -> 0x0000_0000, Q stays 0)
+        0x2c00, //         cmp r4, #0 (Z=1)
+        0xbf1c, //         itt ne (both skipped!)
+        0xf325, 0x0607, // ssat16ne r6, #8, r5 (would saturate if executed -> must skip!)
+        0xf3a5, 0x0707, // usat16ne r7, #7, r5 (would saturate if executed -> must skip!)
+        0xf328,
+        0x0807, // ssat16 r8, #8, r8   (in-place rd==rn, 0x0010_fff0 -> 0x0010_fff0, Q=0)
+        0xbf00, //         nop
+    ]);
+    let mut q0_snaps = Vec::new();
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33-sat16-q0");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        chip.map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm");
+        chip.load_phys(u64::from(CODE_BASE), &q_zero_code)
+            .expect("code");
+        chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+            .expect("boot");
+
+        chip.emu_mut().set_reg("r0", 0x8000_7fff).expect("r0");
+        chip.emu_mut().set_reg("r2", 0x0000_0000).expect("r2");
+        chip.emu_mut().set_reg("r4", 0).expect("r4");
+        chip.emu_mut().set_reg("r5", 0x0100_ff00).expect("r5");
+        chip.emu_mut().set_reg("r6", 0x1234_5678).expect("r6");
+        chip.emu_mut().set_reg("r7", 0x9abc_def0).expect("r7");
+        chip.emu_mut().set_reg("r8", 0x0010_fff0).expect("r8");
+        chip.emu_mut().set_reg("Q", 0).expect("Q");
+
+        let exit = chip.run_instructions(8).expect("run q0");
+        assert_eq!(exit, SysExit::QuantumLimit, "use_jit={use_jit}");
+        q0_snaps.push([
+            reg_u32(&chip, "r1"),
+            reg_u32(&chip, "r3"),
+            reg_u32(&chip, "r6"),
+            reg_u32(&chip, "r7"),
+            reg_u32(&chip, "r8"),
+            reg_u32(&chip, "Q"),
+        ]);
+    }
+    assert_eq!(q0_snaps[0], q0_snaps[1], "JIT diverged from Tier-0 on Q=0");
+    assert_eq!(
+        q0_snaps[0],
+        [
+            0x8000_7fff,
+            0x0000_0000,
+            0x1234_5678,
+            0x9abc_def0,
+            0x0010_fff0,
+            0
+        ],
+        "non-saturating and skipped IT SSAT16/USAT16 must preserve Rd and Q=0"
+    );
+}
