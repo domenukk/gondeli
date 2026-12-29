@@ -869,48 +869,139 @@ fn skip_long_bracket(bytes: &[u8], mut i: usize, level: usize) -> usize {
     len
 }
 
-fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+const SHEBANG_BYTE: u8 = b'#';
+const SHEBANG_BANG: u8 = b'!';
+const ASCII_VT: u8 = 0x0b;
+const ASCII_FF: u8 = 0x0c;
+
+/// Return `true` for Lua 5.4 ASCII whitespace (including `0x0b` `\v`, matching `cit-lua`).
+#[inline]
+const fn is_lua_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | ASCII_VT | ASCII_FF)
+}
+
+#[inline]
+fn skip_utf8_bom(bytes: &[u8]) -> usize {
+    if bytes.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    }
+}
+
+/// Skip an optional UTF-8 BOM at byte 0 and an optional leading `#...` line up to `\n` or `\r`.
+fn skip_bom_and_shebang(bytes: &[u8]) -> usize {
+    let mut i = skip_utf8_bom(bytes);
+    if bytes.get(i).copied() == Some(SHEBANG_BYTE) {
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
             i += 1;
-            if i < bytes.len() {
-                if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        i += 1;
-        if b == quote || b == b'\n' || b == b'\r' {
-            break;
         }
     }
     i
 }
 
-/// Reject embedded NUL bytes and direct root-namespace member access to reserved `cit-lua`
-/// intrinsic namespaces and `gndli_emu_bridge` outside comments and string literals before
-/// handing source to `cit-lua`.
-pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> {
-    let bytes = source.as_bytes();
-    if bytes.contains(&0) {
-        return Err(LuaError::InvalidConfig(
-            "Lua source must not contain embedded NUL bytes".to_string(),
-        ));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenState {
+    Other,
+    EmptyGroup,
+    SoleNamespace(&'static str),
+}
+
+#[inline]
+fn downgrade_paren_top(paren_stack: &mut [ParenState]) {
+    if let Some(top) = paren_stack.last_mut() {
+        *top = ParenState::Other;
     }
+}
+
+fn is_lua_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"and"
+            | b"break"
+            | b"do"
+            | b"else"
+            | b"elseif"
+            | b"end"
+            | b"false"
+            | b"for"
+            | b"function"
+            | b"goto"
+            | b"if"
+            | b"in"
+            | b"local"
+            | b"nil"
+            | b"not"
+            | b"or"
+            | b"repeat"
+            | b"return"
+            | b"then"
+            | b"true"
+            | b"until"
+            | b"while"
+    )
+}
+
+fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
     let len = bytes.len();
-    let mut i = 0usize;
+    let mut i = start + 1;
+    while i < len {
+        let b = bytes[i];
+        if b == quote {
+            return i + 1;
+        }
+        if b == b'\n' || b == b'\r' {
+            return i;
+        }
+        if b == b'\\' {
+            let i_esc = i + 1;
+            if i_esc >= len {
+                return len;
+            }
+            i = match bytes[i_esc] {
+                b'z' => {
+                    let mut j = i_esc + 1;
+                    while j < len && is_lua_whitespace(bytes[j]) {
+                        j += 1;
+                    }
+                    j
+                }
+                b'\r' => {
+                    if bytes.get(i_esc + 1).copied() == Some(b'\n') {
+                        i_esc + 2
+                    } else {
+                        i_esc + 1
+                    }
+                }
+                b'\n' => {
+                    if bytes.get(i_esc + 1).copied() == Some(b'\r') {
+                        i_esc + 2
+                    } else {
+                        i_esc + 1
+                    }
+                }
+                _ => i_esc + 1,
+            };
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError> {
+    let len = bytes.len();
+    let mut i = start;
     let mut prev_was_member_op = false;
+    let mut can_precede_call = false;
     let mut pending_ns: Option<&'static str> = None;
+    let mut paren_stack: Vec<ParenState> = Vec::new();
 
     while i < len {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
+        if is_lua_whitespace(b) {
             i += 1;
             continue;
         }
@@ -927,16 +1018,20 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
         }
         if b == b'\'' || b == b'"' {
             pending_ns = None;
+            downgrade_paren_top(&mut paren_stack);
             i = skip_quoted_string(bytes, i);
             prev_was_member_op = false;
+            can_precede_call = true;
             continue;
         }
         if b == b'['
             && let Some(level) = opening_long_bracket(bytes, i)
         {
             pending_ns = None;
+            downgrade_paren_top(&mut paren_stack);
             i = skip_long_bracket(bytes, i + level + 2, level);
             prev_was_member_op = false;
+            can_precede_call = true;
             continue;
         }
         if let Some(ns) = pending_ns.take() {
@@ -946,14 +1041,50 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
                 return Err(forbidden_ns_err(ns));
             }
         }
+        if b == b'(' {
+            if let Some(top @ ParenState::SoleNamespace(_)) = paren_stack.last_mut() {
+                *top = ParenState::Other;
+            }
+            paren_stack.push(if can_precede_call {
+                ParenState::Other
+            } else {
+                ParenState::EmptyGroup
+            });
+            prev_was_member_op = false;
+            can_precede_call = false;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            // `cit-lua` unwraps grouping parens around non-call/vararg identifiers (`(boajit).x`).
+            if let Some(ParenState::SoleNamespace(ns)) = paren_stack.pop() {
+                pending_ns = Some(ns);
+                if let Some(top) = paren_stack.last_mut() {
+                    *top = if *top == ParenState::EmptyGroup {
+                        ParenState::SoleNamespace(ns)
+                    } else {
+                        ParenState::Other
+                    };
+                }
+            } else {
+                downgrade_paren_top(&mut paren_stack);
+            }
+            prev_was_member_op = false;
+            can_precede_call = true;
+            i += 1;
+            continue;
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
+            let tok_start = i;
             i += 1;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if !prev_was_member_op {
-                pending_ns = match &bytes[start..i] {
+            let word = &bytes[tok_start..i];
+            let matched = if prev_was_member_op {
+                None
+            } else {
+                match word {
                     b"cit" => Some("cit"),
                     b"luafl" => Some("luafl"),
                     // cit-lua 0.1.0 reserved intrinsic namespace (GeneralBuiltin::from_luafl_name).
@@ -961,11 +1092,20 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
                     b"__cit" => Some("__cit"),
                     b"gndli_emu_bridge" => Some("gndli_emu_bridge"),
                     _ => None,
+                }
+            };
+            pending_ns = matched;
+            if let Some(top) = paren_stack.last_mut() {
+                *top = match (*top, matched) {
+                    (ParenState::EmptyGroup, Some(ns)) => ParenState::SoleNamespace(ns),
+                    _ => ParenState::Other,
                 };
             }
             prev_was_member_op = false;
+            can_precede_call = !is_lua_keyword(word);
             continue;
         }
+        downgrade_paren_top(&mut paren_stack);
         if b.is_ascii_digit() {
             i += 1;
             while i < len
@@ -976,6 +1116,7 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
                 i += 1;
             }
             prev_was_member_op = false;
+            can_precede_call = false;
             continue;
         }
         if b == b'.' {
@@ -990,6 +1131,7 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
                 i += 1;
                 prev_was_member_op = true;
             }
+            can_precede_call = false;
             continue;
         }
         if b == b':' {
@@ -1000,10 +1142,34 @@ pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> 
                 i += 1;
                 prev_was_member_op = true;
             }
+            can_precede_call = false;
             continue;
         }
         prev_was_member_op = false;
+        can_precede_call = matches!(b, b']' | b'}');
         i += 1;
+    }
+    Ok(())
+}
+
+/// Reject embedded NUL bytes and direct root-namespace member access to reserved `cit-lua`
+/// intrinsic namespaces and `gndli_emu_bridge` outside comments and string literals before
+/// handing source to `cit-lua`.
+pub(crate) fn reject_forbidden_namespaces(source: &str) -> Result<(), LuaError> {
+    let bytes = source.as_bytes();
+    if bytes.contains(&0) {
+        return Err(LuaError::InvalidConfig(
+            "Lua source must not contain embedded NUL bytes".to_string(),
+        ));
+    }
+    let after_bom = skip_utf8_bom(bytes);
+    let after_shebang = skip_bom_and_shebang(bytes);
+    scan_forbidden_namespaces(bytes, after_shebang)?;
+    // `cit-lua`'s `Lua::eval` first tries `return <no_bom>\n` before falling back to shebang
+    // skipping, so a leading `#` (other than `#!`, which is always a lex error after `return `)
+    // can also execute on line 1 as Lua's length operator (e.g. `#{boajit.crc32("hello")}`).
+    if after_shebang > after_bom && bytes.get(after_bom + 1).copied() != Some(SHEBANG_BANG) {
+        scan_forbidden_namespaces(bytes, after_bom)?;
     }
     Ok(())
 }
