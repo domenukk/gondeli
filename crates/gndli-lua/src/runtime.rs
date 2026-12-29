@@ -291,9 +291,13 @@ pub(crate) struct EngineVm {
 }
 
 impl EngineVm {
-    fn new(cit_cfg: CitLuaConfig, io_mode: &LuaIoMode) -> Result<Self, LuaError> {
+    fn new(
+        cit_cfg: CitLuaConfig,
+        io_mode: &LuaIoMode,
+        deterministic: bool,
+    ) -> Result<Self, LuaError> {
         let mut lua = Lua::with_config(cit_cfg);
-        let dispatch = bootstrap_sandbox_and_dispatch(&mut lua, io_mode)?;
+        let dispatch = bootstrap_sandbox_and_dispatch(&mut lua, io_mode, deterministic)?;
         Ok(Self {
             lua,
             modules: new_fast_map(),
@@ -345,7 +349,7 @@ impl LuaEngine {
     /// Construct a new sandboxed [`LuaEngine`] with explicit [`LuaConfig`].
     pub fn new(config: LuaConfig) -> Result<Self, LuaError> {
         let cit_cfg = config.to_cit_config()?;
-        let vm = EngineVm::new(cit_cfg, &config.io_mode)?;
+        let vm = EngineVm::new(cit_cfg, &config.io_mode, config.deterministic)?;
         Ok(Self {
             config,
             vm: Mutex::new(vm),
@@ -622,7 +626,11 @@ impl LuaEngine {
         guard.modules.clear();
         let next_gen = guard.generation.wrapping_add(1);
         guard.generation = if next_gen == 0 { 1 } else { next_gen };
-        let dispatch = bootstrap_sandbox_and_dispatch(&mut guard.lua, &self.config.io_mode)?;
+        let dispatch = bootstrap_sandbox_and_dispatch(
+            &mut guard.lua,
+            &self.config.io_mode,
+            self.config.deterministic,
+        )?;
         if self.emu_bridge.get().is_some() {
             install_emu_into_dispatch(&mut guard.lua, &dispatch)?;
         }

@@ -35,17 +35,27 @@ const EXIT_TAG_ENTRIES: usize = 2;
 const BOOTSTRAP_LUA: &str = r##"
 do
     local orig_load = load
-    local orig_loadfile = loadfile
     local orig_type = type
     local orig_error = error
     local orig_tostring = tostring
     local orig_setmetatable = setmetatable
+    local orig_getmetatable = getmetatable
     local orig_next = next
     local orig_select = select
     local orig_string_find = string and string.find or nil
+    local orig_string_sub = string and string.sub or nil
+    local orig_string_byte = string and string.byte or nil
     local orig_math_type = math and math.type or nil
     local orig_table_concat = table and table.concat or nil
     local orig_io_open = io and io.open or nil
+    local orig_file_mt = (io ~= nil and io.stdin ~= nil and orig_getmetatable ~= nil)
+        and orig_getmetatable(io.stdin)
+        or nil
+    local orig_file_idx = (orig_type(orig_file_mt) == "table" and orig_type(orig_file_mt.__index) == "table")
+        and orig_file_mt.__index
+        or nil
+    local orig_file_read = orig_file_idx and orig_file_idx.read or nil
+    local orig_file_close = orig_file_idx and orig_file_idx.close or nil
     local orig_check_src = __gndli_check_src
     local handlers = {}
     local sentinel_raw = {}
@@ -72,8 +82,14 @@ do
     end
 
     local function syscall_exit(code)
-        local is_int = orig_type(code) == "number"
-            and ((orig_math_type ~= nil and orig_math_type(code) == "integer") or code % 1 == 0)
+        local is_int = false
+        if orig_type(code) == "number" then
+            if orig_math_type ~= nil then
+                is_int = orig_math_type(code) == "integer"
+            else
+                is_int = code % 1 == 0
+            end
+        end
         if not is_int then
             orig_error("gndli.Syscall.exit: code must be an integer")
         end
@@ -242,31 +258,72 @@ do
         return orig_load(src, chunkname, "t")
     end
 
+    local function read_and_check_file(fname)
+        if orig_io_open == nil or orig_check_src == nil then
+            return nil, "file loading is disabled"
+        end
+        if orig_file_read == nil or orig_file_close == nil then
+            return nil, "file loading is disabled"
+        end
+        local fh, oerr = orig_io_open(fname, "rb")
+        if fh == nil then
+            return nil, "cannot open " .. orig_tostring(oerr)
+        end
+        local raw = orig_file_read(fh, "a")
+        orig_file_close(fh)
+        if orig_type(raw) ~= "string" then
+            return nil, "cannot read " .. fname
+        end
+        if orig_string_find(raw, "\0", 1, true) ~= nil then
+            return nil, "Lua source must not contain embedded NUL bytes"
+        end
+        local prepared = raw
+        if orig_string_sub(prepared, 1, 3) == "\239\187\191" then
+            prepared = orig_string_sub(prepared, 4)
+        end
+        if orig_string_sub(prepared, 1, 1) == "#" then
+            local nl = orig_string_find(prepared, "\n", 1, true)
+            if nl == nil then
+                prepared = ""
+            else
+                local tail = orig_string_sub(prepared, nl + 1)
+                if orig_string_byte(tail, 1) == 27 then
+                    return nil, "binary chunk loading is disabled"
+                end
+                prepared = "\n" .. tail
+            end
+        end
+        if orig_string_byte(prepared, 1) == 27 then
+            return nil, "binary chunk loading is disabled"
+        end
+        local ok, cerr = orig_check_src(prepared)
+        if not ok then
+            return nil, cerr
+        end
+        return prepared, nil
+    end
+
     local function safe_loadfile(filename, mode, ...)
         if reject_binary_mode(mode) then
             return nil, "binary chunk loading is disabled"
         end
-        if orig_loadfile == nil then
+        if orig_io_open == nil or orig_check_src == nil then
             return nil, "loadfile is disabled"
         end
-        if orig_type(filename) == "string" and orig_io_open ~= nil and orig_check_src ~= nil then
-            local fh = orig_io_open(filename, "rb")
-            if fh ~= nil then
-                local raw = fh:read("a")
-                fh:close()
-                if orig_type(raw) == "string" then
-                    local ok, err = orig_check_src(raw)
-                    if not ok then
-                        return nil, err
-                    end
-                end
-            end
+        local ft = orig_type(filename)
+        if ft ~= "string" and ft ~= "number" then
+            return nil, "bad argument #1 to 'loadfile' (string expected, got " .. ft .. ")"
+        end
+        local fname = orig_tostring(filename)
+        local prepared, err = read_and_check_file(fname)
+        if prepared == nil then
+            return nil, err
         end
         if orig_select("#", ...) >= 1 then
             local env = orig_select(1, ...)
-            return orig_loadfile(filename, "t", env)
+            return orig_load(prepared, "@" .. fname, "t", env)
         end
-        return orig_loadfile(filename, "t")
+        return orig_load(prepared, "@" .. fname, "t")
     end
 
     local function safe_dofile(filename)
@@ -277,7 +334,7 @@ do
         return fn()
     end
 
-    local function finalize_sandbox(allow_io)
+    local function finalize_sandbox(allow_io, deterministic)
         debug = nil
         if package ~= nil then
             if orig_type(package.loaded) == "table" then
@@ -286,25 +343,32 @@ do
             package.loadlib = nil
             if orig_type(package.searchers) == "table" then
                 package.searchers[3] = nil
-                local orig_s2 = package.searchers[2]
+                local pkg = package
                 local orig_sp = package.searchpath
-                if orig_type(orig_s2) == "function" and orig_type(orig_sp) == "function" and orig_io_open ~= nil and orig_check_src ~= nil then
+                if orig_type(orig_sp) == "function" then
                     package.searchers[2] = function(modname)
-                        local rel = orig_sp(modname, "?.lua;?/init.lua")
-                        if orig_type(rel) == "string" then
-                            local fh = orig_io_open(rel, "rb")
-                            if fh ~= nil then
-                                local raw = fh:read("a")
-                                fh:close()
-                                if orig_type(raw) == "string" then
-                                    local ok, err = orig_check_src(raw)
-                                    if not ok then
-                                        orig_error(err)
-                                    end
-                                end
-                            end
+                        local mt = orig_type(modname)
+                        if mt ~= "string" and mt ~= "number" then
+                            orig_error("bad argument #1 to module searcher (string expected, got " .. mt .. ")")
                         end
-                        return orig_s2(modname)
+                        local mname = orig_tostring(modname)
+                        local path_tmpl = pkg.path
+                        if orig_type(path_tmpl) ~= "string" then
+                            orig_error("'package.path' must be a string")
+                        end
+                        local found, miss = orig_sp(mname, path_tmpl)
+                        if found == nil then
+                            return miss
+                        end
+                        local prepared, rerr = read_and_check_file(found)
+                        if prepared == nil then
+                            orig_error("error loading module '" .. mname .. "' from file '" .. found .. "':\n\t" .. orig_tostring(rerr))
+                        end
+                        local loader, lerr = orig_load(prepared, "@" .. found, "t")
+                        if loader == nil then
+                            orig_error("error loading module '" .. mname .. "' from file '" .. found .. "':\n\t" .. orig_tostring(lerr))
+                        end
+                        return loader, found
                     end
                 end
             end
@@ -315,6 +379,19 @@ do
         if os ~= nil then
             os.execute = nil
             os.exit = nil
+            if deterministic then
+                os.clock = nil
+                os.time = nil
+                local orig_os_date = os.date
+                if orig_type(orig_os_date) == "function" then
+                    os.date = function(fmt, time_val)
+                        if time_val == nil then
+                            orig_error("os.date() without explicit timestamp is disabled in deterministic mode")
+                        end
+                        return orig_os_date(fmt, time_val)
+                    end
+                end
+            end
         end
         if io ~= nil then
             io.popen = nil
@@ -363,6 +440,7 @@ pub(crate) struct PrivateDispatch {
 pub(crate) fn bootstrap_sandbox_and_dispatch(
     lua: &mut Lua,
     io_mode: &LuaIoMode,
+    deterministic: bool,
 ) -> Result<PrivateDispatch, LuaError> {
     let allow_io = !matches!(io_mode, LuaIoMode::Sandboxed);
     if allow_io {
@@ -409,7 +487,11 @@ pub(crate) fn bootstrap_sandbox_and_dispatch(
     let finalize = lua
         .get_function_ref(&format!("{BOOT_GLOBAL}.finalize_sandbox"))
         .map_err(map_cit_error)?;
-    let fin_res = finalize.call::<()>(lua, allow_io).map_err(map_cit_error);
+    let fin_args = LuaMultiValue(vec![
+        LuaValue::Bool(allow_io),
+        LuaValue::Bool(deterministic),
+    ]);
+    let fin_res = finalize.call::<()>(lua, fin_args).map_err(map_cit_error);
     finalize.release(lua);
     lua.set(BOOT_GLOBAL, LuaValue::Nil).map_err(map_cit_error)?;
     fin_res?;

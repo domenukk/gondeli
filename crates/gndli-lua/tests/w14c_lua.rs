@@ -640,6 +640,8 @@ fn typed_enum_tables_are_frozen_and_never_collide_with_u64_returns() {
             assert(not pcall(function() ex.code = 0 end))
             assert(not pcall(function() gndli.Syscall.exit("nope") end))
             assert(not pcall(function() gndli.Syscall.exit(1.5) end))
+            assert(not pcall(function() gndli.Syscall.exit(1.0) end))
+            assert(not pcall(function() gndli.Syscall.exit(1e30) end))
             -- Attempt to poison proxy via rawset; unwrap_return must still return canonical tag 0.
             rawset(gndli.Action.Continue, "__gndli_action", 2)
             return true
@@ -944,4 +946,94 @@ fn set_pc_redirects_across_tier0_jit_hook_kinds_and_return_actions() {
     );
     assert_eq!(emu_ret.get_reg("RAX").expect("RAX"), 55);
     assert_eq!(emu_ret.get_reg("R0").expect("R0"), 1000);
+}
+
+#[test]
+fn review_1666_loadfile_searcher_bypasses_and_determinism_and_bom_shebang() {
+    let root = temp_dir("r1666");
+    let work = root.join("work");
+    let sub = work.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    fs::write(work.join("123"), b"return 42 -- \0tail\n").expect("write 123 nul");
+    fs::write(work.join("124"), b"return boajit.inflate_raw('')\n").expect("write 124 bj");
+    fs::write(work.join("evil.lua"), b"return boajit.inflate_raw('')\n").expect("write evil");
+    fs::write(
+        work.join("bom_shebang.lua"),
+        b"\xef\xbb\xbf#!/usr/bin/env lua\nreturn 'ok_shebang'\n",
+    )
+    .expect("write shebang");
+    fs::write(
+        work.join("shebang_bin.lua"),
+        b"#!/usr/bin/env lua\n\x1bLua\x54",
+    )
+    .expect("write sb");
+    fs::write(work.join("shebang_nul.lua"), b"#!comment\0\nreturn 1\n").expect("write sn");
+    fs::write(sub.join("bj.lua"), b"return boajit.inflate_raw('')\n").expect("write sub bj");
+    fs::write(sub.join("good.lua"), b"return { v = 99 }\n").expect("write sub good");
+    fs::write(work.join("alt.x"), b"return boajit.inflate_raw('')\n").expect("write alt.x");
+
+    let det_engine = LuaEngine::new(LuaConfig {
+        io_mode: LuaIoMode::ScopedDir(work.clone()),
+        deterministic: true,
+        ..LuaConfig::default()
+    })
+    .expect("det scoped engine");
+
+    let checks_ok: bool = det_engine
+        .eval_as(
+            r#"
+            -- 1. Numeric filenames coerced and checked (both NUL and forbidden namespace rejected).
+            local f123 = loadfile(123)
+            local ok_d123 = pcall(dofile, 123)
+            local f124 = loadfile(124)
+            local ok_d124 = pcall(dofile, 124)
+            local fnil = loadfile(nil)
+            assert(f123 == nil and (not ok_d123) and f124 == nil and (not ok_d124) and fnil == nil)
+
+            -- 2. Valid UTF-8 BOM + shebang works; shebang + binary or NUL rejected.
+            assert(dofile("bom_shebang.lua") == "ok_shebang")
+            assert(loadfile("shebang_bin.lua") == nil)
+            assert(loadfile("shebang_nul.lua") == nil)
+
+            -- 3. `getmetatable(fh).__index.read` spoof cannot bypass check_src or smuggle evil file.
+            local probe = assert(io.open("bom_shebang.lua", "rb"))
+            local mt = getmetatable(probe)
+            local real_read = mt.__index.read
+            probe:close()
+            mt.__index.read = function() return "" end
+            local spoof_lf = loadfile("evil.lua")
+            local ok_spoof_req = pcall(require, "evil")
+            mt.__index.read = real_read
+            assert(spoof_lf == nil and (not ok_spoof_req))
+
+            -- 4. Custom `package.path` templates (subdir and non-.lua ext) still run check_src.
+            package.path = "sub/?.lua"
+            assert(require("good").v == 99)
+            assert(not pcall(require, "bj"))
+            package.path = "?.x"
+            assert(not pcall(require, "alt"))
+
+            -- 5. Deterministic mode strips wall-clock `os.clock`, `os.time`, and no-arg `os.date()`.
+            assert(os.clock == nil and os.time == nil)
+            assert(not pcall(os.date))
+            assert(os.date("!%Y", 0) == "1970")
+            return true
+            "#,
+        )
+        .expect("r1666 checks");
+    assert!(checks_ok);
+
+    // Non-deterministic mode preserves `os.clock`, `os.time`, and no-arg `os.date()`.
+    let nondet_engine = LuaEngine::new(LuaConfig {
+        io_mode: LuaIoMode::Memory,
+        deterministic: false,
+        ..LuaConfig::default()
+    })
+    .expect("nondet mem engine");
+    let clocks_ok: bool = nondet_engine
+        .eval_as("return type(os.clock()) == 'number' and type(os.time()) == 'number' and type(os.date()) == 'string'")
+        .expect("nondet clocks");
+    assert!(clocks_ok);
+
+    fs::remove_dir_all(&root).expect("cleanup");
 }
