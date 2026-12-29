@@ -35,6 +35,8 @@ use serde_json::Value;
 pub use dto::{
     IsaFeaturesDto, LoadedProjectInfoDto, ProjectCountsDto, ProjectFidelityDto, ProjectInfoDto,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use loader::load_language_from_default_sources;
 pub use loader::{
     bundled_has_language, bundled_language_ids, bundled_resolve_language_id, bundled_specs_enabled,
     default_xdg_specs_dir, discover_xdg_specs_dir, load_bundled_isa,

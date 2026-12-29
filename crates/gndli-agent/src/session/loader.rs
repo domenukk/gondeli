@@ -340,6 +340,79 @@ pub(crate) fn try_load_language_from_dir(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn try_load_language_ci_or_cached(
+    dir: &Path,
+    lang_id: &str,
+    cache_dir: Option<&Path>,
+) -> Result<Option<CompiledIsa>, AgentError> {
+    let _guard = SLEIGH_COMPILE_LOCK
+        .lock()
+        .map_err(|err| AgentError::LockPoisoned(err.to_string()))?;
+    let mut reg = LanguageRegistry::new();
+    let _count = reg.scan_processors_dir(dir)?;
+    let matched_id = if reg.get(lang_id).is_some() {
+        lang_id.to_string()
+    } else if let Some(def) = reg
+        .list()
+        .find(|def| !def.deprecated && def.id.eq_ignore_ascii_case(lang_id))
+    {
+        def.id.clone()
+    } else {
+        return Ok(None);
+    };
+    let isa = match cache_dir {
+        Some(cdir) => LanguageRegistry::load_or_refresh_cached(dir, cdir, &matched_id, None)?,
+        None => reg.load_language(&matched_id, None)?,
+    }
+    .with_hot_isa(true);
+    Ok(Some(isa))
+}
+
+/// Load `lang_id` without an explicit `sleigh_dir` override, matching
+/// [`crate::ProjectSession`]'s default 3-step precedence:
+/// 1. Outside `--secure`, soft lookup in `$XDG_DATA_HOME/gndli/specs` (falling through when
+///    `lang_id` is absent while surfacing scan/parse/compile errors on matching specs).
+/// 2. Compiled-in Tier-1 bundle lookup via [`bundled_resolve_language_id`] and
+///    [`load_bundled_isa`].
+/// 3. Outside `--secure`, on-demand BLAKE3-verified auto-fetch into `$XDG_DATA_HOME/gndli/specs`
+///    and load from the resulting directory.
+///
+/// When `cache_dir` is supplied outside `--secure`, matching languages compiled from disk use
+/// [`LanguageRegistry::load_or_refresh_cached`] under the global SLEIGH compile lock.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_language_from_default_sources(
+    lang_id: &str,
+    cache_dir: Option<&Path>,
+    sandbox: SandboxMode,
+) -> Result<Arc<CompiledIsa>, AgentError> {
+    let trimmed = lang_id.trim();
+    let writable_cache = if sandbox.is_secure() { None } else { cache_dir };
+    if !sandbox.is_secure()
+        && let Some(xdg_dir) = discover_xdg_specs_dir()
+        && let Some(compiled) = try_load_language_ci_or_cached(&xdg_dir, trimmed, writable_cache)?
+    {
+        return Ok(Arc::new(compiled));
+    }
+    if let Some(bundled) = bundled_resolve_language_id(trimmed) {
+        return load_bundled_isa(bundled, None);
+    }
+    match resolve_or_autofetch_xdg_specs_for_lang(trimmed, sandbox) {
+        Ok(Some(xdg_dir)) => {
+            if let Some(compiled) =
+                try_load_language_ci_or_cached(&xdg_dir, trimmed, writable_cache)?
+            {
+                return Ok(Arc::new(compiled));
+            }
+            Err(AgentError::Sleigh(
+                gndli_sleigh::SleighError::UnknownLanguage(trimmed.to_string()),
+            ))
+        }
+        Ok(None) => Err(missing_unbundled_isa_error(trimmed, sandbox, None)),
+        Err(detail) => Err(missing_unbundled_isa_error(trimmed, sandbox, Some(&detail))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_language_required_from_dir(
     dir: &Path,
     lang_id: &str,

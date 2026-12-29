@@ -777,11 +777,15 @@ fn wants_bool_flag_exact(rest: &[String], subcmd: &str, target: &str) -> bool {
     false
 }
 
-/// Resolve the SLEIGH processor specification directory from the explicit CLI flag,
-/// `GONDELI_SLEIGH_DIR`, `GONDELI_GHIDRA_SLA_DIR`, or (outside `--secure`) an existing
-/// non-symlink `$XDG_DATA_HOME/gndli/specs` (`$HOME/.local/share/gndli/specs`) directory.
+/// Resolve an explicit SLEIGH processor specification directory override from the CLI flag,
+/// `GONDELI_SLEIGH_DIR`, or `GONDELI_GHIDRA_SLA_DIR`.
+///
+/// Intentionally omits `$XDG_DATA_HOME/gndli/specs`: callers pass the returned `Option<PathBuf>`
+/// as a strict override (`explicit_sleigh_dir`), whereas XDG specs are a soft lookup that must
+/// fall through to the compiled-in Tier-1 bundle and (outside `--secure`) on-demand auto-fetch
+/// when a language is absent from a partial XDG directory.
 #[must_use]
-pub fn resolve_sleigh_dir_for(cli_flag: Option<&Path>, sandbox: SandboxMode) -> Option<PathBuf> {
+pub fn resolve_sleigh_dir_for(cli_flag: Option<&Path>, _sandbox: SandboxMode) -> Option<PathBuf> {
     if let Some(dir) = cli_flag.filter(|p| !p.as_os_str().is_empty()) {
         return Some(dir.to_path_buf());
     }
@@ -790,11 +794,18 @@ pub fn resolve_sleigh_dir_for(cli_flag: Option<&Path>, sandbox: SandboxMode) -> 
             return Some(PathBuf::from(val));
         }
     }
-    if sandbox.is_secure() {
-        None
-    } else {
-        gndli_agent::discover_xdg_specs_dir()
-    }
+    None
+}
+
+/// Return `true` when an implicit ISA specification source is available without an explicit
+/// `--sleigh-dir` or environment override: the compiled-in Tier-1 bundle, or (outside `--secure`)
+/// an existing `$XDG_DATA_HOME/gndli/specs` directory or enabled on-demand spec auto-fetch.
+#[must_use]
+pub(crate) fn has_implicit_isa_source(sandbox: SandboxMode) -> bool {
+    gndli_agent::session::bundled_specs_enabled()
+        || (!sandbox.is_secure()
+            && (gndli_agent::discover_xdg_specs_dir().is_some()
+                || !gndli_agent::gndli_sleigh::is_spec_auto_fetch_disabled()))
 }
 
 /// Parse a `disasm --syntax` flavor (`sleigh`, `intel`, or `att`).

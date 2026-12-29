@@ -292,6 +292,121 @@ fn helpers_parse_hex_arch_and_sleigh_flag() {
 }
 
 #[test]
+fn resolve_sleigh_dir_ignores_xdg_and_honors_explicit_overrides() {
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "GNDLI_ARGS_TEST_SLEIGH_CHILD";
+    const EXPECTED_ENV: &str = "GNDLI_ARGS_TEST_SLEIGH_EXPECTED";
+
+    if let Ok(mode) = std::env::var(CHILD_ENV) {
+        let expected = std::env::var_os(EXPECTED_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        match mode.as_str() {
+            "xdg_only" => {
+                assert_eq!(resolve_sleigh_dir_for(None, SandboxMode::Standard), None);
+                assert_eq!(resolve_sleigh_dir_for(None, SandboxMode::Secure), None);
+                assert_eq!(
+                    resolve_sleigh_dir_for(Some(std::path::Path::new("")), SandboxMode::Standard),
+                    None
+                );
+            }
+            "env_override" => {
+                assert_eq!(
+                    resolve_sleigh_dir_for(None, SandboxMode::Standard),
+                    expected
+                );
+                assert_eq!(resolve_sleigh_dir_for(None, SandboxMode::Secure), expected);
+            }
+            "cli_wins" => {
+                let cli_path = expected.as_deref().expect("cli path");
+                assert_eq!(
+                    resolve_sleigh_dir_for(Some(cli_path), SandboxMode::Standard),
+                    expected
+                );
+            }
+            other => panic!("unexpected child mode: {other}"),
+        }
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("gndli_args_xdg_{}", std::process::id()));
+    let _rm = std::fs::remove_dir_all(&root);
+    let xdg_home = root.join("xdg");
+    let xdg_specs = xdg_home.join("gndli").join("specs");
+    let env_dir = root.join("env_sleigh");
+    let ghidra_dir = root.join("ghidra_sla");
+    let cli_dir = root.join("cli_sleigh");
+    std::fs::create_dir_all(&xdg_specs).expect("mkdir xdg specs");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    struct Case<'a> {
+        mode: &'a str,
+        sleigh_env: Option<&'a PathBuf>,
+        ghidra_env: Option<&'a PathBuf>,
+        expected: Option<&'a PathBuf>,
+    }
+    for case in [
+        Case {
+            mode: "xdg_only",
+            sleigh_env: None,
+            ghidra_env: None,
+            expected: None,
+        },
+        Case {
+            mode: "env_override",
+            sleigh_env: Some(&env_dir),
+            ghidra_env: Some(&ghidra_dir),
+            expected: Some(&env_dir),
+        },
+        Case {
+            mode: "env_override",
+            sleigh_env: None,
+            ghidra_env: Some(&ghidra_dir),
+            expected: Some(&ghidra_dir),
+        },
+        Case {
+            mode: "cli_wins",
+            sleigh_env: Some(&env_dir),
+            ghidra_env: None,
+            expected: Some(&cli_dir),
+        },
+    ] {
+        let mut cmd = Command::new(&exe);
+        let _args = cmd
+            .args([
+                "--exact",
+                "resolve_sleigh_dir_ignores_xdg_and_honors_explicit_overrides",
+                "--nocapture",
+            ])
+            .env_remove("GONDELI_SLEIGH_DIR")
+            .env_remove("GONDELI_GHIDRA_SLA_DIR")
+            .env_remove(EXPECTED_ENV)
+            .env("XDG_DATA_HOME", &xdg_home)
+            .env("HOME", &root)
+            .env(CHILD_ENV, case.mode);
+        if let Some(p) = case.sleigh_env {
+            let _e = cmd.env("GONDELI_SLEIGH_DIR", p);
+        }
+        if let Some(p) = case.ghidra_env {
+            let _e = cmd.env("GONDELI_GHIDRA_SLA_DIR", p);
+        }
+        if let Some(p) = case.expected {
+            let _e = cmd.env(EXPECTED_ENV, p);
+        }
+        let out = cmd.output().expect("spawn child");
+        assert!(
+            out.status.success(),
+            "mode={} failed: stderr={}",
+            case.mode,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _cleanup = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn parses_v2_ultra_flags_and_unpack() {
     use gndli_cli::args::{CliCommand, DecompileFormat, parse_args};
 

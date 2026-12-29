@@ -51,12 +51,13 @@ impl Sandbox {
         path.to_str().expect("utf-8 path").to_string()
     }
 
-    /// Run `gndli` with both SLEIGH env vars removed and clean XDG/HOME directories.
+    /// Run `gndli` offline with both SLEIGH env vars removed and clean XDG/HOME directories.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_gndli"))
             .args(args)
             .env_remove("GONDELI_SLEIGH_DIR")
             .env_remove("GONDELI_GHIDRA_SLA_DIR")
+            .env("GONDELI_OFFLINE", "1")
             .env("XDG_DATA_HOME", &self.xdg)
             .env("HOME", &self.home)
             .current_dir(&self.inputs)

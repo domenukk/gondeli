@@ -17,8 +17,8 @@ use gndli_core::{
 use gndli_loader::{LoadOptions, load_bytes, load_into};
 
 use crate::args::{
-    CliCommand, parse_hex_u64, parse_u64, reject_extra, resolve_sleigh_dir_for, split_flag,
-    take_positional, take_val,
+    CliCommand, has_implicit_isa_source, parse_hex_u64, parse_u64, reject_extra,
+    resolve_sleigh_dir_for, split_flag, take_positional, take_val,
 };
 use crate::args_sub::GlobalPolicy;
 use crate::commands::read_regular_file_bounded_checked;
@@ -470,7 +470,8 @@ pub(crate) fn cmd_debug_rca<W: Write>(args: &DebugRcaArgs, out: &mut W) -> Resul
 
     let mut notes = Vec::new();
     let resolved_sleigh = resolve_sleigh_dir_for(args.sleigh_dir.as_deref(), args.sandbox);
-    let has_isa_hint = resolved_sleigh.is_some() || args.cache.is_some();
+    let has_isa_hint =
+        resolved_sleigh.is_some() || args.cache.is_some() || has_implicit_isa_source(args.sandbox);
     let session = ProjectSession::with_paths(resolved_sleigh, args.cache.clone());
     session.set_sandbox_mode(args.sandbox)?;
     let _rev = session.load_db(db, Some(report.clone()))?;

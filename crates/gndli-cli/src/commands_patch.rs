@@ -23,7 +23,7 @@ use gndli_loader::{
 #[cfg(not(target_arch = "wasm32"))]
 use gndli_loader::{PatchExportOptions, patch_export_verified};
 
-use crate::args::resolve_sleigh_dir_for;
+use crate::args::{has_implicit_isa_source, resolve_sleigh_dir_for};
 use crate::args_patch::{AsmArgs, AsmOutputFormat, InjectPayload, PatchAction, PatchArgs};
 use crate::commands::{read_regular_file_bounded_checked, read_regular_file_bounded_with_mode};
 use crate::dto::{
@@ -989,15 +989,17 @@ pub(crate) fn load_isa_for_spec(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use gndli_agent::session::{bundled_resolve_language_id, load_bundled_isa};
+        use gndli_agent::AgentError;
+        use gndli_agent::session::load_language_from_default_sources;
         let Some(dir) = resolve_sleigh_dir_for(sleigh_dir, sandbox) else {
-            let lang = bundled_resolve_language_id(arch_spec).ok_or_else(|| {
-                CliError::runtime(format!(
-                    "SLEIGH language ID `{arch_spec}` requires --sleigh-dir or GONDELI_SLEIGH_DIR"
-                ))
-            })?;
-            return load_bundled_isa(lang, None)
-                .map_err(|err| CliError::runtime(format!("SLEIGH load failed: {err}")));
+            return load_language_from_default_sources(arch_spec, cache, sandbox).map_err(|err| {
+                match err {
+                    AgentError::NoIsaLoaded(msg) => CliError::runtime(format!(
+                        "SLEIGH language ID `{arch_spec}` requires --sleigh-dir or GONDELI_SLEIGH_DIR ({msg})"
+                    )),
+                    other => CliError::runtime(format!("SLEIGH load failed: {other}")),
+                }
+            });
         };
         sandbox.check_regular_dir(&dir)?;
         if sandbox.is_secure() {
@@ -1081,10 +1083,9 @@ fn build_isa_assembler(args: &AsmArgs) -> Result<Assembler, CliError> {
 
 pub(crate) fn cmd_asm<W: Write>(args: &AsmArgs, out: &mut W) -> Result<(), CliError> {
     let source = read_asm_source(args)?;
-    let has_isa_hint = args.sleigh_dir.is_some()
-        || args.cache.is_some()
-        || gndli_agent::session::bundled_specs_enabled()
-        || resolve_sleigh_dir_for(None, args.sandbox).is_some();
+    let has_isa_hint = args.cache.is_some()
+        || resolve_sleigh_dir_for(args.sleigh_dir.as_deref(), args.sandbox).is_some()
+        || has_implicit_isa_source(args.sandbox);
     let explicit_specs = args.sleigh_dir.is_some() || args.cache.is_some();
 
     let force_isa = args.sleigh_asm == Some(true)

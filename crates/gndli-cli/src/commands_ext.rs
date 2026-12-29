@@ -541,7 +541,17 @@ pub(crate) fn cmd_fuzz_libafl<W: Write, E: Write>(
     if let Some(ref sdir) = args.crashes_dir {
         cmd.arg("--crashes-dir").arg(sdir);
     }
-    if let Some(sleigh) = resolve_sleigh_dir_for(args.sleigh_dir.as_deref(), args.sandbox) {
+    // `gndli-fuzz` has no bundled specs or XDG discovery of its own; pass XDG only when no
+    // explicit override is set and `--secure` is off.
+    let libafl_sleigh =
+        resolve_sleigh_dir_for(args.sleigh_dir.as_deref(), args.sandbox).or_else(|| {
+            if args.sandbox.is_secure() {
+                None
+            } else {
+                gndli_agent::discover_xdg_specs_dir()
+            }
+        });
+    if let Some(sleigh) = libafl_sleigh {
         cmd.arg("--processors-dir").arg(sleigh);
     }
     if let Some(ref cache) = args.cache {
