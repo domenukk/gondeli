@@ -10,7 +10,7 @@ Gondeli (`gndli`) is a pure-Rust reverse-engineering, decompilation, and emulati
 
 ## Why Gondeli
 
-- **One CPU spec for static and dynamic work.** Any of Ghidra's 137+ SLEIGH architectures gets disassembly, assembly, decompilation, queries, and emulation from one spec, with no separate emulator backend to maintain. Common specs (x86/x64, AArch64, ARM, RISC-V, and MIPS) are compiled into the binary, so no Ghidra install is required.
+- **One CPU spec for static and dynamic work.** Any of Ghidra's 137+ SLEIGH architectures gets disassembly, assembly, decompilation, queries, and emulation from one spec, with no separate emulator backend to maintain. Common specs (x86/x64, AArch64, ARM, RISC-V, and MIPS) are compiled into the binary, and the remaining 124+ architectures auto-download on demand (BLAKE3-verified and compiled in pure Rust).
 - **Sanitizers and reverse debugging on stripped binaries.** Run unmodified targets under a zero-`RWX` multi-tier JIT (`cit` + Cranelift) with drop-in ASan/MSan/TSan/UBSan, byte-level taint, ~1 µs CoW snapshots, and time-travel GDB (`reverse-step` / `reverse-continue`).
 - **User-mode ELFs to multi-machine SoCs.** Execute Linux binaries with `PT_INTERP` and confined `--sysroot` trees, or boot full kernels and bare-metal firmware with Stage-1/2 MMUs, hypervisors (EL2, RISC-V H, AMD SVM), IOMMUs, bus firewalls, and Lua-scripted peripherals.
 - **Built for CLI, scripts, browsers, and agents.** Dual-licensed `MIT OR Apache-2.0` Rust accessible from the `gndli` CLI, Lua 5.4 hooks, Python and C11 SDKs, a standalone WebAssembly browser app, or an async stdio MCP server (with `--no-decompile` dynamic-only mode and `--secure-os` sandboxing).
@@ -36,7 +36,7 @@ cargo build --release -p gndli-cli
 ./target/release/gndli serve mcp
 ```
 
-Optional setup: `just install-links` creates standalone `gndli-objdump`, `gndli-disasm`, `gndli-asm`, and `gndli-mcp` links; `gndli spec install /path/to/Ghidra/Processors` installs the full 137-ISA spec tree.
+Optional setup: `just install-links` creates standalone `gndli-objdump`, `gndli-disasm`, `gndli-asm`, `gndli-run`, and `gndli-mcp` links; `gndli spec fetch --remote all` (or `gndli spec install /path/to/Ghidra/Processors`) pre-installs all 137+ processor specs offline.
 
 ## Capabilities
 

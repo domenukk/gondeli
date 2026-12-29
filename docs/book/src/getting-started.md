@@ -79,6 +79,7 @@ When `--sleigh-dir` is not passed explicitly, Gondeli looks for processor specs 
 2. `GONDELI_GHIDRA_SLA_DIR`
 3. `$XDG_DATA_HOME/gndli/specs` (or `$HOME/.local/share/gndli/specs`), skipped under `--secure`
 4. The built-in specs compiled into `gndli`
+5. On-demand BLAKE3-verified download into `$XDG_DATA_HOME/gndli/specs` (skipped under `--secure`, `GONDELI_OFFLINE=1`, or `GONDELI_NO_AUTO_FETCH=1`)
 
 ## Sandboxing and Dynamic-Only Mode
 
