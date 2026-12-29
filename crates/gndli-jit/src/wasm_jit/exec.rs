@@ -10,12 +10,13 @@
 
 use core::cell::Cell;
 use core::ptr;
-use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cit::FunctionKind;
 use cit::wasm::{WasmJitArena, WasmJitSlot, is_wasm_jit_available};
-use gndli_core::{AddrRange, Address, AddressSpaceId};
+use gndli_core::{
+    AddrRange, Address, AddressSpaceId, FastMap, FastSet, new_fast_map, new_fast_set,
+};
 use gndli_emu::{
     EmuExit, Emulator, MemAccessFault, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, SharedRamEpochs, SoftMmu,
 };
@@ -33,11 +34,13 @@ use super::{
     wasm_ctx_off,
 };
 
-const L1_SIZE: usize = 256;
+const L1_SIZE: usize = 4_096;
 const L1_MASK: usize = L1_SIZE - 1;
-const MAX_CACHED_SLOTS: usize = 2048;
-const MAX_HIT_ENTRIES: usize = 8192;
-const MAX_CHAIN_STEPS: usize = 4096;
+const MAX_CACHED_SLOTS: usize = 16_384;
+const MAX_HIT_ENTRIES: usize = 32_768;
+const MAX_CHAIN_STEPS: usize = 16_384;
+const MIN_CHAIN_REGS_BYTES: usize = 8_192;
+const MIN_CHAIN_UNIQ_BYTES: usize = 8_192;
 const PAGE_OFF_MASK: usize = PAGE_SIZE - 1;
 
 /// 48-byte, 8-byte-aligned `WasmJitCtx` buffer matching [`wasm_ctx_off`].
@@ -89,7 +92,7 @@ struct WasmL1Entry {
     min_unique_bytes: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct WasmBlockKey {
     pc: u64,
     ctx_w0: u32,
@@ -134,7 +137,8 @@ impl Drop for ActiveHostGuard {
 
 #[inline]
 const fn l1_slot(pc: u64, ctx_w0: u32) -> usize {
-    ((pc as usize) ^ ((pc >> 8) as usize) ^ (ctx_w0 as usize)) & L1_MASK
+    let mix = (pc >> 1) ^ (pc >> 13) ^ (ctx_w0 as u64).wrapping_mul(0x9e37_79b9);
+    (mix as usize) & L1_MASK
 }
 
 #[inline]
@@ -464,10 +468,10 @@ pub(crate) struct WasmJitExec {
     arena: WasmJitArena,
     ctx: Box<WasmJitCtxBuf>,
     tlb: Box<[WasmTlbEntry; WASM_TLB_ENTRIES]>,
-    l1: [WasmL1Entry; L1_SIZE],
-    slots: BTreeMap<WasmBlockKey, CompiledWasmSlot>,
-    hits: BTreeMap<WasmBlockKey, u32>,
-    rejected: BTreeSet<WasmBlockKey>,
+    l1: Box<[WasmL1Entry]>,
+    slots: FastMap<WasmBlockKey, CompiledWasmSlot>,
+    hits: FastMap<WasmBlockKey, u32>,
+    rejected: FastSet<WasmBlockKey>,
     last_mmu_id: Option<u64>,
     last_mmu_tlb_epoch: u64,
     last_shared_epochs: Option<SharedRamEpochs>,
@@ -487,10 +491,10 @@ impl WasmJitExec {
             arena: WasmJitArena::new(),
             ctx: Box::new(WasmJitCtxBuf::default()),
             tlb: Box::new([WasmTlbEntry::INVALID; WASM_TLB_ENTRIES]),
-            l1: [WasmL1Entry::default(); L1_SIZE],
-            slots: BTreeMap::new(),
-            hits: BTreeMap::new(),
-            rejected: BTreeSet::new(),
+            l1: vec![WasmL1Entry::default(); L1_SIZE].into_boxed_slice(),
+            slots: new_fast_map(),
+            hits: new_fast_map(),
+            rejected: new_fast_set(),
             last_mmu_id: None,
             last_mmu_tlb_epoch: 0,
             last_shared_epochs: None,
@@ -760,8 +764,8 @@ impl WasmJitExec {
                 }
             }
 
-            let req_regs = cur_entry.min_regs_bytes.max(1024);
-            let req_uniq = cur_entry.min_unique_bytes.max(4096);
+            let req_regs = cur_entry.min_regs_bytes.max(MIN_CHAIN_REGS_BYTES);
+            let req_uniq = cur_entry.min_unique_bytes.max(MIN_CHAIN_UNIQ_BYTES);
             let (raw_reason, total_retired, final_pc, final_ctx_w0, pending_exit, smc_events) = {
                 let (regs, unique, mmu, _shadow) =
                     emu.split_for_jit_with_shadow_mut(req_regs, req_uniq);
@@ -800,16 +804,16 @@ impl WasmJitExec {
                 let mut chain_retired = 0u64;
                 let mut chain_rem = remaining;
                 let mut last_reason = JitExitReason::NextBlock as u32;
+                self.ctx.unique_base = uniq_base;
+                self.ctx.tlb_base = tlb_base;
 
                 for _ in 0..MAX_CHAIN_STEPS {
                     self.ctx.next_pc = cur_pc;
                     self.ctx.insns_executed = 0;
                     self.ctx.icount_budget = chain_rem;
-                    self.ctx.unique_base = uniq_base;
                     self.ctx.exit_reason = 0;
                     self.ctx.next_ctx_w0 = cur_w0;
                     self.ctx.smc_pending = 0;
-                    self.ctx.tlb_base = tlb_base;
 
                     // SAFETY: `cur_entry.table_index` was verified via `WasmJitArena` CPT for
                     // `FunctionKind::User2` (`extern "C" fn(i32, i32) -> i32`); `regs_base`,
@@ -829,7 +833,8 @@ impl WasmJitExec {
                     if last_reason != JitExitReason::NextBlock as u32 || chain_rem == 0 {
                         break;
                     }
-                    let next_l1 = self.l1[l1_slot(cur_pc, cur_w0)];
+                    let slot_idx = l1_slot(cur_pc, cur_w0);
+                    let next_l1 = self.l1[slot_idx];
                     if next_l1.table_index != 0
                         && next_l1.pc == cur_pc
                         && next_l1.ctx_w0 == cur_w0
@@ -839,6 +844,28 @@ impl WasmJitExec {
                         stats.cache_hits = stats.cache_hits.saturating_add(1);
                         stats.l1_hits = stats.l1_hits.saturating_add(1);
                         cur_entry = next_l1;
+                        continue;
+                    }
+                    let next_key = WasmBlockKey {
+                        pc: cur_pc,
+                        ctx_w0: cur_w0,
+                    };
+                    if let Some(found) = self.slots.get(&next_key)
+                        && found.min_regs_bytes <= regs_len
+                        && found.min_unique_bytes <= uniq_len
+                        && let Some(tidx) = found.slot.resolve_verified_typed(FunctionKind::User2)
+                    {
+                        let refilled = WasmL1Entry {
+                            pc: cur_pc,
+                            ctx_w0: cur_w0,
+                            table_index: tidx,
+                            min_regs_bytes: found.min_regs_bytes,
+                            min_unique_bytes: found.min_unique_bytes,
+                        };
+                        self.l1[slot_idx] = refilled;
+                        stats.cache_hits = stats.cache_hits.saturating_add(1);
+                        stats.l1_misses = stats.l1_misses.saturating_add(1);
+                        cur_entry = refilled;
                         continue;
                     }
                     break;
