@@ -484,6 +484,11 @@ fn lower_inst(
     if !paired_excl_load && is_exclusive_load_mnemonic(isa.arch, &dec.mnemonic) {
         return bail("exclusive-load monitor arm");
     }
+    if !policy.inline_safe_callothers
+        && crate::direct_ram::wide16::is_atomic_insn_mnemonic(isa.arch, &dec.mnemonic)
+    {
+        return bail("atomic instruction intercept");
+    }
     if dec.delay_slot_bytes != 0 {
         return bail("delay-slot instruction");
     }

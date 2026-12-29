@@ -161,6 +161,8 @@ pub struct Chip {
     pub(crate) cortex_m_rt: Option<Arc<crate::periph::cortex_m::CortexMRuntime>>,
     pub(crate) has_user_code_injector: bool,
     pub(crate) has_virtio_device: bool,
+    pub(crate) sanitizer_suite: Option<Arc<Mutex<crate::kmemleak::SysSanitizerSuite>>>,
+    pub(crate) sanitizer_hooks_active: bool,
 }
 
 impl core::fmt::Debug for Chip {
@@ -260,6 +262,8 @@ impl Chip {
             cortex_m_rt: None,
             has_user_code_injector: false,
             has_virtio_device: false,
+            sanitizer_suite: None,
+            sanitizer_hooks_active: false,
         };
         chip.sync_mmu_mode();
         chip.reinstall_user_op_handler();

@@ -725,6 +725,34 @@ pub trait JitMmioHook {
 
     /// Attempt to write `size` (`1 | 2 | 4 | 8`) little-endian bytes from `value` to physical MMIO `addr`.
     fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool;
+
+    /// Returns `true` when this hook observes every guest RAM load and store (suppressing inline
+    /// native TLB population and cooperative direct-RAM fast paths so JIT helpers invoke
+    /// [`Self::on_ram_read`] and [`Self::on_ram_write`] on every RAM access while keeping ALU,
+    /// register, and control-flow execution compiled in JIT).
+    #[inline]
+    fn observes_ram(&self) -> bool {
+        false
+    }
+
+    /// Invoked after a default-space guest RAM load of `size` bytes succeeds at `(pc, addr)`.
+    #[inline]
+    fn on_ram_read(&mut self, _pc: u64, _addr: u64, _size: u32, _is_atomic: bool) {}
+
+    /// Invoked after a default-space guest RAM store of `size` bytes succeeds at `(pc, addr)`.
+    #[inline]
+    fn on_ram_write(&mut self, _pc: u64, _addr: u64, _size: u32, _is_atomic: bool) {}
+}
+
+impl JitStats {
+    /// Total compiled JIT block entries dispatched across Tier-1, Tier-2, and WebAssembly tiers.
+    #[inline]
+    #[must_use]
+    pub const fn jit_blocks_executed(&self) -> u64 {
+        self.tier1_entries
+            .saturating_add(self.tier2_entries)
+            .saturating_add(self.wasm_entries)
+    }
 }
 
 impl Default for JitStats {

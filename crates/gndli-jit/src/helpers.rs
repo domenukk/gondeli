@@ -161,7 +161,7 @@ impl JitHostState<'_, '_, '_> {
     }
 
     fn fill_read_tlb(&mut self, guest_addr: u64) {
-        if !self.allow_tlb || self.tlb_read.is_null() || self.tlb_len == 0 {
+        if !self.allow_tlb || self.observes_ram() || self.tlb_read.is_null() || self.tlb_len == 0 {
             return;
         }
         let page_base = guest_addr & GUEST_PAGE_TAG_MASK;
@@ -179,44 +179,6 @@ impl JitHostState<'_, '_, '_> {
                 }
             }
             self.install_read_entry(page_base, pfn, host_base, also_writable);
-        }
-    }
-
-    pub(crate) fn clear_occupied_pair(&mut self, a: *mut NativeTlbEntry, b: *mut NativeTlbEntry) {
-        if !self.tlb_occ.is_null() {
-            let words = self.tlb_len.div_ceil(64);
-            // SAFETY: `self.tlb_occ` holds `words` valid `u64`s and `a`/`b` (when non-null) hold
-            // `self.tlb_len` exclusively owned `NativeTlbEntry` slots; only bits `< self.tlb_len`
-            // are ever set in `tlb_occ`. Bits stay set because the sibling table may remain live.
-            unsafe {
-                for w in 0..words {
-                    let mut bits = ptr::read(self.tlb_occ.add(w));
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let idx = (w << 6) | bit;
-                        if !a.is_null() {
-                            ptr::write(a.add(idx), NativeTlbEntry::INVALID);
-                        }
-                        if !b.is_null() {
-                            ptr::write(b.add(idx), NativeTlbEntry::INVALID);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        // SAFETY: `a` and `b` (when non-null) each point to `self.tlb_len` writable
-        // `NativeTlbEntry` slots exclusively owned by `JitEngine` for this synchronous JIT call.
-        unsafe {
-            for idx in 0..self.tlb_len {
-                if !a.is_null() {
-                    ptr::write(a.add(idx), NativeTlbEntry::INVALID);
-                }
-                if !b.is_null() {
-                    ptr::write(b.add(idx), NativeTlbEntry::INVALID);
-                }
-            }
         }
     }
 
@@ -281,7 +243,7 @@ impl JitHostState<'_, '_, '_> {
     }
 
     fn fill_write_tlb(&mut self, guest_addr: u64) {
-        if !self.allow_tlb || self.tlb_write.is_null() || self.tlb_len == 0 {
+        if !self.allow_tlb || self.observes_ram() || self.tlb_write.is_null() || self.tlb_len == 0 {
             return;
         }
         let page_base = guest_addr & GUEST_PAGE_TAG_MASK;
@@ -410,7 +372,9 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
         let sz = size as usize;
         let page_off = addr & (4_096 - 1);
         let in_page = page_off + u64::from(size) <= 4_096;
-        let tried_fast = in_page && host.allow_tlb && !host.tlb_read.is_null() && host.tlb_len != 0;
+        let observes = host.observes_ram();
+        let tried_fast =
+            !observes && in_page && host.allow_tlb && !host.tlb_read.is_null() && host.tlb_len != 0;
         if tried_fast && let Some(val) = host.try_fast_load_and_fill(addr, page_off as usize, sz) {
             return val;
         }
@@ -443,9 +407,9 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
         };
         match read_res {
             Ok(()) => {
-                // Only retry TLB fill after `read_bytes` when live paging may have updated an
-                // accessed bit (or when `try_fast_load_and_fill` was not attempted).
-                if in_page
+                if observes {
+                    host.notify_ram_read(ctx_ref.next_pc, addr, size);
+                } else if in_page
                     && (!tried_fast || host.mmu.paging_enabled())
                     && !host
                         .mmu
@@ -519,7 +483,11 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
         let host = unsafe { &mut *ctx_ref.emu_ptr.cast::<JitHostState<'_, '_, '_>>() };
         let bytes = value.to_le_bytes();
         let sz = size as usize;
-        if host.shared_direct.is_active() && host.try_shared_store_and_fill(addr, &bytes[..sz]) {
+        let observes = host.observes_ram();
+        if !observes
+            && host.shared_direct.is_active()
+            && host.try_shared_store_and_fill(addr, &bytes[..sz])
+        {
             return STORE_STATUS_OK;
         }
         let guest = Address {
@@ -545,11 +513,15 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
                 if host.mmu.tlb_epoch() != epoch_before {
                     host.invalidate_read_range(addr, u64::from(size));
                 }
+                if observes {
+                    host.notify_ram_write(ctx_ref.next_pc, addr, size);
+                }
                 if host.mmu.has_smc_events() {
                     host.invalidate_write_range(addr, u64::from(size));
                     STORE_STATUS_SMC
                 } else {
-                    if in_page
+                    if !observes
+                        && in_page
                         && !host
                             .mmu
                             .is_unpaged_shared_page(host.default_space, addr >> 12)
@@ -637,7 +609,13 @@ pub(crate) unsafe extern "C" fn helper_space_load(
             h.mmu
                 .read_space_bytes(space, addr, wordsize, &mut buf[..sz])
         }) {
-            Ok(()) => u64::from_le_bytes(buf),
+            Ok(()) => {
+                if space == host.default_space && host.observes_ram() {
+                    let byte_addr = addr.saturating_mul(u64::from(wordsize));
+                    host.notify_ram_read(ctx_ref.next_pc, byte_addr, size);
+                }
+                u64::from_le_bytes(buf)
+            }
             Err(err) => {
                 record_mem_fault(ctx_ref, host, err);
                 0u64
@@ -691,6 +669,10 @@ pub(crate) unsafe extern "C" fn helper_space_store(
             .with_shared_released(|h| h.mmu.write_space_bytes(space, addr, wordsize, &bytes[..sz]))
         {
             Ok(()) => {
+                if space == host.default_space && host.observes_ram() {
+                    let byte_addr = addr.saturating_mul(u64::from(wordsize));
+                    host.notify_ram_write(ctx_ref.next_pc, byte_addr, size);
+                }
                 if host.mmu.has_smc_events() {
                     STORE_STATUS_SMC
                 } else {
@@ -901,7 +883,9 @@ pub(crate) unsafe extern "C" fn helper_mem_load_pair(ctx: *mut JitContext, addr:
         }
         match host.with_shared_released(|h| h.mmu.read_bytes(guest, &mut buf)) {
             Ok(()) => {
-                if (addr & (4_096 - 1)) + 16 <= 4_096 {
+                if host.observes_ram() {
+                    host.notify_ram_read(ctx_ref.next_pc, addr, 16);
+                } else if (addr & (4_096 - 1)) + 16 <= 4_096 {
                     host.fill_read_tlb(addr);
                 }
                 let lo = u64::from_le_bytes([
@@ -1114,7 +1098,11 @@ unsafe fn helper_write_default_bytes(ctx: *mut JitContext, addr: u64, bytes: &[u
         }
         // SAFETY: `emu_ptr` was initialized from `&mut JitHostState` in `JitEngine::run`.
         let host = unsafe { &mut *ctx_ref.emu_ptr.cast::<JitHostState<'_, '_, '_>>() };
-        if host.shared_direct.is_active() && host.try_shared_store_and_fill(addr, bytes) {
+        let observes = host.observes_ram();
+        if !observes
+            && host.shared_direct.is_active()
+            && host.try_shared_store_and_fill(addr, bytes)
+        {
             return STORE_STATUS_OK;
         }
         let guest = Address {
@@ -1128,11 +1116,14 @@ unsafe fn helper_write_default_bytes(ctx: *mut JitContext, addr: u64, bytes: &[u
                 if host.mmu.tlb_epoch() != epoch_before {
                     host.invalidate_read_range(addr, len);
                 }
+                if observes {
+                    host.notify_ram_write(ctx_ref.next_pc, addr, bytes.len() as u32);
+                }
                 if host.mmu.has_smc_events() {
                     host.invalidate_write_range(addr, len);
                     STORE_STATUS_SMC
                 } else {
-                    if (addr & (4_096 - 1)) + len <= 4_096 {
+                    if !observes && (addr & (4_096 - 1)) + len <= 4_096 {
                         host.fill_write_tlb(addr);
                     }
                     STORE_STATUS_OK

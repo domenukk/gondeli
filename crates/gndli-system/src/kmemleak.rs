@@ -788,29 +788,60 @@ pub struct DomainSwitchReport {
 }
 
 impl Chip {
-    /// Attach (or detach with `None`) a shared [`SysSanitizerSuite`] to this chip.
-    ///
-    /// Installs a [`SysSanitizerInjector`] through [`Self::set_code_injector`] so guest RAM reads
-    /// and writes feed enabled `KASAN`, `KMSAN`, and `KTSAN` detectors. When at least one
-    /// per-access detector is active, disables any attached [`gndli_jit::JitEngine`] so execution
-    /// runs through the Tier-0 interpreter where `CodeInjector` callbacks fire.
-    pub fn attach_sanitizer_suite(&mut self, suite: Option<Arc<Mutex<SysSanitizerSuite>>>) {
-        match suite {
-            Some(shared) => {
-                let needs_hooks = match shared.lock() {
-                    Ok(guard) => guard.has_active_hooks(),
-                    Err(_poisoned) => false,
-                };
-                if needs_hooks {
-                    self.jit = None;
-                }
-                let injector = SysSanitizerInjector::new(self.id, self.default_space(), shared);
-                self.set_code_injector(Some(Box::new(injector)));
-            }
-            None => {
-                self.set_code_injector(None);
+    /// Return `true` when an attached [`SysSanitizerSuite`] has at least one per-access hook
+    /// (`KASAN`, `KMSAN`, or `KTSAN`) enabled.
+    pub(crate) fn sanitizer_has_active_hooks(&self) -> bool {
+        let Some(ref suite) = self.sanitizer_suite else {
+            return false;
+        };
+        match suite.lock() {
+            Ok(guard) => guard.has_active_hooks(),
+            Err(_poisoned) => false,
+        }
+    }
+
+    /// Synchronize the attached [`gndli_jit::JitEngine`] with the current per-access sanitizer
+    /// hook state: keeps JIT enabled while flushing cached inline data TLBs and enabling
+    /// `INTERCEPT_CALLOTHER` whenever `KASAN`/`KMSAN`/`KTSAN` hooks are active so RAM accesses
+    /// route through the JIT memory observer and atomic instructions report exact `is_atomic`.
+    pub(crate) fn sync_sanitizer_jit(&mut self) -> Result<bool, SysError> {
+        let active = self.sanitizer_has_active_hooks();
+        if active == self.sanitizer_hooks_active {
+            return Ok(active);
+        }
+        let has_overlay = self.has_user_op_overlay();
+        if let Some(jit) = self.jit.as_mut() {
+            if active {
+                let _evicted = jit.flush_data_tlbs(&self.emu)?;
+                let mask = jit.intercept_mask() | gndli_jit::INTERCEPT_CALLOTHER;
+                jit.set_intercept_mask(mask);
+            } else if !has_overlay {
+                let mask = jit.intercept_mask() & !gndli_jit::INTERCEPT_CALLOTHER;
+                jit.set_intercept_mask(mask);
             }
         }
+        self.sanitizer_hooks_active = active;
+        Ok(active)
+    }
+
+    /// Attach (or detach with `None`) a shared [`SysSanitizerSuite`] to this chip.
+    ///
+    /// Installs a [`SysSanitizerInjector`] for Tier-0 / atomic / MMIO paths and keeps any
+    /// attached [`gndli_jit::JitEngine`] active: when per-access detectors (`KASAN`, `KMSAN`, or
+    /// `KTSAN`) are enabled, inline native TLB population is bypassed so every JIT RAM load/store
+    /// reports into `suite` while ALU, register, and branch logic remain JIT-compiled.
+    pub fn attach_sanitizer_suite(&mut self, suite: Option<Arc<Mutex<SysSanitizerSuite>>>) {
+        self.sanitizer_suite = suite.clone();
+        match suite {
+            Some(shared) => {
+                let injector = SysSanitizerInjector::new(self.id, self.default_space(), shared);
+                self.set_internal_code_injector(Some(Box::new(injector)));
+            }
+            None => {
+                self.set_internal_code_injector(None);
+            }
+        }
+        let _sync_res = self.sync_sanitizer_jit();
     }
 
     /// Run `kmemleak` from `suite` over this chip's memory (using live VA translation when paging

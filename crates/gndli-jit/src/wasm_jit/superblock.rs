@@ -140,6 +140,7 @@ pub fn compile_superblock_to_wasm(
 /// Returns [`JitError::UnsupportedBlock`] if `blocks` is empty or `blocks[0].insts` is empty,
 /// [`JitError::InvalidBlock`] if any instruction index is out of range, or [`JitError::WasmBuild`]
 /// if module encoding fails.
+// PUBLIC-SDK: Re-exported by `gndli_jit` for external Wasm JIT host callers and integration tests.
 pub fn compile_opt_unit_for_host(
     blocks: &[OptBlock],
     opts: WasmCompileOptions,

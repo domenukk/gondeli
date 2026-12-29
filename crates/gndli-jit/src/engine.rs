@@ -549,7 +549,7 @@ impl JitEngine {
                 }
             };
 
-            let t1_avail = cfg!(target_arch = "x86_64");
+            let t1_avail = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
             let t2_avail = {
                 #[cfg(feature = "cranelift")]
                 {
@@ -717,7 +717,7 @@ impl JitEngine {
                     callother_epoch: self.callother_epoch,
                     spec_digest,
                 };
-                let use_t1_ibtc = t1_avail && self.config.enable_t1;
+                let use_t1_ibtc = t1_avail && self.config.enable_t1 && cfg!(target_arch = "x86_64");
                 let is_arm_it = matches!(
                     emu.isa_info().arch,
                     gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb

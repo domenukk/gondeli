@@ -5,15 +5,15 @@
 
 use core::cell::Cell;
 use core::hash::{Hash, Hasher};
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use std::sync::Arc;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use cit::SlabPoolClass;
 use cit::{CodePointerHandle64, DynamicL1Cache, ExecutableSlabSlot, FunctionKind, JitPageArena};
 use gndli_core::{Address, AddressSpaceId, FastHasher};
 use gndli_emu::Emulator;
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use gndli_sleigh::{ContextState, DecodedInst, PcodeOp};
 
 use crate::abi::{CompactBlockKey, JitStats};
@@ -208,8 +208,22 @@ pub(crate) fn build_bp_trampoline(
     Ok(Some(slot))
 }
 
+/// Allocates the shared AArch64 trampoline that transfers a patchable entry hook site (`BL`)
+/// to `hook_addr` and records the returned exit reason in `JitContext::exit_reason`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn build_bp_trampoline(
+    arena: &JitPageArena,
+    hook_addr: usize,
+) -> Result<Option<ExecutableSlabSlot>, JitError> {
+    let bytes = crate::tier1_a64::encode_bp_trampoline(hook_addr as u64)?;
+    let slot = arena
+        .alloc_exec_typed_in_class(&bytes, FunctionKind::RuntimeHelper, SlabPoolClass::Cold)
+        .map_err(|err| JitError::Arena(err.to_string()))?;
+    Ok(Some(slot))
+}
+
 /// Trampoline stub on host architectures without inline Tier-1 breakpoint hook sites.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn build_bp_trampoline(
     _arena: &JitPageArena,
     _hook_addr: usize,
@@ -220,7 +234,7 @@ pub(crate) fn build_bp_trampoline(
 /// Lifts a single straight-line guest basic block starting at `(start, start_ctx)` directly
 /// from `Emulator`'s verified shared decode cache (zero `DecodedInst` clones, zero duplicate
 /// instruction fetches, and zero per-instruction `blake3` hashes).
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 pub(crate) fn lift_shared_block(
     emu: &mut Emulator,
     start: Address,
@@ -656,6 +670,22 @@ pub(crate) fn into_chain_exits(
         .collect()
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn into_chain_exits(
+    resolved: Vec<crate::tier1_a64::ResolvedChainExit>,
+) -> Vec<crate::runtime::ChainExit> {
+    resolved
+        .into_iter()
+        .map(|e| crate::runtime::ChainExit {
+            target_pc: e.target_pc,
+            patch_offset: e.patch_offset,
+            kind: e.kind,
+            fallback_offset: e.fallback_offset,
+            linked_target: None,
+        })
+        .collect()
+}
+
 #[cfg(feature = "cranelift")]
 pub(crate) fn tier2_into_chain_exits(
     resolved: Vec<crate::tier2_stubs::Tier2ChainExit>,
@@ -672,7 +702,7 @@ pub(crate) fn tier2_into_chain_exits(
         .collect()
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 fn decoded_terminates_block(
     decoded: &gndli_sleigh::DecodedInst,
     const_space: AddressSpaceId,

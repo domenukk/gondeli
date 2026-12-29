@@ -62,24 +62,32 @@ impl CodeInjector for MmioBridgeInjector {
     }
 
     fn on_mem_read(&mut self, addr: Address, size: u32) {
+        self.on_mem_read_atomic(addr, size, false);
+    }
+
+    fn on_mem_read_atomic(&mut self, addr: Address, size: u32, is_atomic: bool) {
         if self.capture.capturing.load(Ordering::Relaxed)
             && let Ok(mut r) = self.capture.reads.lock()
         {
             r.push((addr, size));
         }
         if let Some(inner) = self.inner.as_deref_mut() {
-            inner.on_mem_read(addr, size);
+            inner.on_mem_read_atomic(addr, size, is_atomic);
         }
     }
 
     fn on_mem_write(&mut self, addr: Address, size: u32) {
+        self.on_mem_write_atomic(addr, size, false);
+    }
+
+    fn on_mem_write_atomic(&mut self, addr: Address, size: u32, is_atomic: bool) {
         if self.capture.capturing.load(Ordering::Relaxed)
             && let Ok(mut w) = self.capture.writes.lock()
         {
             w.push((addr, size));
         }
         if let Some(inner) = self.inner.as_deref_mut() {
-            inner.on_mem_write(addr, size);
+            inner.on_mem_write_atomic(addr, size, is_atomic);
         }
     }
 
@@ -556,18 +564,20 @@ fn set_mmio_watchpoint(
 /// single-scalar reads and writes on non-VirtIO, non-PPB peripherals.
 #[cfg(any(feature = "jit", feature = "wasm-jit"))]
 pub(crate) struct ChipFastMmio<'a> {
+    pub(crate) allow_fast_mmio: bool,
     pub(crate) chip_id: crate::ChipId,
     pub(crate) bus: &'a mut crate::bus::BusRouter,
     pub(crate) security: crate::SecurityState,
     pub(crate) priv_lvl: u8,
     pub(crate) is_cortex_m: bool,
     pub(crate) has_virtio: bool,
+    pub(crate) sanitizer: Option<&'a Arc<Mutex<crate::kmemleak::SysSanitizerSuite>>>,
 }
 
 #[cfg(any(feature = "jit", feature = "wasm-jit"))]
 impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     fn try_read(&mut self, addr: u64, size: u32) -> Option<u64> {
-        if self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
+        if !self.allow_fast_mmio || self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
             return None;
         }
         if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
@@ -589,7 +599,7 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     }
 
     fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool {
-        if self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
+        if !self.allow_fast_mmio || self.has_virtio || (self.is_cortex_m && addr >= 0xE000_0000) {
             return false;
         }
         if !matches!(size, 1 | 2 | 4 | 8) || !self.bus.fully_covered_single(addr, u64::from(size)) {
@@ -606,9 +616,39 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
         let bytes = value.to_le_bytes();
         self.bus.write(&txn, &bytes[..size as usize]).is_ok()
     }
+
+    fn observes_ram(&self) -> bool {
+        self.sanitizer.is_some()
+    }
+
+    fn on_ram_read(&mut self, pc: u64, addr: u64, size: u32, is_atomic: bool) {
+        if let Some(suite) = self.sanitizer
+            && let Ok(mut guard) = suite.lock()
+        {
+            guard.record_read(self.chip_id, pc, addr, size, is_atomic);
+        }
+    }
+
+    fn on_ram_write(&mut self, pc: u64, addr: u64, size: u32, is_atomic: bool) {
+        if let Some(suite) = self.sanitizer
+            && let Ok(mut guard) = suite.lock()
+        {
+            guard.record_write(self.chip_id, pc, addr, size, is_atomic);
+        }
+    }
 }
 
 impl Chip {
+    /// Install an internal [`CodeInjector`] (such as `SysSanitizerInjector`) while leaving
+    /// `has_user_code_injector` untouched so fast MMIO bridging stays accurate.
+    pub(crate) fn set_internal_code_injector(&mut self, injector: Option<Box<dyn CodeInjector>>) {
+        self.emu
+            .set_code_injector(Some(Box::new(MmioBridgeInjector {
+                capture: Arc::clone(&self.mmio_capture),
+                inner: injector,
+            })));
+    }
+
     /// Diagnose how Tier-2 JIT lowering classifies a single instruction at `(addr, ctx_w0)`.
     #[must_use]
     pub fn diagnose_jit_inst(&mut self, addr: Address, ctx_w0: u32) -> String {
@@ -620,32 +660,50 @@ impl Chip {
 
     /// Execute one JIT slice on `self`, enabling the direct single-scalar MMIO hook when paging,
     /// user watchpoints, user code injectors, stub overrides, VirtIO, and guarded extensions are
-    /// inactive.
+    /// inactive, and attaching the active [`crate::kmemleak::SysSanitizerSuite`] RAM observer when
+    /// per-access sanitizer hooks (`KASAN`/`KMSAN`/`KTSAN`) are enabled.
     pub(crate) fn run_jit_slice(&mut self, max_insns: u64) -> Result<EmuExit, SysError> {
+        let san_active = self.sync_sanitizer_jit()?;
         #[cfg(any(feature = "jit", feature = "wasm-jit"))]
         let priv_lvl = self.priv_level();
+        #[cfg(not(any(feature = "jit", feature = "wasm-jit")))]
+        let _unused_san = san_active;
         let Some(jit) = self.jit.as_mut() else {
             return Ok(self.emu.run(max_insns));
         };
         #[cfg(any(feature = "jit", feature = "wasm-jit"))]
-        if !self.has_user_code_injector
-            && !self.has_virtio_device
-            && self.user_watchpoints.is_empty()
-            && self.guarded_ext.is_none()
-            && self.bus.stub_overrides().is_empty()
-            && !self.emu.mmu().paging_enabled()
         {
-            let mut hook = ChipFastMmio {
-                chip_id: self.id,
-                has_virtio: false,
-                bus: &mut self.bus,
-                security: self.security,
-                priv_lvl,
-                is_cortex_m: self.cortex_m_rt.is_some(),
+            #[cfg(target_family = "wasm")]
+            if san_active {
+                let _unused_jit = jit;
+                return Ok(self.emu.run(max_insns));
+            }
+            let allow_fast_mmio = !self.has_user_code_injector
+                && !self.has_virtio_device
+                && self.user_watchpoints.is_empty()
+                && self.guarded_ext.is_none()
+                && self.bus.stub_overrides().is_empty()
+                && !self.emu.mmu().paging_enabled();
+            let sanitizer = if san_active {
+                self.sanitizer_suite.as_ref()
+            } else {
+                None
             };
-            return jit
-                .run_with_mmio(&mut self.emu, max_insns, &mut hook)
-                .map_err(SysError::from);
+            if allow_fast_mmio || sanitizer.is_some() {
+                let mut hook = ChipFastMmio {
+                    allow_fast_mmio,
+                    chip_id: self.id,
+                    has_virtio: self.has_virtio_device,
+                    bus: &mut self.bus,
+                    security: self.security,
+                    priv_lvl,
+                    is_cortex_m: self.cortex_m_rt.is_some(),
+                    sanitizer,
+                };
+                return jit
+                    .run_with_mmio(&mut self.emu, max_insns, &mut hook)
+                    .map_err(SysError::from);
+            }
         }
         jit.run(&mut self.emu, max_insns).map_err(SysError::from)
     }

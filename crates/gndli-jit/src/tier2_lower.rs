@@ -24,8 +24,62 @@ use crate::tier2_mem::{
     emit_zero_cache_line, invalidate_cached_all_in_block, invalidate_cached_reg,
 };
 
+impl LowerEnv {
+    #[inline]
+    pub(crate) fn store_cur_inst_pc(&self, b: &mut FunctionBuilder<'_>) {
+        let pc = b.ins().iconst(types::I64, self.cur_inst_pc as i64);
+        let _st = b
+            .ins()
+            .store(self.flags.vm, pc, self.ctx_ptr, ctx_off::NEXT_PC as i32);
+    }
+
+    #[inline]
+    fn call_frame_raw<const OFF: usize>(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        sig: cranelift_codegen::ir::SigRef,
+        args: &[cranelift_codegen::ir::Value],
+        ret_ty: types::Type,
+    ) -> cranelift_codegen::ir::Value {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        if self.use_preserve_all {
+            return self.call_helper::<OFF>(b, sig, args, ret_ty);
+        }
+        let _ignored = ret_ty;
+        self.store_cur_inst_pc(b);
+        let fn_ptr = b
+            .ins()
+            .load(self.ptr_ty, self.flags.vm_ro, self.ctx_ptr, OFF as i32);
+        let call = b.ins().call_indirect(sig, fn_ptr, args);
+        b.inst_results(call)[0]
+    }
+
+    /// Invokes a `u32`-returning cold runtime helper stored in `ShadowJitFrame` at offset `OFF`.
+    #[inline]
+    pub(crate) fn call_frame_helper<const OFF: usize>(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        sig: cranelift_codegen::ir::SigRef,
+        args: &[cranelift_codegen::ir::Value],
+    ) -> cranelift_codegen::ir::Value {
+        self.call_frame_raw::<OFF>(b, sig, args, types::I32)
+    }
+
+    /// Invokes a `u64`-returning cold runtime helper stored in `ShadowJitFrame` at offset `OFF`.
+    #[inline]
+    pub(crate) fn call_frame_helper_i64<const OFF: usize>(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        sig: cranelift_codegen::ir::SigRef,
+        args: &[cranelift_codegen::ir::Value],
+    ) -> cranelift_codegen::ir::Value {
+        self.call_frame_raw::<OFF>(b, sig, args, types::I64)
+    }
+}
+
 /// Lowers one [`OptInst`]. Returns `true` if control unconditionally left the enclosing node.
 pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: &OptInst) -> bool {
+    env.cur_inst_pc = inst.pc;
     let retired_before = u64::from(inst.insn_index);
     let retired_after = retired_before + 1;
     let OptInstKind::Ops {

@@ -998,7 +998,10 @@ fn genter_gexit_rejects_el0_and_roundtrips_snapshot_v4() {
         .expect("vbar");
     write_word(&mut el0, CODE_BASE, A64_INSN_GENTER);
     write_word(&mut el0, EL1_LOWER_SYNC, A64_INSN_NOP);
-    let _ = el0.run_instructions(1).expect("run el0");
+    assert_eq!(
+        el0.run_instructions(1).expect("run el0"),
+        SysExit::QuantumLimit
+    );
     assert_eq!(el0.emu().pc().offset, EL1_LOWER_SYNC + 4);
     assert_eq!(el0.guarded_ext().expect("ext").level(), GuardedLevel::None);
 
@@ -1014,7 +1017,10 @@ fn genter_gexit_rejects_el0_and_roundtrips_snapshot_v4() {
 
     let mut machine = Machine::new();
     machine.add_chip(chip).expect("add chip");
-    let _ = machine.step_chip(ChipId(0), 1).expect("enter gl2");
+    assert_eq!(
+        machine.step_chip(ChipId(0), 1).expect("enter gl2"),
+        SysExit::QuantumLimit
+    );
     {
         let c = machine.chip(ChipId(0)).expect("chip");
         assert_eq!(c.guarded_ext().expect("ext").level(), GuardedLevel::Gl2);
@@ -1041,7 +1047,10 @@ fn genter_gexit_rejects_el0_and_roundtrips_snapshot_v4() {
         GuardedLevel::Gl2
     );
 
-    let _ = fresh.step_chip(ChipId(0), 1).expect("exit gl2");
+    assert_eq!(
+        fresh.step_chip(ChipId(0), 1).expect("exit gl2"),
+        SysExit::QuantumLimit
+    );
     let c = fresh.chip(ChipId(0)).expect("c");
     assert_eq!(c.guarded_ext().expect("ext").level(), GuardedLevel::None);
     assert_eq!(c.emu().pc().offset, CODE_BASE + 8);
@@ -1051,7 +1060,10 @@ fn genter_gexit_rejects_el0_and_roundtrips_snapshot_v4() {
     gl1.set_priv_level(Some(1));
     write_word(&mut gl1, CODE_BASE, A64_INSN_GENTER);
     write_word(&mut gl1, GL1_VBAR, A64_INSN_NOP);
-    let _ = gl1.run_instructions(1).expect("enter gl1");
+    assert_eq!(
+        gl1.run_instructions(1).expect("enter gl1"),
+        SysExit::QuantumLimit
+    );
     assert_eq!(gl1.guarded_ext().expect("ext").level(), GuardedLevel::Gl1);
 
     let mut bad_exit = make_chip_with_guarded(GL1_VBAR, GL2_VBAR, true);

@@ -16,7 +16,7 @@ use crate::abi::{
 use crate::pcode_opt::{OptOperand, width_mask};
 use crate::tier1_x86::{
     FRAME_BYTES, SMC_PENDING_OFF, emit_check_store_status, emit_commit_counts,
-    emit_probe_write_tlb_rsi, load_operand,
+    emit_probe_write_tlb_rsi, emit_store_next_pc, load_operand,
 };
 use crate::tier2_ibtc::{
     IBTC_ENTRY_PTR_OFF, IBTC_HASH_SHIFT, IBTC_MASK, IBTC_SET_SHIFT, IBTC_WAY1_PC_OFF,
@@ -34,6 +34,7 @@ pub(crate) fn emit_store_ram_span(
     src_unique: u32,
     byte_len: u8,
     fault_lbl: Label,
+    inst_pc: u64,
 ) {
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
@@ -66,6 +67,7 @@ pub(crate) fn emit_store_ram_span(
     asm.mov_rr(Reg::Rdi, Reg::R12);
     asm.mov_ri32(Reg::Rdx, src_unique);
     asm.mov_ri32(Reg::Rcx, u32::from(byte_len));
+    emit_store_next_pc(asm, inst_pc);
     asm.call_mem(Reg::R12, shadow_frame_off::STORE_SPAN as i32);
     emit_check_store_status(asm, fault_lbl);
     asm.bind(done_lbl);

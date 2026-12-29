@@ -309,6 +309,69 @@ impl<'r> SharedDirectState<'r> {
 
 #[cfg(not(target_family = "wasm"))]
 impl JitHostState<'_, '_, '_> {
+    pub(crate) fn clear_occupied_pair(&mut self, a: *mut NativeTlbEntry, b: *mut NativeTlbEntry) {
+        if !self.tlb_occ.is_null() {
+            let words = self.tlb_len.div_ceil(64);
+            // SAFETY: `self.tlb_occ` holds `words` valid `u64`s and `a`/`b` (when non-null) hold
+            // `self.tlb_len` exclusively owned `NativeTlbEntry` slots; only bits `< self.tlb_len`
+            // are ever set in `tlb_occ`. Bits stay set because the sibling table may remain live.
+            unsafe {
+                for w in 0..words {
+                    let mut bits = ptr::read(self.tlb_occ.add(w));
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let idx = (w << 6) | bit;
+                        if !a.is_null() {
+                            ptr::write(a.add(idx), NativeTlbEntry::INVALID);
+                        }
+                        if !b.is_null() {
+                            ptr::write(b.add(idx), NativeTlbEntry::INVALID);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // SAFETY: `a` and `b` (when non-null) each point to `self.tlb_len` writable
+        // `NativeTlbEntry` slots exclusively owned by `JitEngine` for this synchronous JIT call.
+        unsafe {
+            for idx in 0..self.tlb_len {
+                if !a.is_null() {
+                    ptr::write(a.add(idx), NativeTlbEntry::INVALID);
+                }
+                if !b.is_null() {
+                    ptr::write(b.add(idx), NativeTlbEntry::INVALID);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observes_ram(&self) -> bool {
+        self.mmio
+            .as_deref()
+            .is_some_and(crate::abi::JitMmioHook::observes_ram)
+    }
+
+    #[inline]
+    pub(crate) fn notify_ram_read(&mut self, pc: u64, addr: u64, size: u32) {
+        self.with_shared_released(|h| {
+            if let Some(hook) = h.mmio.as_deref_mut() {
+                hook.on_ram_read(pc, addr, size, false);
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn notify_ram_write(&mut self, pc: u64, addr: u64, size: u32) {
+        self.with_shared_released(|h| {
+            if let Some(hook) = h.mmio.as_deref_mut() {
+                hook.on_ram_write(pc, addr, size, false);
+            }
+        });
+    }
+
     #[inline]
     pub(crate) fn try_shared_load_and_fill(
         &mut self,
@@ -316,6 +379,9 @@ impl JitHostState<'_, '_, '_> {
         page_off: usize,
         sz: usize,
     ) -> Option<u64> {
+        if self.observes_ram() {
+            return None;
+        }
         let page = self.shared_direct.lookup(self.default_space, guest_addr)?;
         if !page.readable {
             return None;
@@ -335,7 +401,12 @@ impl JitHostState<'_, '_, '_> {
 
     #[inline]
     pub(crate) fn try_shared_store_and_fill(&mut self, guest_addr: u64, bytes: &[u8]) -> bool {
-        if !self.allow_tlb || self.tlb_write.is_null() || self.tlb_len == 0 || bytes.is_empty() {
+        if !self.allow_tlb
+            || self.observes_ram()
+            || self.tlb_write.is_null()
+            || self.tlb_len == 0
+            || bytes.is_empty()
+        {
             return false;
         }
         let page_off = (guest_addr & (4_096 - 1)) as usize;

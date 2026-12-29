@@ -787,6 +787,7 @@ fn build_superblock_function(
         cur_loop_weight: 1,
         cur_hoist_budget: false,
         cur_rpo_pos: 0,
+        cur_inst_pc: 0,
         #[cfg(all(target_arch = "x86_64", unix))]
         use_preserve_all,
         addr_mask: sb.addr_mask,

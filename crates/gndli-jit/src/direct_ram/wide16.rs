@@ -185,6 +185,45 @@ pub(crate) fn is_exclusive_load_mnemonic(arch: ArchId, mnemonic: &str) -> bool {
     }
 }
 
+#[inline]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Returns `true` for atomic/ordering memory mnemonics matching `gndli-emu`'s `is_atomic` flag.
+pub(crate) fn is_atomic_insn_mnemonic(arch: ArchId, mnemonic: &str) -> bool {
+    match arch {
+        ArchId::X86 | ArchId::X86_64 => {
+            starts_with_ci(mnemonic, "lock")
+                || ["xchg", "cmpxchg", "cmpxchg8b", "cmpxchg16b", "xadd"]
+                    .iter()
+                    .any(|p| mnemonic.eq_ignore_ascii_case(p))
+        }
+        ArchId::Aarch64 => {
+            [
+                "stxr", "stlxr", "ldar", "stlr", "cas", "swp", "ldadd", "ldclr", "ldeor", "ldset",
+                "ldsmax", "ldsmin", "ldumax", "ldumin", "stadd", "stclr", "steor", "stset",
+            ]
+            .iter()
+            .any(|p| starts_with_ci(mnemonic, p))
+                || mnemonic.eq_ignore_ascii_case("stxp")
+                || mnemonic.eq_ignore_ascii_case("stlxp")
+        }
+        ArchId::Arm | ArchId::Thumb => ["strex", "stlex", "lda", "stl", "swp"]
+            .iter()
+            .any(|p| starts_with_ci(mnemonic, p)),
+        ArchId::Riscv32 | ArchId::Riscv64 => {
+            starts_with_ci(mnemonic, "sc.") || starts_with_ci(mnemonic, "amo")
+        }
+        ArchId::Mips32 | ArchId::Mips64 => ["ll", "lld", "sc", "scd"]
+            .iter()
+            .any(|p| mnemonic.eq_ignore_ascii_case(p)),
+        ArchId::Custom(_) => false,
+    }
+}
+
 fn const_vn(isa: &IsaInfo, value: u64, size: u32) -> Varnode {
     Varnode {
         space: isa.const_space,

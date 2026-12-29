@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::bus::{BusError, checked_end};
 use crate::chip::Chip;
 use crate::error::{SysError, SysExit};
+use crate::kmemleak::{KmemleakReport, SysSanitizerConfig, SysSanitizerReport, SysSanitizerSuite};
 use crate::periph::LapicIpi;
 use crate::smp::{
     AtomicExclusiveMonitor, DEFAULT_MONITOR_STRIPES, EXCLUSIVE_GRANULE_BYTES, MttcgCoordinator,
@@ -24,6 +25,7 @@ use crate::smp::{
     SBI_ERR_ALREADY_AVAILABLE, SBI_ERR_DENIED, SBI_ERR_INVALID_ADDRESS, SBI_ERR_INVALID_PARAM,
     SbiRet, VcpuCluster, VcpuState, set_reg_if_present,
 };
+use crate::time::ChipId;
 
 /// Panic-safe reusable barrier: if any worker unwinds between rounds, [`Self::abort`] wakes all
 /// waiting peer threads so `scope.spawn` joins return `Err` instead of deadlocking forever.
@@ -150,6 +152,7 @@ pub struct ParallelMttcg {
     states: BTreeMap<u32, VcpuState>,
     block_budgets: BTreeMap<u32, Arc<AlignedBlockBudget>>,
     shared_rams: Vec<MttcgSharedRam>,
+    sanitizer_suite: Option<Arc<Mutex<SysSanitizerSuite>>>,
     cluster_hint_count: usize,
 }
 
@@ -182,6 +185,7 @@ impl ParallelMttcg {
             states: BTreeMap::new(),
             block_budgets: BTreeMap::new(),
             shared_rams: Vec::new(),
+            sanitizer_suite: None,
             cluster_hint_count: 0,
         }
     }
@@ -295,6 +299,9 @@ impl ParallelMttcg {
         }
         for entry in &self.shared_rams {
             chip.attach_shared_ram(entry.base, entry.region.clone())?;
+        }
+        if let Some(ref suite) = self.sanitizer_suite {
+            chip.attach_sanitizer_suite(Some(Arc::clone(suite)));
         }
         if initial_state == VcpuState::Running {
             self.coordinator.preregister_sync_core(vcpu_id)?;
@@ -425,6 +432,57 @@ impl ParallelMttcg {
     /// Mutably borrow a registered vCPU [`Chip`].
     pub fn vcpu_mut(&mut self, vcpu_id: u32) -> Option<&mut Chip> {
         self.vcpus.get_mut(&vcpu_id)
+    }
+
+    /// Attach or detach a shared [`SysSanitizerSuite`], propagating it to every registered vCPU
+    /// (and automatically attaching it to vCPUs added later via [`Self::add_vcpu`]).
+    pub fn set_sanitizer_suite(&mut self, suite: Option<Arc<Mutex<SysSanitizerSuite>>>) {
+        for chip in self.vcpus.values_mut() {
+            chip.attach_sanitizer_suite(suite.clone());
+        }
+        self.sanitizer_suite = suite;
+    }
+
+    /// Construct, attach, and return a shared [`SysSanitizerSuite`] configured by `config`.
+    pub fn enable_sanitizers(
+        &mut self,
+        config: SysSanitizerConfig,
+    ) -> Arc<Mutex<SysSanitizerSuite>> {
+        let suite = SysSanitizerSuite::new(config).into_shared();
+        self.set_sanitizer_suite(Some(Arc::clone(&suite)));
+        suite
+    }
+
+    /// Borrow the attached [`SysSanitizerSuite`], if any.
+    #[must_use]
+    pub const fn sanitizer_suite(&self) -> Option<&Arc<Mutex<SysSanitizerSuite>>> {
+        self.sanitizer_suite.as_ref()
+    }
+
+    /// Capture a deterministic [`SysSanitizerReport`] from the attached suite, or `Ok(None)` when
+    /// no suite is attached.
+    pub fn sanitizer_report(&self) -> Result<Option<SysSanitizerReport>, SysError> {
+        let Some(ref suite) = self.sanitizer_suite else {
+            return Ok(None);
+        };
+        let guard = suite.lock().map_err(|_poisoned| {
+            SysError::InvalidConfig("SysSanitizerSuite mutex poisoned".to_string())
+        })?;
+        Ok(Some(guard.report()))
+    }
+
+    /// Run `kmemleak` across every registered vCPU using the attached [`SysSanitizerSuite`].
+    pub fn scan_kmemleak_all(&self) -> Result<BTreeMap<ChipId, KmemleakReport>, SysError> {
+        let Some(ref suite) = self.sanitizer_suite else {
+            return Ok(BTreeMap::new());
+        };
+        let mut reports = BTreeMap::new();
+        for chip in self.vcpus.values() {
+            if let Some(report) = chip.scan_kmemleak_suite(suite, &[])? {
+                let _prev = reports.insert(chip.id(), report);
+            }
+        }
+        Ok(reports)
     }
 
     /// Return the total number of registered vCPUs.

@@ -33,6 +33,14 @@ const DEFAULT_CPT_CAPACITY: usize = 65_536;
 /// inside `cit::slab_va_stride` (falls back to the caller's exact `slab_bytes` on larger pages).
 const DEFAULT_HOST_PAGE_BYTES: usize = 4_096;
 
+/// Whether direct `Tier1 -> Tier2` tail chaining and promotion retargeting are ABI-compatible.
+///
+/// On `aarch64` Unix, Tier-1 exports standard AAPCS64 (`x0` arg / `w0` return) while Cranelift
+/// `0.138` Tier-2 uses `CallConv::Tail` (`x2` arg / `w2` return), so `T1 -> T1` and `T2 -> T2`
+/// chain directly while `T1 -> T2` returns cleanly to the dispatcher.
+const ALLOW_MIXED_TIER_CHAIN: bool =
+    !cfg!(all(target_arch = "aarch64", not(target_os = "windows")));
+
 /// One patchable direct-branch exit embedded inside a compiled [`CompiledBlock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainExit {
@@ -126,7 +134,7 @@ pub struct ChainKey {
 }
 
 /// Retired slot metadata returned by [`JitCodeCache::insert_block_detailed`] on replacement.
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplacedSlot {
     pub(crate) tier: ExecTier,
@@ -137,7 +145,7 @@ pub(crate) struct ReplacedSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InsertBlockOutcome {
     pub(crate) promoted: bool,
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) replaced: Option<ReplacedSlot>,
 }
 
@@ -558,7 +566,7 @@ impl JitCodeCache {
 
     /// Inserts or promotes a block without bumping `inv_epoch` on replacement (caller must refresh
     /// `BlockL1Cache` and evict `outcome.replaced` from `IBTC`/`t1_ibtc`).
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn insert_block_detailed(
         &mut self,
         spec: InsertBlockSpec,
@@ -627,11 +635,11 @@ impl JitCodeCache {
 
         let prev = self.blocks.remove(&spec.key);
         let mut promoted = false;
-        #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
         let mut replaced: Option<ReplacedSlot> = None;
         let next_version = if let Some(old) = prev {
             let old_rx = old.rx_addr();
-            #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
             {
                 replaced = Some(ReplacedSlot {
                     tier: old.tier,
@@ -652,8 +660,10 @@ impl JitCodeCache {
             // Reject mixed-tier cross-context retargeting (`T1 -> T2` or `T2 -> T1`): when a block
             // changes tier, unchain cross-context edges and re-queue only same-context or
             // matching-tier callers so `T1 -> T1` and `T2 -> T2` IBTC guards stay exact.
-            let has_cross_ctx = old.tier != spec.tier && self.cross_ctx_targets.remove(&spec.key);
-            if has_cross_ctx {
+            let had_cross_ctx = old.tier != spec.tier && self.cross_ctx_targets.remove(&spec.key);
+            let must_unchain_cross_tier =
+                old.tier != spec.tier && (had_cross_ctx || !ALLOW_MIXED_TIER_CHAIN);
+            if must_unchain_cross_tier {
                 let (_report, sources) = self
                     .chains
                     .unchain_targets_returning_sources_with_qsbr(&[old_ck], Some(&self.qsbr))
@@ -665,7 +675,10 @@ impl JitCodeCache {
                         for (exit_idx, exit) in pred.chain_exits.iter_mut().enumerate() {
                             if exit.linked_target == Some(spec.key) {
                                 exit.linked_target = None;
-                                if pred_key.ctx_lo == spec.key.ctx_lo || pred.tier == spec.tier {
+                                if pred.tier == spec.tier
+                                    || (ALLOW_MIXED_TIER_CHAIN
+                                        && pred_key.ctx_lo == spec.key.ctx_lo)
+                                {
                                     let list = self.pending_incoming.entry(spec.key).or_default();
                                     if !list.contains(&(pred_key, exit_idx)) {
                                         list.push((pred_key, exit_idx));
@@ -746,7 +759,7 @@ impl JitCodeCache {
         }
         Ok(InsertBlockOutcome {
             promoted,
-            #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
             replaced,
         })
     }
@@ -796,7 +809,7 @@ impl JitCodeCache {
             // (`T1 -> T1` and `T2 -> T2`), both of which guard their inline IBTC on
             // `IBTC_CTX_W0 == entry_ctx_w0`.
             if let Some(dst) = self.blocks.get(&dst_key)
-                && dst.tier >= src_tier
+                && (dst.tier == src_tier || (ALLOW_MIXED_TIER_CHAIN && dst.tier > src_tier))
                 && (!cross_ctx
                     || (src_tier == dst.tier
                         && matches!(src_tier, ExecTier::Tier1 | ExecTier::Tier2)))
@@ -882,6 +895,9 @@ impl JitCodeCache {
             }
             if dst_tier < src.tier {
                 still_pending.push((src_key, exit_idx));
+                continue;
+            }
+            if !ALLOW_MIXED_TIER_CHAIN && dst_tier != src.tier {
                 continue;
             }
             if cross_ctx

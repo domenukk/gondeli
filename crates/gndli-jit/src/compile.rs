@@ -3,13 +3,13 @@
 
 #![cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use cit::SlabPoolClass;
 use gndli_core::{Address, FastSet, MmuMode};
 use gndli_emu::Emulator;
 use gndli_sleigh::{ContextState, IsaInfo};
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use crate::abi::INTERCEPT_CALLOTHER;
 use crate::abi::{CompactBlockKey, JitStats};
 #[cfg(feature = "cranelift")]
@@ -17,17 +17,19 @@ use crate::abi::{SHADOW_MODE_BITEXACT_INLINE, SHADOW_MODE_BITEXACT_SPECIALIZED};
 use crate::code_paging::CodePageTracker;
 use crate::error::JitError;
 use crate::l1::BlockL1Cache;
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use crate::l1::L1Entry;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::l1::lift_shared_block;
 #[cfg(feature = "cranelift")]
 use crate::l1::{ShadowSpecState, pack_reg_shadow};
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use crate::pcode_opt::LowerPolicy;
 use crate::runtime::JitCodeCache;
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use crate::runtime::{InsertBlockOutcome, InsertBlockSpec};
+#[cfg(target_arch = "aarch64")]
+use crate::tier1_a64::{compile_tier1_decoded_with_policy, finalize_tier1_relocs};
 #[cfg(target_arch = "x86_64")]
 use crate::tier1_x86::{compile_tier1_decoded_with_policy, finalize_tier1_relocs};
 #[cfg(feature = "cranelift")]
@@ -78,7 +80,7 @@ pub(crate) fn compile_and_install(
             reason: "explicit mmu_mode differs from SoftMmu active mode under paging",
         });
     }
-    #[cfg(not(any(target_arch = "x86_64", feature = "cranelift")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")))]
     {
         let _config = cc.config;
         let _stats = &*cc.stats;
@@ -93,11 +95,11 @@ pub(crate) fn compile_and_install(
         let _tier = tier;
         Ok(())
     }
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     let inline_callother = (key.intercept_mask & INTERCEPT_CALLOTHER) == 0;
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     match tier {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         ExecTier::Tier1 => {
             let (insts, span) = lift_shared_block(emu, start, ctx, cc.config.max_block_insns)?;
             let policy = LowerPolicy {
@@ -303,7 +305,7 @@ pub(crate) fn compile_and_install(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 fn sync_after_install(
     cc: &mut CompileCtx<'_>,
     key: CompactBlockKey,
@@ -323,10 +325,17 @@ fn sync_after_install(
         return;
     }
     if let Some(old) = outcome.replaced {
+        #[cfg(feature = "cranelift")]
         if old.tier == ExecTier::Tier2 {
             cc.ibtc.evict_rx(key.pc, old.rx_addr);
         }
+        #[cfg(target_arch = "x86_64")]
         cc.t1_ibtc.evict_rx(key.pc, old.rx_addr);
+        #[cfg(all(not(target_arch = "x86_64"), not(feature = "cranelift")))]
+        {
+            let _old_tier = old.tier;
+            let _old_rx = old.rx_addr;
+        }
         if let Some(blk) = cc.cache.get(&key) {
             let hits = if blk.tier == ExecTier::Tier2 {
                 u64::MAX
@@ -350,7 +359,7 @@ fn sync_after_install(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 fn evict_remapped_before_install(
     cc: &mut CompileCtx<'_>,
     mode: MmuMode,

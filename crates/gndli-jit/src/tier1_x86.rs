@@ -476,15 +476,15 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
             }
             OptOp::LoadRam { dst, addr } => {
                 used_fault_rollback = true;
-                emit_load_ram(asm, dst, addr, fault_rollback_lbl);
+                emit_load_ram(asm, dst, addr, fault_rollback_lbl, inst.pc);
             }
             OptOp::StoreRam { addr, val } => {
                 used_fault_rollback = true;
-                emit_store_ram(asm, addr, val, fault_rollback_lbl);
+                emit_store_ram(asm, addr, val, fault_rollback_lbl, inst.pc);
             }
             OptOp::StoreRamPair { addr, lo, hi } => {
                 used_fault_rollback = true;
-                emit_store_ram_pair(asm, addr, lo, hi, fault_rollback_lbl);
+                emit_store_ram_pair(asm, addr, lo, hi, fault_rollback_lbl, inst.pc);
             }
             OptOp::StoreRamSpan {
                 addr,
@@ -498,21 +498,27 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                     src_unique,
                     byte_len,
                     fault_rollback_lbl,
+                    inst.pc,
                 );
+            }
+            OptOp::BailIfNonZero { cond } => {
+                used_bail_rollback = true;
+                load_operand(asm, Reg::Rax, cond);
+                asm.test_rr(Reg::Rax, Reg::Rax);
+                asm.jcc(Cc::Ne, bail_rollback_lbl);
             }
             OptOp::LoadRamPair { .. }
             | OptOp::StoreRamQuad { .. }
             | OptOp::UMulHi { .. }
             | OptOp::UDiv128 { .. }
             | OptOp::SDiv128 { .. }
-            | OptOp::BailIfNonZero { .. }
             | OptOp::Float { .. } => {
                 used_bail_rollback = true;
                 asm.jmp(bail_rollback_lbl);
             }
             OptOp::ZeroCacheLine { addr } => {
                 used_fault_rollback = true;
-                emit_zero_cache_line(asm, addr, fault_rollback_lbl);
+                emit_zero_cache_line(asm, addr, fault_rollback_lbl, inst.pc);
             }
             OptOp::LoadSpace { dst, space, addr } => {
                 used_fault_rollback = true;
@@ -520,6 +526,7 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 asm.mov_rr(Reg::Rdi, Reg::R12);
                 asm.mov_ri32(Reg::Rsi, u32::from(space.0));
                 asm.mov_ri32(Reg::Rcx, u32::from(dst.size()));
+                emit_store_next_pc(asm, inst.pc);
                 asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
                 asm.call_mem(Reg::Rax, helper_off::SPACE_LOAD as i32);
                 asm.cmp_m32_imm(Reg::R12, ctx_off::EXIT_REASON as i32, 0);
@@ -534,6 +541,7 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 asm.mov_rr(Reg::Rdi, Reg::R12);
                 asm.mov_ri32(Reg::Rsi, u32::from(space.0));
                 asm.mov_ri32(Reg::R8, u32::from(val.size()));
+                emit_store_next_pc(asm, inst.pc);
                 asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
                 asm.call_mem(Reg::Rax, helper_off::SPACE_STORE as i32);
                 emit_check_store_status(asm, fault_rollback_lbl);
@@ -680,7 +688,14 @@ pub(super) fn emit_check_store_status(asm: &mut X64Asm, fault_lbl: Label) {
     asm.bind(ok_lbl);
 }
 
-fn emit_load_ram(asm: &mut X64Asm, dst: OptDest, addr: OptOperand, fault_lbl: Label) {
+/// Records `inst_pc` into `ctx.next_pc` before invoking a cold memory helper (clobbers `RAX`).
+#[inline]
+pub(super) fn emit_store_next_pc(asm: &mut X64Asm, inst_pc: u64) {
+    asm.mov_ri64(Reg::Rax, inst_pc);
+    asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
+}
+
+fn emit_load_ram(asm: &mut X64Asm, dst: OptDest, addr: OptOperand, fault_lbl: Label, inst_pc: u64) {
     let size = dst.size();
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
@@ -720,6 +735,7 @@ fn emit_load_ram(asm: &mut X64Asm, dst: OptDest, addr: OptOperand, fault_lbl: La
     asm.bind(slow_lbl);
     asm.mov_rr(Reg::Rdi, Reg::R12);
     asm.mov_ri32(Reg::Rdx, u32::from(size));
+    emit_store_next_pc(asm, inst_pc);
     asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
     asm.call_mem(Reg::Rax, helper_off::MEM_LOAD as i32);
     asm.cmp_m32_imm(Reg::R12, ctx_off::EXIT_REASON as i32, 0);
@@ -745,7 +761,13 @@ fn store_dest(asm: &mut X64Asm, dst: OptDest, src: Reg) {
     }
 }
 
-fn emit_store_ram(asm: &mut X64Asm, addr: OptOperand, val: OptOperand, fault_lbl: Label) {
+fn emit_store_ram(
+    asm: &mut X64Asm,
+    addr: OptOperand,
+    val: OptOperand,
+    fault_lbl: Label,
+    inst_pc: u64,
+) {
     let size = val.size();
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
@@ -782,6 +804,7 @@ fn emit_store_ram(asm: &mut X64Asm, addr: OptOperand, val: OptOperand, fault_lbl
     asm.mov_rr(Reg::Rdi, Reg::R12);
     asm.mov_rr(Reg::Rdx, Reg::R9);
     asm.mov_ri32(Reg::Rcx, u32::from(size));
+    emit_store_next_pc(asm, inst_pc);
     asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
     asm.call_mem(Reg::Rax, helper_off::MEM_STORE as i32);
     emit_check_store_status(asm, fault_lbl);
@@ -813,6 +836,7 @@ fn emit_store_ram_pair(
     lo: OptOperand,
     hi: OptOperand,
     fault_lbl: Label,
+    inst_pc: u64,
 ) {
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
@@ -832,12 +856,13 @@ fn emit_store_ram_pair(
     asm.mov_rr(Reg::Rdi, Reg::R12);
     asm.mov_rr(Reg::Rdx, Reg::R9);
     asm.mov_rr(Reg::Rcx, Reg::Rax);
+    emit_store_next_pc(asm, inst_pc);
     asm.call_mem(Reg::R12, shadow_frame_off::STORE_PAIR as i32);
     emit_check_store_status(asm, fault_lbl);
     asm.bind(done_lbl);
 }
 
-fn emit_zero_cache_line(asm: &mut X64Asm, addr: OptOperand, fault_lbl: Label) {
+fn emit_zero_cache_line(asm: &mut X64Asm, addr: OptOperand, fault_lbl: Label, inst_pc: u64) {
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
     load_operand(asm, Reg::Rsi, addr);
@@ -851,6 +876,7 @@ fn emit_zero_cache_line(asm: &mut X64Asm, addr: OptOperand, fault_lbl: Label) {
 
     asm.bind(slow_lbl);
     asm.mov_rr(Reg::Rdi, Reg::R12);
+    emit_store_next_pc(asm, inst_pc);
     asm.call_mem(Reg::R12, shadow_frame_off::ZERO_CACHE_LINE as i32);
     emit_check_store_status(asm, fault_lbl);
     asm.bind(done_lbl);

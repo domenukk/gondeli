@@ -561,6 +561,7 @@ pub(crate) struct LowerEnv {
     pub(crate) cur_loop_weight: usize,
     pub(crate) cur_hoist_budget: bool,
     pub(crate) cur_rpo_pos: usize,
+    pub(crate) cur_inst_pc: u64,
     #[cfg(all(target_arch = "x86_64", unix))]
     pub(crate) use_preserve_all: bool,
     pub(crate) addr_mask: u64,
@@ -635,20 +636,16 @@ impl LowerEnv {
         args: &[Value],
         ret_ty: types::Type,
     ) -> Value {
+        self.store_cur_inst_pc(b);
         #[cfg(all(target_arch = "x86_64", unix))]
         if self.use_preserve_all {
-            return crate::helpers_pa::emit_pa_call::<OFF>(
-                b,
-                crate::helpers_pa::PaCallCtx {
-                    ptr_ty: self.ptr_ty,
-                    vm: self.flags.vm,
-                    vm_ro: self.flags.vm,
-                    ctx_ptr: self.ctx_ptr,
-                },
-                sig,
-                args,
-                ret_ty,
-            );
+            let pctx = crate::helpers_pa::PaCallCtx {
+                ptr_ty: self.ptr_ty,
+                vm: self.flags.vm,
+                vm_ro: self.flags.vm,
+                ctx_ptr: self.ctx_ptr,
+            };
+            return crate::helpers_pa::emit_pa_call::<OFF>(b, pctx, sig, args, ret_ty);
         }
         let _ignored = ret_ty;
         let helpers = b.ins().load(
@@ -660,44 +657,6 @@ impl LowerEnv {
         let fn_ptr = b
             .ins()
             .load(self.ptr_ty, self.flags.vm, helpers, OFF as i32);
-        let call = b.ins().call_indirect(sig, fn_ptr, args);
-        b.inst_results(call)[0]
-    }
-
-    /// Invokes the cold runtime helper stored directly in `ShadowJitFrame` at offset `OFF`.
-    #[inline]
-    pub(crate) fn call_frame_helper<const OFF: usize>(
-        &self,
-        b: &mut FunctionBuilder<'_>,
-        sig: SigRef,
-        args: &[Value],
-    ) -> Value {
-        #[cfg(all(target_arch = "x86_64", unix))]
-        if self.use_preserve_all {
-            return self.call_helper::<OFF>(b, sig, args, types::I32);
-        }
-        let fn_ptr = b
-            .ins()
-            .load(self.ptr_ty, self.flags.vm_ro, self.ctx_ptr, OFF as i32);
-        let call = b.ins().call_indirect(sig, fn_ptr, args);
-        b.inst_results(call)[0]
-    }
-
-    /// Invokes a `u64`-returning cold runtime helper stored in `ShadowJitFrame` at offset `OFF`.
-    #[inline]
-    pub(crate) fn call_frame_helper_i64<const OFF: usize>(
-        &self,
-        b: &mut FunctionBuilder<'_>,
-        sig: SigRef,
-        args: &[Value],
-    ) -> Value {
-        #[cfg(all(target_arch = "x86_64", unix))]
-        if self.use_preserve_all {
-            return self.call_helper::<OFF>(b, sig, args, types::I64);
-        }
-        let fn_ptr = b
-            .ins()
-            .load(self.ptr_ty, self.flags.vm_ro, self.ctx_ptr, OFF as i32);
         let call = b.ins().call_indirect(sig, fn_ptr, args);
         b.inst_results(call)[0]
     }

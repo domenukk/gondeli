@@ -4,6 +4,8 @@
 #[cfg(feature = "cit-runtime")]
 pub use cit;
 
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub mod a64_asm;
 pub mod abi;
 mod byte_set;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -39,6 +41,10 @@ pub mod runtime;
 mod runtime_inv;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod superblock;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub mod tier1_a64;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod tier1_a64_ext;
 #[cfg(all(
     feature = "cit-runtime",
     target_arch = "x86_64",
@@ -103,6 +109,8 @@ mod tests_core;
     not(target_family = "wasm")
 ))]
 mod tests_tier1;
+#[cfg(all(test, feature = "cit-runtime", not(target_family = "wasm")))]
+mod tests_tier1_a64;
 
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub use abi::ShadowJitFrame;

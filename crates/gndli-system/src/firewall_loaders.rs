@@ -17,14 +17,19 @@ use crate::trust::{
 };
 
 /// Maximum number of rules emitted by a single binary policy container.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub const MAX_POLICY_LOADER_RULES: usize = 512;
 /// Maximum accepted FDT blob byte length (`8 MiB`).
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub const MAX_POLICY_FDT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted ELF64 `ac_config` blob byte length (`16 MiB`).
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub const MAX_POLICY_ELF_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum FDT node nesting depth accepted while walking a policy blob.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub const MAX_POLICY_FDT_DEPTH: usize = 32;
 /// Maximum FDT tokens scanned per blob.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub const MAX_POLICY_FDT_TOKENS: usize = 65_536;
 
 const FDT_HEADER_BYTES: usize = 40;
@@ -55,6 +60,7 @@ const AC_FLAG_ALLOW_EL2: u32 = 1 << 4;
 const AC_FLAG_LOCKED: u32 = 1 << 7;
 
 /// Errors returned while parsing or installing binary firewall policy tables.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FirewallLoaderError {
     /// Input container failed header, bounds, depth, or encoding validation.
@@ -226,6 +232,7 @@ impl FdtNodeBuilder {
 ///
 /// Unknown or unannotated policy/carveout nodes default to `Root | Secure` only (denying
 /// `NonSecure` unless `allow-ns-el1` or `allow-el2` is explicitly present).
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub fn parse_fdt_firewall_rules(
     dtb: &[u8],
     source_label: &str,
@@ -359,6 +366,7 @@ fn walk_fdt_struct(
 
 /// Parse a 64-bit little-endian ELF access-control (`ac_config`) container holding one or more
 /// version-1 24-byte-header / 24-byte-entry tables inside `PT_LOAD` segments.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub fn parse_elf64_ac_config_rules(
     elf: &[u8],
     source_label: &str,
@@ -531,6 +539,7 @@ fn decode_ac_table_entries(
 /// - Existing unlocked rules with the same `name` are updated in place using their assigned ID.
 /// - Existing locked rules with the same `name` reject the entire batch before any mutation.
 /// - Brand-new rule names whose `rule_id` is `0` or already in use receive fresh unique IDs.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub fn load_rules_into_firewall(
     firewall: &SharedFabricFirewall,
     rules: Vec<FirewallRule>,
@@ -787,6 +796,7 @@ fn decode_be12_spans(val: &[u8], spans: &mut Vec<PhysSpan>) {
 }
 
 /// Parse an FDT firewall blob and install all decoded rules into `firewall`.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub fn load_fdt_firewall_into(
     firewall: &SharedFabricFirewall,
     dtb: &[u8],
@@ -797,6 +807,7 @@ pub fn load_fdt_firewall_into(
 }
 
 /// Parse an ELF64 `ac_config` blob and install all decoded rules into `firewall`.
+// PUBLIC-SDK: re-exported by `gndli_system` for external policy-loader callers.
 pub fn load_elf64_ac_config_into(
     firewall: &SharedFabricFirewall,
     elf: &[u8],

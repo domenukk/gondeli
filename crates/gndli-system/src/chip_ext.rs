@@ -56,6 +56,8 @@ impl Chip {
                     let _epoch = jit.bump_callother_epoch();
                 }
                 self.jit = Some(jit);
+                self.sanitizer_hooks_active = false;
+                let _active = self.sync_sanitizer_jit()?;
             }
         } else {
             self.jit = None;
@@ -72,6 +74,8 @@ impl Chip {
             let _epoch = jit.bump_callother_epoch();
         }
         self.jit = Some(jit);
+        self.sanitizer_hooks_active = false;
+        let _active = self.sync_sanitizer_jit()?;
         Ok(())
     }
 

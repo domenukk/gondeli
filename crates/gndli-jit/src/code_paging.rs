@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use gndli_core::AddressSpaceId;
 use gndli_core::{FastSet, MmuMode, NB_MMU_MODES};
 use gndli_emu::Emulator;
@@ -91,7 +91,7 @@ impl CodePageTracker {
         self.unverified_modes = 0;
     }
 
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     fn insert_mapping(&mut self, mode_idx: usize, va_pfn: u64, pa_pfn: u64) {
         let entry = TrackedVaPage {
             mmu_mode: mode_idx as u8,
@@ -169,7 +169,7 @@ impl CodePageTracker {
 
     /// Returns any previously recorded `va_pfn` in `mode` whose stored `phys_pfn` differs from
     /// `resolved` (catching an unannounced remap before installing a new block).
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn find_remapped(&self, mode: MmuMode, resolved: &[(u64, u64)]) -> Vec<u64> {
         let map = &self.by_mode[mode.raw() as usize];
         let mut out = Vec::new();
@@ -196,7 +196,7 @@ impl CodePageTracker {
     ///
     /// Returns `Err(JitError::UnsupportedBlock)` if any page cannot be resolved for execution so
     /// an untracked block is never inserted into the cache.
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn resolve_ranges(
         emu: &Emulator,
         space: AddressSpaceId,
@@ -239,7 +239,7 @@ impl CodePageTracker {
     }
 
     /// Records previously resolved `(va_pfn, phys_pfn)` pairs for `mode`.
-    #[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn record_resolved(
         &mut self,
         mode: MmuMode,
