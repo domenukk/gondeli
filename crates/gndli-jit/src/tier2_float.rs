@@ -111,11 +111,29 @@ pub(crate) const fn is_supported_float_op(
 /// range overflow) and therefore needs instruction-atomic undo slots.
 #[inline]
 #[must_use]
+pub(crate) const fn float_may_bail_for(op: PcodeOp, strict_fp: bool) -> bool {
+    match op {
+        PcodeOp::FloatNeg | PcodeOp::FloatAbs | PcodeOp::FloatNaN | PcodeOp::FloatInt2Float => {
+            false
+        }
+        PcodeOp::FloatEqual
+        | PcodeOp::FloatNotEqual
+        | PcodeOp::FloatLess
+        | PcodeOp::FloatLessEqual
+        | PcodeOp::FloatAdd
+        | PcodeOp::FloatSub
+        | PcodeOp::FloatMult
+        | PcodeOp::FloatDiv
+        | PcodeOp::FloatSqrt => strict_fp,
+        _ => true,
+    }
+}
+
+/// Returns `true` if Tier-2 lowering of `op` may bail under strict softfloat semantics.
+#[inline]
+#[must_use]
 pub(crate) const fn float_may_bail(op: PcodeOp) -> bool {
-    !matches!(
-        op,
-        PcodeOp::FloatNeg | PcodeOp::FloatAbs | PcodeOp::FloatNaN | PcodeOp::FloatInt2Float
-    )
+    float_may_bail_for(op, true)
 }
 
 /// Returns `true` if `op` can set sticky [`gndli_emu::FpFlags`] in strict mode (and therefore must
@@ -158,12 +176,14 @@ pub(crate) struct MxcsrGuard {
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 impl MxcsrGuard {
     /// Saves the host thread's `MXCSR` and switches to `0x1F80` (all traps masked, RNE, DAZ=0,
-    /// FTZ=0, sticky bits cleared) when `active` is `true`.
+    /// FTZ=0, sticky bits cleared) when `active` is `true`. When `strict_fp` is `false` and the
+    /// host `MXCSR` control bits already equal `0x1F80`, skips `ldmxcsr` pipeline flushes.
     #[inline]
-    pub(crate) fn enter(active: bool) -> Self {
+    pub(crate) fn enter(active: bool, strict_fp: bool) -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             const DEFAULT_MXCSR: u32 = 0x1F80;
+            const MXCSR_CTRL_MASK: u32 = 0xFFC0;
             if !active {
                 return Self {
                     active: false,
@@ -171,15 +191,26 @@ impl MxcsrGuard {
                 };
             }
             let mut saved = 0u32;
-            let init = DEFAULT_MXCSR;
-            // SAFETY: SSE2 `stmxcsr`/`ldmxcsr` are architectural baseline instructions on every
-            // `x86_64` CPU; both pointers refer to valid stack-aligned `u32` locals, and `saved`
-            // is restored unconditionally in `finish` / `Drop`.
+            // SAFETY: SSE2 `stmxcsr` is baseline on every `x86_64` CPU and writes a stack `u32`.
             unsafe {
                 core::arch::asm!(
                     "stmxcsr [{s}]",
-                    "ldmxcsr [{i}]",
                     s = in(reg) &raw mut saved,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if !strict_fp && (saved & MXCSR_CTRL_MASK) == DEFAULT_MXCSR {
+                return Self {
+                    active: false,
+                    saved,
+                };
+            }
+            let init = DEFAULT_MXCSR;
+            // SAFETY: SSE2 `ldmxcsr` is baseline on every `x86_64` CPU; `saved` is restored in
+            // `finish` / `Drop`.
+            unsafe {
+                core::arch::asm!(
+                    "ldmxcsr [{i}]",
                     i = in(reg) &raw const init,
                     options(nostack, preserves_flags),
                 );
@@ -191,7 +222,7 @@ impl MxcsrGuard {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ignored = active;
+            let _ignored = (active, strict_fp);
             Self {}
         }
     }
@@ -284,6 +315,8 @@ fn mxcsr_sticky_to_fp_flags(mxcsr: u32) -> gndli_emu::FpFlags {
 /// Emits Cranelift IR for a validated scalar IEEE-754 `f32`/`f64` operation, returning the raw
 /// zero-extended `I64` bit pattern (or boolean `0`/`1` for comparisons/`FloatNaN`).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+// HYGIENE: internal Cranelift lowering entry takes scalar operands and strict-flag mode directly
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_float_op(
     b: &mut cranelift_frontend::FunctionBuilder<'_>,
     op: PcodeOp,
@@ -291,7 +324,8 @@ pub(crate) fn emit_float_op(
     lhs: cranelift_codegen::ir::Value,
     lhs_size: u8,
     rhs: Option<cranelift_codegen::ir::Value>,
-    bail_blk: cranelift_codegen::ir::Block,
+    bail_blk: Option<cranelift_codegen::ir::Block>,
+    strict_fp: bool,
 ) -> cranelift_codegen::ir::Value {
     use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
     use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Value, types};
@@ -342,9 +376,11 @@ pub(crate) fn emit_float_op(
         }
     };
     let bail_if = |b: &mut cranelift_frontend::FunctionBuilder<'_>, cond: Value| {
-        let ok_blk = b.create_block();
-        b.ins().brif(cond, bail_blk, &[], ok_blk, &[]);
-        b.switch_to_block(ok_blk);
+        if let Some(target) = bail_blk {
+            let ok_blk = b.create_block();
+            b.ins().brif(cond, target, &[], ok_blk, &[]);
+            b.switch_to_block(ok_blk);
+        }
     };
     // Integer NaN check (never touches `MXCSR.DE` on exact subnormal results, unlike `ucomisd`).
     let bail_if_nan_bits =
@@ -405,7 +441,7 @@ pub(crate) fn emit_float_op(
         }
         PcodeOp::FloatAdd | PcodeOp::FloatSub | PcodeOp::FloatMult | PcodeOp::FloatDiv => {
             let rhs_v = rhs.unwrap_or(lhs);
-            if matches!(op, PcodeOp::FloatMult | PcodeOp::FloatDiv) {
+            if strict_fp && matches!(op, PcodeOp::FloatMult | PcodeOp::FloatDiv) {
                 // Guard before executing `mul`/`div` so `x86_64` SSE2 tininess-before-rounding
                 // (`UNDERFLOW` at `MIN_POSITIVE`) and `fdiv(subnormal, 0)` (`DENORMAL`) never
                 // diverge from `rustc_apfloat` (which detects tininess after rounding and checks
@@ -445,14 +481,18 @@ pub(crate) fn emit_float_op(
                 _ => b.ins().fdiv(fa, fb),
             };
             let bits = from_float(b, res, dst_size);
-            bail_if_nan_bits(b, bits, dst_size);
+            if strict_fp {
+                bail_if_nan_bits(b, bits, dst_size);
+            }
             bits
         }
         PcodeOp::FloatSqrt => {
             let fa = to_float(b, lhs, lhs_size);
             let res = b.ins().sqrt(fa);
             let bits = from_float(b, res, dst_size);
-            bail_if_nan_bits(b, bits, dst_size);
+            if strict_fp {
+                bail_if_nan_bits(b, bits, dst_size);
+            }
             bits
         }
         PcodeOp::FloatEqual
@@ -460,18 +500,20 @@ pub(crate) fn emit_float_op(
         | PcodeOp::FloatLess
         | PcodeOp::FloatLessEqual => {
             let rhs_v = rhs.unwrap_or(lhs);
-            let fc = fmt_consts(lhs_size);
-            let na = b.ins().band_imm_s(lhs, fc.abs_mask as i64);
-            let nb = b.ins().band_imm_s(rhs_v, fc.abs_mask as i64);
-            let a_nan = b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedGreaterThan, na, fc.exp_mask as i64);
-            let b_nan = b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedGreaterThan, nb, fc.exp_mask as i64);
-            let any_nan = b.ins().bor(a_nan, b_nan);
-            // Bail before `fcmp` on NaN so `INVALID_OP` and `DENORMAL` match `rustc_apfloat`.
-            bail_if(b, any_nan);
+            if strict_fp {
+                let fc = fmt_consts(lhs_size);
+                let na = b.ins().band_imm_s(lhs, fc.abs_mask as i64);
+                let nb = b.ins().band_imm_s(rhs_v, fc.abs_mask as i64);
+                let a_nan = b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThan, na, fc.exp_mask as i64);
+                let b_nan = b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThan, nb, fc.exp_mask as i64);
+                let any_nan = b.ins().bor(a_nan, b_nan);
+                // Bail before `fcmp` on NaN so `INVALID_OP` and `DENORMAL` match `rustc_apfloat`.
+                bail_if(b, any_nan);
+            }
             let fa = to_float(b, lhs, lhs_size);
             let fb = to_float(b, rhs_v, lhs_size);
             let cc = match op {
@@ -499,7 +541,7 @@ pub(crate) fn emit_float_op(
             from_float(b, f, dst_size)
         }
         PcodeOp::FloatFloat2Float => {
-            if lhs_size == 8 && dst_size == 4 {
+            if strict_fp && lhs_size == 8 && dst_size == 4 {
                 // Bail on nonzero `f64` values with `|x| < 2^-125` (`exp <= 898`) so `fdemote`
                 // cannot diverge on `f32` tininess-before-rounding (`2^-126`).
                 let abs_v = b.ins().band_imm_s(lhs, 0x7FFF_FFFF_FFFF_FFFFu64 as i64);
@@ -514,9 +556,11 @@ pub(crate) fn emit_float_op(
             }
             if lhs_size == dst_size {
                 bail_if_nan_bits(b, lhs, lhs_size);
-                // Match `rustc_apfloat`'s `apply_daz` `DENORMAL` flag on same-width conversion.
-                let sub = is_subnormal_bits(b, lhs, lhs_size);
-                bail_if(b, sub);
+                if strict_fp {
+                    // Match `rustc_apfloat`'s `apply_daz` `DENORMAL` flag on same-width conversion.
+                    let sub = is_subnormal_bits(b, lhs, lhs_size);
+                    bail_if(b, sub);
+                }
                 mask_val(b, lhs, dst_size)
             } else {
                 let fa = to_float(b, lhs, lhs_size);
@@ -549,9 +593,11 @@ pub(crate) fn emit_float_op(
             let ge_lo = b.ins().fcmp(FloatCC::GreaterThanOrEqual, fa, lo_v);
             let lt_hi = b.ins().fcmp(FloatCC::LessThan, fa, hi_v);
             let in_range = b.ins().band(ge_lo, lt_hi);
-            let ok_blk = b.create_block();
-            b.ins().brif(in_range, ok_blk, &[], bail_blk, &[]);
-            b.switch_to_block(ok_blk);
+            if let Some(target) = bail_blk {
+                let ok_blk = b.create_block();
+                b.ins().brif(in_range, ok_blk, &[], target, &[]);
+                b.switch_to_block(ok_blk);
+            }
             let raw = if dst_size <= 4 {
                 let i32_v = b.ins().fcvt_to_sint_sat(types::I32, fa);
                 b.ins().uextend(types::I64, i32_v)

@@ -253,9 +253,6 @@ impl Chip {
         let Some(rt) = self.cortex_m_rt.clone() else {
             return;
         };
-        if let Some(ref dwt) = rt.dwt {
-            dwt.sync_cycles(self.cycles, self.emu.pc().offset as u32);
-        }
         rt.scs.tick_systick(delta_cycles);
         self.cortex_m_poll_and_deliver_irq();
     }

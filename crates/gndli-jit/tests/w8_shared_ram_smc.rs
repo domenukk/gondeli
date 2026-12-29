@@ -608,3 +608,123 @@ fn jit_tier2_compile_time_smc_toctou_flushes() {
         ..JitConfig::default()
     });
 }
+
+#[cfg(any(target_arch = "x86_64", feature = "cranelift"))]
+#[test]
+fn jit_shared_ram_persistent_tlb_survives_and_invalidates_on_snapshot_and_watchpoint() {
+    let shared = SharedRamRegion::new(0x4000);
+    // Program: R0 += 1; *(u64*)DATA_A = R0; R1 = *(u64*)DATA_A; jmp SHARED_BASE
+    shared
+        .write_bytes(CODE_OFF, &[0x01, 1, 0x04, 0x02, 0x06])
+        .expect("write prog");
+    // Pre-materialize the DATA_A page so steady-state runs hit the persistent direct TLB.
+    shared
+        .write_bytes(0x1000, &0u64.to_le_bytes())
+        .expect("warm data");
+
+    let mut emu = new_shared_emu(shared.clone(), SHARED_BASE);
+    let mut jit = JitEngine::new(JitConfig {
+        policy: TierPolicy::Deterministic {
+            t1_threshold: if cfg!(target_arch = "x86_64") {
+                1
+            } else {
+                u64::MAX
+            },
+            t2_threshold: if cfg!(feature = "cranelift") {
+                2
+            } else {
+                u64::MAX
+            },
+        },
+        enable_t1: cfg!(target_arch = "x86_64"),
+        enable_t2: cfg!(feature = "cranelift"),
+        single_vcpu: true,
+        arena_bytes: 8 * 1024 * 1024,
+        slab_bytes: 64 * 1024,
+        ..JitConfig::default()
+    })
+    .expect("jit");
+
+    // Warm up Tier-1/Tier-2 compilation (which marks fetched code bytes with `IN_CODE_CACHE`).
+    for iter in 1..=2u64 {
+        let exit = jit.run(&mut emu, 4).expect("warmup run");
+        assert_eq!(exit, gndli_emu::EmuExit::StepLimit);
+        assert_eq!(emu.get_reg("R0").expect("R0"), u128::from(iter));
+        assert_eq!(emu.get_reg("R1").expect("R1"), u128::from(iter));
+    }
+
+    // Consecutive steady-state runs keep persistent shared-RAM TLB entries warm without bumping
+    // `tlb_epoch`.
+    let epoch_before = shared.tlb_epoch();
+    for iter in 3..=5u64 {
+        let exit = jit.run(&mut emu, 4).expect("steady run");
+        assert_eq!(exit, gndli_emu::EmuExit::StepLimit);
+        assert_eq!(emu.get_reg("R0").expect("R0"), u128::from(iter));
+        assert_eq!(emu.get_reg("R1").expect("R1"), u128::from(iter));
+    }
+    assert_eq!(shared.tlb_epoch(), epoch_before);
+
+    // Take an immutable CoW snapshot between runs (bumps tlb_epoch ONLY, NOT data_version).
+    let dv_before = shared.data_version();
+    let snap = shared.snapshot();
+    assert_eq!(shared.data_version(), dv_before);
+    assert!(shared.tlb_epoch() > epoch_before);
+
+    // Next JIT store MUST invalidate the stale writable TLB entry and CoW-clone DATA_A instead of
+    // mutating the frozen snapshot page in place.
+    let exit = jit.run(&mut emu, 4).expect("post-snapshot run");
+    assert_eq!(exit, gndli_emu::EmuExit::StepLimit);
+    assert_eq!(emu.get_reg("R0").expect("R0"), 6);
+    assert_eq!(emu.get_reg("R1").expect("R1"), 6);
+
+    let mut live_buf = [0u8; 8];
+    shared.read_bytes(0x1000, &mut live_buf).expect("live read");
+    assert_eq!(u64::from_le_bytes(live_buf), 6);
+
+    // Restoring `snap` must recover the pre-store value `5` (snapshot integrity preserved).
+    shared.restore(&snap).expect("restore snap");
+    shared
+        .read_bytes(0x1000, &mut live_buf)
+        .expect("restored read");
+    assert_eq!(
+        u64::from_le_bytes(live_buf),
+        5,
+        "persistent TLB must not mutate frozen snapshot pages after snapshot()"
+    );
+
+    // Re-warm persistent TLB on DATA_A, then arm a write watchpoint between runs.
+    let _warm = jit.run(&mut emu, 4).expect("rewarm");
+    shared
+        .set_watchpoint(0x1000, 8, false, true, true)
+        .expect("arm write watchpoint");
+    let wp_exit = jit.run(&mut emu, 4).expect("watchpoint run");
+    assert!(
+        matches!(
+            wp_exit,
+            gndli_emu::EmuExit::Watchpoint {
+                addr,
+                is_write: true
+            } if addr == Address::new(RAM_SP, DATA_A)
+        ),
+        "persistent TLB must invalidate when a watchpoint is armed between runs; got {wp_exit:?}"
+    );
+    shared
+        .set_watchpoint(0x1000, 8, false, true, false)
+        .expect("clear write watchpoint");
+
+    // Verify contention fallback: a peer thread briefly holding `try_lock_direct` must not race
+    // or stall JIT execution.
+    let peer_shared = shared.clone();
+    let hold_ready = Arc::new(std::sync::Barrier::new(2));
+    let ready_clone = Arc::clone(&hold_ready);
+    let peer = thread::spawn(move || {
+        let guard = peer_shared.try_lock_direct().expect("peer direct lock");
+        let _w = ready_clone.wait();
+        thread::sleep(std::time::Duration::from_millis(5));
+        drop(guard);
+    });
+    let _w = hold_ready.wait();
+    let contended_exit = jit.run(&mut emu, 4).expect("contended run");
+    assert_eq!(contended_exit, gndli_emu::EmuExit::StepLimit);
+    peer.join().expect("peer join");
+}

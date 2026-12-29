@@ -90,6 +90,7 @@ pub struct CortexMSysDecoder {
     zr_vn: Option<Varnode>,
     cy_vn: Option<Varnode>,
     ov_vn: Option<Varnode>,
+    q_vn: Option<Varnode>,
     shift_carry_vn: Option<Varnode>,
     fpscr_vn: Option<Varnode>,
     fpca_vn: Varnode,
@@ -142,7 +143,7 @@ impl CortexMSysDecoder {
             isa.unique_base.wrapping_add(UNIQ_PATCH_BASE_OFFSET)
         };
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gndli-cortex-m-sys-dec-v2\0");
+        hasher.update(b"gndli-cortex-m-sys-dec-v3\0");
         hasher.update(&[u8::from(fp_enabled), u8::from(check_stack_limit)]);
         hasher.update(&inner.spec_digest());
         let digest = *hasher.finalize().as_bytes();
@@ -161,6 +162,7 @@ impl CortexMSysDecoder {
         let zr_vn = isa.registers.varnode_by_name("ZR");
         let cy_vn = isa.registers.varnode_by_name("CY");
         let ov_vn = isa.registers.varnode_by_name("OV");
+        let q_vn = isa.registers.varnode_by_name("Q");
         let shift_carry_vn = isa.registers.varnode_by_name("shift_carry");
         let fpscr_vn = isa.registers.varnode_by_name("fpscr");
 
@@ -187,6 +189,7 @@ impl CortexMSysDecoder {
             zr_vn,
             cy_vn,
             ov_vn,
+            q_vn,
             shift_carry_vn,
             fpscr_vn,
             fpca_vn: Varnode {
@@ -564,6 +567,230 @@ impl CortexMSysDecoder {
         }
     }
 
+    fn emit_clamp_i64(
+        &self,
+        ops: &mut Vec<PcodeInst>,
+        val: Varnode,
+        lo: i64,
+        hi: i64,
+        slot: u64,
+    ) -> (Varnode, Varnode) {
+        let p = |op: PcodeOp, out: Varnode, inputs: Vec<Varnode>| PcodeInst {
+            op,
+            output: Some(out),
+            inputs,
+            target_space: None,
+            user_op: None,
+        };
+        let lt_lo = self.u(slot, 1);
+        let gt_hi = self.u(slot + 1, 1);
+        let lt_ext = self.u(slot + 2, 8);
+        let m_lo = self.u(slot + 3, 8);
+        let nm_lo = self.u(slot + 4, 8);
+        let after_lo = self.u(slot + 5, 8);
+        let gt_ext = self.u(slot + 6, 8);
+        let m_hi = self.u(slot + 7, 8);
+        let nm_hi = self.u(slot + 8, 8);
+        let p_hi = self.u(slot + 9, 8);
+        let p_a = self.u(slot + 10, 8);
+        let clamped = self.u(slot + 11, 8);
+        let sat = self.u(slot + 12, 1);
+
+        ops.push(p(PcodeOp::IntSLess, lt_lo, vec![val, self.c(lo as u64, 8)]));
+        ops.push(p(PcodeOp::IntSLess, gt_hi, vec![self.c(hi as u64, 8), val]));
+        ops.push(p(PcodeOp::IntZExt, lt_ext, vec![lt_lo]));
+        ops.push(p(PcodeOp::Int2Comp, m_lo, vec![lt_ext]));
+        ops.push(p(PcodeOp::IntNegate, nm_lo, vec![m_lo]));
+        if lo == 0 {
+            ops.push(p(PcodeOp::IntAnd, after_lo, vec![val, nm_lo]));
+        } else {
+            let p_lo = self.u(slot + 13, 8);
+            let p_v = self.u(slot + 14, 8);
+            ops.push(p(PcodeOp::IntAnd, p_lo, vec![self.c(lo as u64, 8), m_lo]));
+            ops.push(p(PcodeOp::IntAnd, p_v, vec![val, nm_lo]));
+            ops.push(p(PcodeOp::IntOr, after_lo, vec![p_lo, p_v]));
+        }
+        ops.push(p(PcodeOp::IntZExt, gt_ext, vec![gt_hi]));
+        ops.push(p(PcodeOp::Int2Comp, m_hi, vec![gt_ext]));
+        ops.push(p(PcodeOp::IntNegate, nm_hi, vec![m_hi]));
+        ops.push(p(PcodeOp::IntAnd, p_hi, vec![self.c(hi as u64, 8), m_hi]));
+        ops.push(p(PcodeOp::IntAnd, p_a, vec![after_lo, nm_hi]));
+        ops.push(p(PcodeOp::IntOr, clamped, vec![p_hi, p_a]));
+        ops.push(p(PcodeOp::BoolOr, sat, vec![lt_lo, gt_hi]));
+        (clamped, sat)
+    }
+
+    fn emit_sticky_q(&self, ops: &mut Vec<PcodeInst>, sat: Varnode, slot: u64) {
+        let Some(q) = self.q_vn else {
+            return;
+        };
+        let sat_sized = if q.size == 1 {
+            sat
+        } else {
+            let ext = self.u(slot, q.size);
+            ops.push(PcodeInst {
+                op: PcodeOp::IntZExt,
+                output: Some(ext),
+                inputs: vec![sat],
+                target_space: None,
+                user_op: None,
+            });
+            ext
+        };
+        ops.push(PcodeInst {
+            op: PcodeOp::IntOr,
+            output: Some(q),
+            inputs: vec![q, sat_sized],
+            target_space: None,
+            user_op: None,
+        });
+    }
+
+    fn emit_usat_ssat(
+        &self,
+        ops: &mut Vec<PcodeInst>,
+        hw1: u16,
+        hw2: u16,
+        is_unsigned: bool,
+    ) -> bool {
+        let rn = (hw1 & 0xf) as usize;
+        let rd = ((hw2 >> 8) & 0xf) as usize;
+        let (Some(rn_vn), Some(rd_vn)) = (self.gpr[rn], self.gpr[rd]) else {
+            return false;
+        };
+        let sh = ((hw1 >> 5) & 1) != 0;
+        let imm3 = u32::from((hw2 >> 12) & 0x7);
+        let imm2 = u32::from((hw2 >> 6) & 0x3);
+        let sat_imm = u32::from(hw2 & 0x1f);
+        let raw_shift = (imm3 << 2) | imm2;
+        let val = self.u(7, 8);
+        ops.push(PcodeInst {
+            op: PcodeOp::IntSExt,
+            output: Some(val),
+            inputs: vec![rn_vn],
+            target_space: None,
+            user_op: None,
+        });
+        let shifted = if sh {
+            let amt = u64::from(if raw_shift == 0 { 32 } else { raw_shift });
+            let out = self.u(8, 8);
+            ops.push(PcodeInst {
+                op: PcodeOp::IntSRight,
+                output: Some(out),
+                inputs: vec![val, self.c(amt, 4)],
+                target_space: None,
+                user_op: None,
+            });
+            out
+        } else if raw_shift != 0 {
+            let out = self.u(8, 8);
+            ops.push(PcodeInst {
+                op: PcodeOp::IntLeft,
+                output: Some(out),
+                inputs: vec![val, self.c(u64::from(raw_shift), 4)],
+                target_space: None,
+                user_op: None,
+            });
+            out
+        } else {
+            val
+        };
+        let (lo, hi) = if is_unsigned {
+            (0i64, (1i64 << sat_imm) - 1)
+        } else {
+            let bits = sat_imm + 1;
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        };
+        let (clamped, sat) = self.emit_clamp_i64(ops, shifted, lo, hi, 10);
+        ops.push(PcodeInst {
+            op: PcodeOp::SubPiece,
+            output: Some(rd_vn),
+            inputs: vec![clamped, self.c(0, 4)],
+            target_space: None,
+            user_op: None,
+        });
+        self.emit_sticky_q(ops, sat, 26);
+        true
+    }
+
+    fn emit_qsat_arith(&self, ops: &mut Vec<PcodeInst>, hw1: u16, hw2: u16) -> bool {
+        let rn = (hw1 & 0xf) as usize;
+        let rd = ((hw2 >> 8) & 0xf) as usize;
+        let op = (hw2 >> 4) & 0x3;
+        let rm = (hw2 & 0xf) as usize;
+        let (Some(rn_vn), Some(rm_vn), Some(rd_vn)) = (self.gpr[rn], self.gpr[rm], self.gpr[rd])
+        else {
+            return false;
+        };
+        let vn = self.u(7, 8);
+        let vm = self.u(8, 8);
+        ops.push(PcodeInst {
+            op: PcodeOp::IntSExt,
+            output: Some(vn),
+            inputs: vec![rn_vn],
+            target_space: None,
+            user_op: None,
+        });
+        ops.push(PcodeInst {
+            op: PcodeOp::IntSExt,
+            output: Some(vm),
+            inputs: vec![rm_vn],
+            target_space: None,
+            user_op: None,
+        });
+        let (rhs, sat_dbl) = if (op & 1) != 0 {
+            let dbl = self.u(9, 8);
+            ops.push(PcodeInst {
+                op: PcodeOp::IntLeft,
+                output: Some(dbl),
+                inputs: vec![vn, self.c(1, 4)],
+                target_space: None,
+                user_op: None,
+            });
+            let (clamped, sat) =
+                self.emit_clamp_i64(ops, dbl, i64::from(i32::MIN), i64::from(i32::MAX), 10);
+            (clamped, Some(sat))
+        } else {
+            (vn, None)
+        };
+        let sum = self.u(27, 8);
+        ops.push(PcodeInst {
+            op: if (op & 2) != 0 {
+                PcodeOp::IntSub
+            } else {
+                PcodeOp::IntAdd
+            },
+            output: Some(sum),
+            inputs: vec![vm, rhs],
+            target_space: None,
+            user_op: None,
+        });
+        let (res, sat_op) =
+            self.emit_clamp_i64(ops, sum, i64::from(i32::MIN), i64::from(i32::MAX), 28);
+        ops.push(PcodeInst {
+            op: PcodeOp::SubPiece,
+            output: Some(rd_vn),
+            inputs: vec![res, self.c(0, 4)],
+            target_space: None,
+            user_op: None,
+        });
+        let sat_any = if let Some(sd) = sat_dbl {
+            let any = self.u(44, 1);
+            ops.push(PcodeInst {
+                op: PcodeOp::BoolOr,
+                output: Some(any),
+                inputs: vec![sd, sat_op],
+                target_space: None,
+                user_op: None,
+            });
+            any
+        } else {
+            sat_op
+        };
+        self.emit_sticky_q(ops, sat_any, 45);
+        true
+    }
+
     fn decode_thumb32(&self, d: &mut DecodedInst, hw1: u16, hw2: u16, entry_ctx: ContextState) {
         let packed = (u32::from(hw1) << 16) | u32::from(hw2);
         let top = hw1 >> 8;
@@ -604,17 +831,23 @@ impl CortexMSysDecoder {
 
         // `USAT` / `SSAT` (T1): fix 64-bit shift, `sat_imm + 1` on `SSAT`, and missing `ItCond`.
         if ((hw1 & 0xffd0) == 0xf300 || (hw1 & 0xffd0) == 0xf380) && (hw2 & 0x8020) == 0 {
-            let is_unsigned = u64::from((hw1 & 0x0080) != 0);
+            let is_unsigned = (hw1 & 0x0080) != 0;
             d.ops.clear();
-            d.ops
-                .push(self.callother_op(CM_OP_USAT_SSAT, packed, is_unsigned));
+            if !self.emit_usat_ssat(&mut d.ops, hw1, hw2, is_unsigned) {
+                d.ops
+                    .push(self.callother_op(CM_OP_USAT_SSAT, packed, u64::from(is_unsigned)));
+            }
             self.prepend_missing_it_guard(d, entry_ctx);
             return;
         }
 
         // `QADD` / `QDADD` / `QSUB` / `QDSUB` (T1): fix 32-bit pre-saturation wrapping.
         if (hw1 & 0xfff0) == 0xfa80 && (hw2 & 0xf0c0) == 0xf080 {
-            self.rewrite_with_cm_op(d, entry_ctx, CM_OP_QSAT_ARITH, packed, 0);
+            let keep = self.leading_it_prefix_len(d, entry_ctx);
+            d.ops.truncate(keep);
+            if !self.emit_qsat_arith(&mut d.ops, hw1, hw2) {
+                d.ops.push(self.callother_op(CM_OP_QSAT_ARITH, packed, 0));
+            }
             return;
         }
 
@@ -638,11 +871,7 @@ impl CortexMSysDecoder {
         // VFP / FPv5 instructions (`0xec..`, `0xed..`, `0xee..`, `0xef..`, `0xfe..`).
         if is_vfp_thumb32(hw1, hw2) {
             if is_vcvt_f32_to_i32(hw1, hw2) {
-                if !self.in_it_block(entry_ctx)
-                    && (hw1 & 0xffbe) == 0xeebc
-                    && (hw2 & 0x0f50) == 0x0a40
-                    && ((hw2 >> 7) & 1) != 0
-                {
+                if (hw1 & 0xffbe) == 0xeebc && (hw2 & 0x0f50) == 0x0a40 && ((hw2 >> 7) & 1) != 0 {
                     let sd = ((((hw2 >> 12) & 0xf) << 1) | ((hw1 >> 6) & 1)) as usize;
                     let sm = (((hw2 & 0xf) << 1) | ((hw2 >> 5) & 1)) as usize;
                     if let (Some(sd_vn), Some(sm_vn)) = (self.s_regs[sd], self.s_regs[sm]) {
@@ -651,7 +880,8 @@ impl CortexMSysDecoder {
                         } else {
                             self.vcvt_u_uid
                         };
-                        d.ops.clear();
+                        let keep = self.leading_it_prefix_len(d, entry_ctx);
+                        d.ops.truncate(keep);
                         d.ops.push(PcodeInst {
                             op: PcodeOp::CallOther,
                             output: Some(sd_vn),

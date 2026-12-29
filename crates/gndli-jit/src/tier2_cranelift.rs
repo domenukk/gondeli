@@ -249,6 +249,8 @@ impl CraneliftCompiler {
         let isa = if !has_loop && !shadow_inline {
             if sb.total_opt_ops >= 256 {
                 Arc::clone(&self.isa_huge)
+            } else if sb.has_float && sb.total_opt_ops < 192 {
+                Arc::clone(&self.isa_acyclic)
             } else {
                 Arc::clone(&self.isa_acyc_none)
             }
@@ -789,6 +791,7 @@ fn build_superblock_function(
         use_preserve_all,
         addr_mask: sb.addr_mask,
         entry_ctx_w0: sb.entry_ctx.words[0],
+        strict_fp: sb.strict_fp,
         shared_tail_blk,
         shadow,
     };

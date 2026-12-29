@@ -26,7 +26,7 @@ use crate::x86_asm::{Cc, Label, Reg, X64Asm};
 
 /// Emits an atomic contiguous `1..=64`-byte store from `unique[src_unique..src_unique+byte_len]`.
 ///
-/// Cross-page accesses bail cleanly to Tier-0 at `bail_lbl`; in-page TLB misses call
+/// In-page hits write directly via the write TLB; TLB misses and cross-page spans call
 /// `ShadowJitFrame::store_span`.
 pub(crate) fn emit_store_ram_span(
     asm: &mut X64Asm,
@@ -34,7 +34,6 @@ pub(crate) fn emit_store_ram_span(
     src_unique: u32,
     byte_len: u8,
     fault_lbl: Label,
-    bail_lbl: Label,
 ) {
     let slow_lbl = asm.new_label();
     let done_lbl = asm.new_label();
@@ -42,7 +41,7 @@ pub(crate) fn emit_store_ram_span(
     asm.mov_rr(Reg::Rcx, Reg::Rsi);
     asm.and_ri(Reg::Rcx, GUEST_PAGE_OFFSET_MASK as i32);
     asm.cmp_ri(Reg::Rcx, (GUEST_PAGE_SIZE - u64::from(byte_len)) as i32);
-    asm.jcc(Cc::A, bail_lbl);
+    asm.jcc(Cc::A, slow_lbl);
     emit_probe_write_tlb_rsi(asm, slow_lbl);
     let mut cursor = 0u32;
     let total = u32::from(byte_len);

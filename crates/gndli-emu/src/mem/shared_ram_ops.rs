@@ -323,6 +323,7 @@ impl SharedRamRegion {
                 ex.dir.pages.clear();
                 ex.dir.code_pages.clear();
                 ex.dir.default_perm = new_perm;
+                ex.dir.bump_tlb_epoch();
                 ex.gates.clear_all();
                 self.bump_data_version();
                 if had_code {
@@ -454,6 +455,7 @@ impl SharedRamRegion {
             let (next_def, def_inv) = update_byte(ex.dir.default_bits());
             let mut invalidated_code = def_inv;
             ex.dir.default_perm = PagePerm::from_bits_retain(next_def);
+            ex.dir.bump_tlb_epoch();
             let write_gen = ex.dir.write_gen;
             let keys: Vec<u64> = ex.dir.pages.keys().copied().collect();
             for pfn in keys {
@@ -695,6 +697,7 @@ impl SharedRamRegion {
         let bit = PagePerm::IN_CODE_CACHE.bits();
         if (ex.dir.default_bits() & bit) != 0 {
             ex.dir.default_perm = PagePerm::from_bits_retain(ex.dir.default_bits() & !bit);
+            ex.dir.bump_tlb_epoch();
             ex.gates.clear_all();
         }
         let pfns: Vec<u64> = core::mem::take(&mut ex.dir.code_pages)

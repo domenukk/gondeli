@@ -91,6 +91,10 @@ pub(super) struct SharedRamDir {
     pub(super) size: u64,
     pub(super) default_perm: PagePerm,
     pub(super) write_gen: u64,
+    /// Monotonic epoch bumped on any page allocation, CoW clone, permission/watchpoint/code-bit
+    /// mutation, dirty-log transition, snapshot, or restore that could invalidate cached raw
+    /// pointers or fast-RW flags in cooperative JIT TLBs.
+    pub(super) tlb_epoch: u64,
     pub(super) pages: BTreeMap<u64, SharedPageEntry>,
     pub(super) code_pages: BTreeSet<u64>,
     pub(super) dirty_active: bool,
@@ -100,11 +104,17 @@ pub(super) struct SharedRamDir {
 
 impl SharedRamDir {
     #[inline]
+    pub(super) fn bump_tlb_epoch(&mut self) {
+        self.tlb_epoch = self.tlb_epoch.wrapping_add(1);
+    }
+
+    #[inline]
     pub(super) fn default_bits(&self) -> u8 {
         self.default_perm.bits()
     }
 
     pub(super) fn advance_write_gen(&mut self) {
+        self.bump_tlb_epoch();
         if let Some(next) = self.write_gen.checked_add(1) {
             self.write_gen = next;
         } else {
@@ -165,6 +175,7 @@ impl SharedRamDir {
         pfn: u64,
         entry: SharedPageEntry,
     ) {
+        self.bump_tlb_epoch();
         gates.invalidate_pfn(pfn);
         let def = self.default_bits();
         let is_default = match &entry {
@@ -201,6 +212,7 @@ impl SharedRamDir {
         if record_dirty {
             self.record_dirty_if_active(pfn);
         }
+        self.bump_tlb_epoch();
         // Drop any cached gate `Arc`s for `pfn` before mutating or CoW-cloning so exclusively
         // owned pages update in place without leaving stale `fast_writable` metadata behind.
         gates.invalidate_pfn(pfn);

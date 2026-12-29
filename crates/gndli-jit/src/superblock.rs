@@ -27,13 +27,20 @@ pub(crate) const DEFAULT_MAX_SUPERBLOCK_BLOCKS: usize = 16;
 /// Default maximum total guest instructions traced into one Tier-2 superblock.
 pub(crate) const DEFAULT_MAX_SUPERBLOCK_INSNS: usize = 128;
 
-/// Maximum cumulative normalized `OptOp`s added across extra superblock nodes (node 0 is always
-/// retained verbatim so single hot basic blocks are never truncated).
+/// Maximum cumulative normalized `OptOp`s added across extra acyclic superblock nodes (node 0 is
+/// always retained verbatim so single hot basic blocks are never truncated).
 const MAX_SUPERBLOCK_OPT_OPS: usize = 256;
 
-/// Maximum cumulative RAM load/store ops added across extra superblock nodes to prevent Cranelift
-/// IR blow-up from giant overlapping `ldp`/`stp` chains while keeping multi-block loops intact.
+/// Maximum cumulative normalized `OptOp`s allowed when closing an active multi-block loop cycle.
+const MAX_LOOP_SUPERBLOCK_OPT_OPS: usize = 384;
+
+/// Maximum cumulative RAM load/store ops added across extra acyclic superblock nodes to prevent
+/// Cranelift IR blow-up from giant overlapping `ldp`/`stp` chains.
 const MAX_SUPERBLOCK_MEM_OPS: usize = 10;
+
+/// Maximum cumulative RAM load/store ops allowed for cycle-closing loop nodes (e.g. DSP/graphics
+/// inner loops with `vldr`/`vstr`/`ldr`/`str` across 2-4 blocks).
+const MAX_LOOP_SUPERBLOCK_MEM_OPS: usize = 28;
 
 /// Maximum signed byte distance from entry PC when speculatively tracing a direct branch target.
 const MAX_TRACE_DISTANCE: u64 = 1024 * 1024;
@@ -138,6 +145,8 @@ pub(crate) struct SuperBlock {
     pub(crate) has_store_ram: bool,
     /// `true` if any node executes an `OptOp::Float` operation.
     pub(crate) has_float: bool,
+    /// `true` when compiled under `strict_softfloat` (emits strict subnormal/NaN flag guards).
+    pub(crate) strict_fp: bool,
     /// `true` if any node executes a non-tail store (or intra-branch store) requiring `smc_var`.
     pub(crate) needs_smc_var: bool,
     /// `true` if any node needs `unique_ptr` (cannot promote all unique slots to SSA).
@@ -347,7 +356,9 @@ pub(crate) fn trace_superblock_with_filter<F: Fn(u64) -> TargetFilter>(
     }
 
     let raw = select_candidates_loop_first(cands, start_ctx.words[0]);
-    Ok(finalize_superblock(raw, collect_flag_bytes(isa)))
+    let mut sb = finalize_superblock(raw, collect_flag_bytes(isa));
+    sb.strict_fp = cfg.policy.strict_fp;
+    Ok(sb)
 }
 
 struct SharedBlock {
@@ -539,9 +550,12 @@ fn select_candidates_loop_first(
     for i in order {
         let ops = cands[i].opt.opt_op_count;
         let mem = cands[i].mem_ops;
-        if kept_ops.saturating_add(ops) > MAX_SUPERBLOCK_OPT_OPS
-            || kept_mem.saturating_add(mem) > MAX_SUPERBLOCK_MEM_OPS
-        {
+        let (max_ops, max_mem) = if in_cycle[i] {
+            (MAX_LOOP_SUPERBLOCK_OPT_OPS, MAX_LOOP_SUPERBLOCK_MEM_OPS)
+        } else {
+            (MAX_SUPERBLOCK_OPT_OPS, MAX_SUPERBLOCK_MEM_OPS)
+        };
+        if kept_ops.saturating_add(ops) > max_ops || kept_mem.saturating_add(mem) > max_mem {
             continue;
         }
         keep[i] = true;
@@ -914,6 +928,7 @@ fn finalize_superblock_inner(
         has_load_ram,
         has_store_ram,
         has_float,
+        strict_fp: false,
         needs_smc_var,
         needs_unique_ptr,
         needs_unique_ptr_for_shadow,

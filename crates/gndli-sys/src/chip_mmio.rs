@@ -608,36 +608,39 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     }
 }
 
-#[cfg(all(feature = "jit", not(target_family = "wasm")))]
-pub(crate) fn bus_has_virtio(bus: &crate::bus::BusRouter) -> bool {
-    let mut found = false;
-    bus.for_each_mapping_range(|base, _size| {
-        if !found && bus.device_as::<VirtioMmio>(base).is_some() {
-            found = true;
-        }
-    });
-    found
-}
-
 impl Chip {
+    /// Diagnose how Tier-2 JIT lowering classifies a single instruction at `(addr, ctx_w0)`.
+    #[must_use]
+    pub fn diagnose_jit_inst(&mut self, addr: Address, ctx_w0: u32) -> String {
+        match self.jit.as_ref() {
+            Some(jit) => jit.diagnose_inst_lowering(&mut self.emu, addr, ctx_w0),
+            None => String::from("jit_disabled"),
+        }
+    }
+
     /// Execute one JIT slice on `self`, enabling the direct single-scalar MMIO hook when paging,
-    /// user watchpoints, stub overrides, and guarded extensions are inactive.
+    /// user watchpoints, user code injectors, stub overrides, VirtIO, and guarded extensions are
+    /// inactive.
     pub(crate) fn run_jit_slice(&mut self, max_insns: u64) -> Result<EmuExit, SysError> {
+        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        let priv_lvl = self.priv_level();
         let Some(jit) = self.jit.as_mut() else {
             return Ok(self.emu.run(max_insns));
         };
         #[cfg(all(feature = "jit", not(target_family = "wasm")))]
-        if self.user_watchpoints.is_empty()
+        if !self.has_user_code_injector
+            && !self.has_virtio_device
+            && self.user_watchpoints.is_empty()
             && self.guarded_ext.is_none()
             && self.bus.stub_overrides().is_empty()
             && !self.emu.mmu().paging_enabled()
         {
             let mut hook = ChipFastMmio {
                 chip_id: self.id,
-                has_virtio: bus_has_virtio(&self.bus),
+                has_virtio: false,
                 bus: &mut self.bus,
                 security: self.security,
-                priv_lvl: self.priv_level_override.unwrap_or(1),
+                priv_lvl,
                 is_cortex_m: self.cortex_m_rt.is_some(),
             };
             return jit

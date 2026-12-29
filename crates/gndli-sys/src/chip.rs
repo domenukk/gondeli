@@ -159,6 +159,8 @@ pub struct Chip {
     pub(crate) guarded_ext: Option<Aarch64GuardedExt>,
     pub(crate) taint_tracker: Option<Arc<Mutex<WorldTaintTracker>>>,
     pub(crate) cortex_m_rt: Option<Arc<crate::periph::cortex_m::CortexMRuntime>>,
+    pub(crate) has_user_code_injector: bool,
+    pub(crate) has_virtio_device: bool,
 }
 
 impl core::fmt::Debug for Chip {
@@ -256,6 +258,8 @@ impl Chip {
             guarded_ext: None,
             taint_tracker: None,
             cortex_m_rt: None,
+            has_user_code_injector: false,
+            has_virtio_device: false,
         };
         chip.sync_mmu_mode();
         chip.reinstall_user_op_handler();
@@ -602,6 +606,7 @@ impl Chip {
 
     /// Install an optional downstream [`CodeInjector`] while keeping MMIO bridging intact.
     pub fn set_code_injector(&mut self, injector: Option<Box<dyn CodeInjector>>) {
+        self.has_user_code_injector = injector.is_some();
         self.emu
             .set_code_injector(Some(Box::new(MmioBridgeInjector {
                 capture: Arc::clone(&self.mmio_capture),
@@ -692,6 +697,9 @@ impl Chip {
                 size,
                 existing: "mapped RAM/SRAM".to_string(),
             }));
+        }
+        if device.as_any().is::<crate::periph::VirtioMmio>() {
+            self.has_virtio_device = true;
         }
         self.bus.map(base, device)?;
         self.install_mmio_overlay(base, size)

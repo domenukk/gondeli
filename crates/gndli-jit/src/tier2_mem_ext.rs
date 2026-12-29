@@ -11,7 +11,7 @@ use cranelift_frontend::FunctionBuilder;
 use gndli_core::{ArchId, FastSet, new_fast_set};
 use gndli_sleigh::IsaInfo;
 
-use crate::abi::{GUEST_PAGE_OFFSET_MASK, GUEST_PAGE_SIZE, ctx_off, shadow_frame_off};
+use crate::abi::{ctx_off, shadow_frame_off};
 use crate::pcode_opt::{OptDest, OptOp, OptOperand};
 use crate::tier2_emit::{LowerEnv, emit_mem_load_u, emit_mem_store};
 use crate::tier2_mem::{WideStoreTarget, emit_wide_write_tlb_dispatch};
@@ -22,14 +22,14 @@ pub(crate) struct StoreSpanArgs {
     pub(crate) src_unique: u32,
     pub(crate) byte_len: u8,
     pub(crate) fault_blk: ClifBlock,
-    pub(crate) bail_blk: ClifBlock,
     pub(crate) direct_smc_blk: Option<ClifBlock>,
 }
 
 /// Emits an atomic contiguous `1..=64`-byte store from `unique[src_unique..src_unique+byte_len]`.
 ///
-/// Cross-page or address-wrap accesses bail cleanly to Tier-0 at `bail_blk` to preserve exact
-/// fault addresses and atomicity; in-page TLB misses fall back to `helper_mem_store_span`.
+/// In-page hits write directly via the inline TLB; TLB misses and cross-page spans fall back to
+/// `helper_mem_store_span` (which executes atomic cross-page writes in RAM and bails to Tier-0
+/// only if a cross-page write faults).
 pub(crate) fn emit_store_ram_span(
     b: &mut FunctionBuilder<'_>,
     env: &LowerEnv,
@@ -40,19 +40,8 @@ pub(crate) fn emit_store_ram_span(
         src_unique,
         byte_len,
         fault_blk,
-        bail_blk,
         direct_smc_blk,
     } = args;
-    let off = b
-        .ins()
-        .band_imm_s(guest_addr, GUEST_PAGE_OFFSET_MASK as i64);
-    let max_off = (GUEST_PAGE_SIZE - u64::from(byte_len)) as i64;
-    let in_page = b
-        .ins()
-        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, off, max_off);
-    let ok_page = b.create_block();
-    b.ins().brif(in_page, ok_page, &[], bail_blk, &[]);
-    b.switch_to_block(ok_page);
     let uptr = env.unique_ptr.unwrap_or_else(|| {
         b.ins().load(
             env.ptr_ty,

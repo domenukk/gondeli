@@ -733,3 +733,128 @@ fn atomic_shadow_plane_striped_concurrent_rw_and_deterministic_snapshot() {
         assert_eq!(restored.allocated_pages(), 0);
     }
 }
+
+#[test]
+fn shared_ram_try_lock_direct_tlb_epoch_and_transient_watchpoint() {
+    let region = SharedRamRegion::new(REGION_SIZE);
+    let e0 = region.tlb_epoch();
+    let dv0 = region.data_version();
+
+    // First write materializes page -> bumps tlb_epoch, keeps data_version unchanged.
+    region
+        .write_bytes(PAGE_BASE, &[0x11, 0x22, 0x33, 0x44])
+        .expect("mat");
+    let e1 = region.tlb_epoch();
+    assert!(e1 > e0, "page materialization must bump tlb_epoch");
+    assert_eq!(
+        region.data_version(),
+        dv0,
+        "normal write must not bump data_version"
+    );
+
+    // Subsequent single-word and multi-line in-place writes keep tlb_epoch stable.
+    region
+        .write_bytes(PAGE_BASE + 4, &[0x55, 0x66, 0x77, 0x88])
+        .expect("fast wr");
+    region
+        .write_bytes(PAGE_BASE + 60, &[0xaa; 16])
+        .expect("cross-line in-place wr");
+    assert_eq!(
+        region.tlb_epoch(),
+        e1,
+        "warm in-place writes must not bump tlb_epoch"
+    );
+    assert_eq!(region.data_version(), dv0);
+
+    // Non-blocking direct guard succeeds when uncontended and fails immediately when contended.
+    {
+        let guard = region.try_lock_direct().expect("uncontended direct lock");
+        assert_eq!(guard.tlb_epoch(), e1);
+        let page = guard.page_ptr(PAGE_BASE, false).expect("materialized page");
+        assert!(page.readable && page.writable);
+        assert!(
+            region.try_lock_direct().is_none(),
+            "second concurrent try_lock_direct must fail non-blockingly"
+        );
+    }
+
+    // Snapshot freezes pages -> bumps tlb_epoch (invalidating writable TLBs) without bumping data_version.
+    let snap = region.snapshot();
+    let e2 = region.tlb_epoch();
+    assert!(e2 > e1, "snapshot must bump tlb_epoch");
+    assert_eq!(
+        region.data_version(),
+        dv0,
+        "snapshot must not bump data_version"
+    );
+    {
+        let guard = region.try_lock_direct().expect("post-snap lock");
+        let page = guard.page_ptr(PAGE_BASE, false).expect("frozen page");
+        assert!(
+            page.readable && !page.writable,
+            "frozen CoW page must not be direct-writable"
+        );
+    }
+
+    // Post-snapshot CoW write clones the page -> bumps tlb_epoch.
+    region.write_bytes(PAGE_BASE, &[0x99]).expect("cow wr");
+    let e3 = region.tlb_epoch();
+    assert!(e3 > e2, "CoW clone must bump tlb_epoch");
+
+    // Watchpoints, dirty-log toggles, code marks, protect, and restore all bump tlb_epoch.
+    region
+        .set_watchpoint(PAGE_BASE, 4, false, true, true)
+        .expect("set wp");
+    let e4 = region.tlb_epoch();
+    assert!(e4 > e3);
+    region
+        .set_watchpoint(PAGE_BASE, 4, false, true, false)
+        .expect("clr wp");
+    let e5 = region.tlb_epoch();
+    assert!(e5 > e4);
+    region.begin_dirty_log();
+    let e6 = region.tlb_epoch();
+    assert!(e6 > e5);
+    region.stop_dirty_log();
+    let e7 = region.tlb_epoch();
+    assert!(e7 > e6);
+    region.mark_code_range(PAGE_BASE, 4).expect("mark code");
+    let e8 = region.tlb_epoch();
+    assert!(e8 > e7);
+    region.restore(&snap).expect("restore");
+    assert!(region.tlb_epoch() > e8);
+
+    // SoftMmu::set_watchpoint_transient returns Ok(false) on un-watched pages and Ok(true) on
+    // watchpoint-backed pages without bumping `data_tlb_epoch()`.
+    let mut mmu = SoftMmu::new();
+    let addr = Address::new(RAM, 0x8000);
+    mmu.map_range(addr, PAGE_STRIDE, PagePerm::RW | PagePerm::INIT)
+        .expect("map");
+    assert!(
+        !mmu.set_watchpoint_transient(addr, 4, true, true, true)
+            .expect("unwatched transient")
+    );
+    mmu.set_watchpoint(addr, 4, true, true, true)
+        .expect("arm watchpoint");
+    let ep_wp = mmu.data_tlb_epoch();
+    assert!(
+        mmu.set_watchpoint_transient(addr, 4, true, true, false)
+            .expect("disarm transient")
+    );
+    assert_eq!(mmu.data_tlb_epoch(), ep_wp);
+    let mut buf = [0u8; 4];
+    mmu.read_bytes(addr, &mut buf).expect("read after disarm");
+    assert_eq!(buf, [0u8; 4]);
+    assert!(
+        mmu.set_watchpoint_transient(addr, 4, true, true, true)
+            .expect("rearm transient")
+    );
+    assert_eq!(mmu.data_tlb_epoch(), ep_wp);
+    assert!(matches!(
+        mmu.read_bytes(addr, &mut [0u8; 4]),
+        Err(MemAccessFault::Watchpoint {
+            is_write: false,
+            ..
+        })
+    ));
+}

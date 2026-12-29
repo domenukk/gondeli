@@ -12,12 +12,14 @@ use crate::direct_ram::wide16::{
     Wide16Ctx, collect_arch_scratch_bytes, collect_zero_regs, expand_wide16_and_bitscan,
     is_exclusive_load_mnemonic, overlaps_any, try_lower_wide16_op,
 };
+pub(crate) use crate::pcode_passes::UniqueComponent;
 pub use crate::pcode_passes::eval_const_alu;
 use crate::pcode_passes::{
     InstLowerCtx, apply_x86_shift_of_fixup, collect_undo_slots, eliminate_dead_stores,
-    fold_unique_constants, lower_one_op,
+    fold_unique_constants, lower_one_op, map_unique, pack_unique_offsets_into, reads_undef_pc,
+    single_leading_skip_branch_idx,
 };
-use crate::tier2_float::float_may_bail;
+use crate::tier2_float::float_may_bail_for;
 
 use gndli_core::{ArchId, Endianness, Varnode};
 use gndli_lift::BasicBlock;
@@ -138,6 +140,7 @@ pub(crate) struct LowerPolicy {
     pub(crate) allow_wide_store: bool,
     pub(crate) allow_tier2_ext: bool,
     pub(crate) allow_float: bool,
+    pub(crate) strict_fp: bool,
 }
 
 /// Optimizes and normalizes `block` against `isa` using `opts`.
@@ -379,99 +382,6 @@ pub(crate) fn can_fallthrough_inst(ops: &[OptOp]) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct UniqueComponent {
-    orig_start: u64,
-    orig_end: u64,
-    packed_base: u32,
-}
-
-/// Packs all `unique` varnodes referenced by `ops` into dense `[0..total)` offsets while
-/// preserving intra-instruction overlaps, reusing caller-owned scratch vectors.
-fn pack_unique_offsets_into(
-    ops: &[PcodeInst],
-    isa: &IsaInfo,
-    ranges: &mut Vec<(u64, u64)>,
-    comps: &mut Vec<UniqueComponent>,
-) -> Option<usize> {
-    ranges.clear();
-    comps.clear();
-    let mut push_vn = |vn: Varnode| -> Option<()> {
-        if vn.space == isa.unique_space {
-            let end = vn.offset.checked_add(u64::from(vn.size))?;
-            ranges.push((vn.offset, end));
-        }
-        Some(())
-    };
-    for inst in ops {
-        if let Some(out) = inst.output {
-            push_vn(out)?;
-        }
-        for &inp in &inst.inputs {
-            push_vn(inp)?;
-        }
-    }
-    if ranges.is_empty() {
-        return Some(0);
-    }
-    ranges.sort_unstable();
-    let mut cursor: u32 = 0;
-    let mut cur_start = ranges[0].0;
-    let mut cur_end = ranges[0].1;
-    for &(s, e) in &ranges[1..] {
-        if s <= cur_end {
-            cur_end = cur_end.max(e);
-        } else {
-            let len = match u32::try_from(cur_end - cur_start) {
-                Ok(v) => v,
-                Err(_err) => return None,
-            };
-            let aligned = cursor.checked_add(7).map(|v| v & !7)?;
-            comps.push(UniqueComponent {
-                orig_start: cur_start,
-                orig_end: cur_end,
-                packed_base: aligned,
-            });
-            cursor = aligned.checked_add(len)?;
-            cur_start = s;
-            cur_end = e;
-        }
-    }
-    let len = match u32::try_from(cur_end - cur_start) {
-        Ok(v) => v,
-        Err(_err) => return None,
-    };
-    let aligned = cursor.checked_add(7).map(|v| v & !7)?;
-    comps.push(UniqueComponent {
-        orig_start: cur_start,
-        orig_end: cur_end,
-        packed_base: aligned,
-    });
-    cursor = aligned.checked_add(len)?;
-    let total = match usize::try_from(cursor) {
-        Ok(v) => v,
-        Err(_err) => return None,
-    };
-    Some(total)
-}
-
-fn map_unique(comps: &[UniqueComponent], vn: Varnode) -> Option<u32> {
-    let idx = comps
-        .partition_point(|c| c.orig_start <= vn.offset)
-        .checked_sub(1)?;
-    let comp = comps.get(idx)?;
-    let end = vn.offset.checked_add(u64::from(vn.size))?;
-    if vn.offset >= comp.orig_start && end <= comp.orig_end {
-        let delta = match u32::try_from(vn.offset - comp.orig_start) {
-            Ok(d) => d,
-            Err(_err) => return None,
-        };
-        comp.packed_base.checked_add(delta)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn map_operand(
     vn: Varnode,
     isa: &IsaInfo,
@@ -686,19 +596,22 @@ fn lower_inst(
     let mut has_intra_branch = false;
     let mut may_fault_any = false;
     let is_arm = matches!(isa.arch, ArchId::Arm | ArchId::Thumb);
-    if crate::direct_ram::simd_callother::reads_undef_pc(&dec.ops, scratch.pc_vn) {
+    let dec_skip =
+        single_leading_skip_branch_idx(&dec.ops, isa, dec.addr.space, inst_next, addr_mask);
+    if reads_undef_pc(&dec.ops, scratch.pc_vn, dec_skip) {
         return bail("direct pc register read");
     }
-    let tmode_bit = if is_arm
-        && policy.inline_safe_callothers
-        && policy.allow_wide_store
-        && dec.next_context == entry_ctx
-        && entry_ctx.apply_noflow_clear(isa.noflow_mask, isa.default_context) == entry_ctx
-    {
-        crate::direct_ram::simd_callother::arm_tmode_bit(isa)
-    } else {
-        None
-    };
+    let clean_ctx = entry_ctx.apply_noflow_clear(isa.noflow_mask, isa.default_context);
+    let tmode_ctx_ok = (dec.next_context == entry_ctx && clean_ctx == entry_ctx)
+        || (policy.allow_tier2_ext
+            && dec.next_context == clean_ctx
+            && clean_ctx.words[1..] == entry_ctx.words[1..]);
+    let tmode_bit =
+        if is_arm && policy.inline_safe_callothers && policy.allow_wide_store && tmode_ctx_ok {
+            crate::direct_ram::simd_callother::arm_tmode_bit(isa)
+        } else {
+            None
+        };
     let mut pending_const_tmode: Option<bool> = None;
     let mut pending_tmode: Option<OptOperand> = None;
     let mut last_const_copy: Option<(Varnode, u64)> = None;
@@ -726,11 +639,17 @@ fn lower_inst(
     let has_raw_branch = raw_ops
         .iter()
         .any(|o| matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch));
+    let raw_skip = has_raw_branch
+        .then(|| {
+            single_leading_skip_branch_idx(&raw_ops, isa, dec.addr.space, inst_next, addr_mask)
+        })
+        .flatten();
     for (op_idx, pinst) in raw_ops.iter().enumerate() {
+        let allow_co = !has_raw_branch || raw_skip.is_some_and(|g| op_idx > g);
         if pinst.op == PcodeOp::CallOther
             && policy.inline_safe_callothers
             && pinst.output.is_none()
-            && !has_raw_branch
+            && allow_co
         {
             let uid = pinst.user_op.or_else(|| {
                 pinst
@@ -796,7 +715,7 @@ fn lower_inst(
         }
         if pinst.op == PcodeOp::CallOther
             && policy.inline_safe_callothers
-            && !has_raw_branch
+            && allow_co
             && pinst.output.is_some()
             && let Some(name) = pinst
                 .user_op
@@ -833,9 +752,11 @@ fn lower_inst(
             match res {
                 Ok(emitted) => {
                     for &op in &emitted {
-                        has_float_any |= matches!(op, OptOp::Float { .. });
+                        if policy.strict_fp {
+                            has_float_any |= matches!(op, OptOp::Float { .. });
+                        }
                         if matches!(op, OptOp::BailIfNonZero { .. })
-                            || matches!(op, OptOp::Float { op: fop, .. } if float_may_bail(fop))
+                            || matches!(op, OptOp::Float { op: fop, .. } if float_may_bail_for(fop, policy.strict_fp))
                         {
                             has_mem_after_store |= store_count > 0;
                             may_fault_any = true;
@@ -914,6 +835,23 @@ fn lower_inst(
                 tmode,
                 tmode_bit: tbit,
             }
+        } else if is_arm
+            && is_last
+            && op_idx + 1 == op_count
+            && pinst.op == PcodeOp::BranchInd
+            && policy.allow_tier2_ext
+            && pending_tmode.is_none()
+            && pending_const_tmode.is_none()
+            && (dec.mnemonic.eq_ignore_ascii_case("tbb")
+                || dec.mnemonic.eq_ignore_ascii_case("tbh"))
+        {
+            let Some(&tvn) = pinst.inputs.first() else {
+                return bail("indirect branch missing target");
+            };
+            match map_operand(tvn, isa, comps, &mut min_regs) {
+                Ok(target) => OptOp::BranchInd { target },
+                Err(reason) => return bail(reason),
+            }
         } else {
             let mut op = match lower_one_op(&lctx, op_idx, pinst, &mut min_regs) {
                 Ok(op) => op,
@@ -987,10 +925,10 @@ fn lower_inst(
                 may_fault_any = true;
             }
             OptOp::Float { op: fop, .. } => {
-                if crate::tier2_float::float_touches_flags(fop) {
+                if policy.strict_fp && crate::tier2_float::float_touches_flags(fop) {
                     has_float_any = true;
                 }
-                if float_may_bail(fop) {
+                if float_may_bail_for(fop, policy.strict_fp) {
                     if store_count > 0 {
                         has_mem_after_store = true;
                     }
@@ -1113,7 +1051,7 @@ fn lower_inst(
                     }
                     may_fault_any = true;
                 }
-                OptOp::Float { op: fop, .. } if float_may_bail(fop) => {
+                OptOp::Float { op: fop, .. } if float_may_bail_for(fop, policy.strict_fp) => {
                     if store_count > 0 {
                         has_mem_after_store = true;
                     }
@@ -1153,6 +1091,18 @@ fn lower_inst(
         has_intra_branch,
         &mut uniq_end,
     );
+
+    // Re-anchor a leading single-guard skip `CBranch` when subsequent `CallOther`s were elided
+    // (`setISAMode`, barrier noops) or expanded (`VectorFloatTo*`, `FPMaxNum`/`FPMinNum`).
+    let ops_len = ops.len();
+    if let Some(skip_idx) = raw_skip
+        && let Some(OptOp::CBranch {
+            target: BranchTarget::IntraOp(t),
+            ..
+        }) = ops.get_mut(skip_idx)
+    {
+        *t = ops_len;
+    }
 
     // Collect architectural register undo slots for writes occurring before the last `may_fault`
     // operation inside this instruction.

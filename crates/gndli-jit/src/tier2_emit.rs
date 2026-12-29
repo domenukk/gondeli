@@ -444,13 +444,23 @@ impl RegCache {
         regs_ptr: Value,
         flags: MemFlagsData,
     ) {
-        for (&(koff, ksz), cached) in &self.entries {
+        self.flush_dirty(b, regs_ptr, flags);
+        self.entries.clear();
+    }
+
+    pub(crate) fn flush_dirty(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        regs_ptr: Value,
+        flags: MemFlagsData,
+    ) {
+        for (&(koff, ksz), cached) in &mut self.entries {
             if cached.dirty {
                 let val = b.use_var(cached.var);
                 emit_mem_store(b, flags, regs_ptr, koff as i32, val, ksz);
+                cached.dirty = false;
             }
         }
-        self.entries.clear();
     }
 
     fn read(
@@ -555,6 +565,7 @@ pub(crate) struct LowerEnv {
     pub(crate) use_preserve_all: bool,
     pub(crate) addr_mask: u64,
     pub(crate) entry_ctx_w0: u32,
+    pub(crate) strict_fp: bool,
     pub(crate) shared_tail_blk: Option<ClifBlock>,
     pub(crate) shadow: Option<ShadowEnv>,
 }
@@ -603,6 +614,15 @@ impl LowerEnv {
             self.reg_cache.flush_all(b, rp, self.flags.regs);
         } else {
             self.reg_cache.entries.clear();
+        }
+    }
+
+    /// Writes dirty non-pinned entries to `regs_ptr` while keeping clean SSA entries live across
+    /// RAM loads/stores (which cannot mutate `regs_ptr` on the non-faulting continuation path).
+    pub(crate) fn flush_dirty_reg_cache(&mut self, b: &mut FunctionBuilder<'_>) {
+        if self.reg_cache.has_dirty() {
+            let rp = self.load_regs_ptr(b);
+            self.reg_cache.flush_dirty(b, rp, self.flags.regs);
         }
     }
 

@@ -880,13 +880,13 @@ impl JitCodeCache {
             {
                 continue;
             }
+            if dst_tier < src.tier {
+                still_pending.push((src_key, exit_idx));
+                continue;
+            }
             if cross_ctx
                 && (src.tier != dst_tier || !matches!(src.tier, ExecTier::Tier1 | ExecTier::Tier2))
             {
-                continue;
-            }
-            if dst_tier < src.tier {
-                still_pending.push((src_key, exit_idx));
                 continue;
             }
             edges.push(PendingEdge {

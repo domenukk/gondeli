@@ -17,7 +17,9 @@ use crate::abi::{
     STORE_STATUS_OK, STORE_STATUS_SMC,
 };
 
-pub(crate) use crate::helpers_direct::{JitMmioHook, SharedDirectState, collect_shared_slots};
+pub(crate) use crate::helpers_direct::{
+    JitMmioHook, SharedDirectState, SharedTlbToken, collect_shared_slots,
+};
 pub(crate) use crate::helpers_tlb::{
     NativeShadowTlb, NativeTlb, ShadowPins, invalidate_shadow_pfn, update_shadow_slot,
 };
@@ -998,10 +1000,16 @@ pub(crate) unsafe extern "C" fn helper_mem_store_span(
         }
         let mut bytes = [0u8; 64];
         // SAFETY: `unique_ptr[off..end]` is in-bounds and disjoint from `emu_ptr` / `bytes`.
-        unsafe {
+        let status = unsafe {
             ptr::copy_nonoverlapping(ctx_ref.unique_ptr.add(off), bytes.as_mut_ptr(), len);
             helper_write_default_bytes(ctx, addr, &bytes[..len])
+        };
+        let cross_page =
+            addr.checked_add(len as u64).is_none() || (addr & 4_095) + (len as u64) > 4_096;
+        if status == STORE_STATUS_ABORT && cross_page {
+            ctx_ref.exit_reason = JitExitReason::BailoutToInterp as u32;
         }
+        status
     }));
     match res {
         Ok(status) => status,

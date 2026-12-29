@@ -1,7 +1,9 @@
 //! Cache invalidation, TLB-flush revalidation, breakpoint control, Wasm compilation entry points,
 //! and Tier-0 / SMC helpers split from `engine.rs` to keep every module strictly under `1,200` LOC.
 
-use gndli_core::{AddrRange, Address};
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+use gndli_core::new_fast_map;
+use gndli_core::{AddrRange, Address, MmuMode, ShadowTagMode};
 use gndli_emu::{EmuExit, Emulator};
 #[cfg(feature = "cit-runtime")]
 use gndli_lift::BasicBlock;
@@ -17,10 +19,269 @@ use crate::engine::JitEngine;
 use crate::error::JitError;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::l1::record_smc_eviction;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+use crate::runtime::JitCodeCache;
 #[cfg(feature = "cit-runtime")]
 use crate::wasm_jit::compile_block_to_wasm;
 
+impl core::fmt::Debug for JitEngine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("JitEngine")
+            .field("config", &self.config())
+            .field("stats", self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 impl JitEngine {
+    /// Returns the active MMU translation/privilege mode tagged into [`crate::CompactBlockKey`].
+    #[inline]
+    #[must_use]
+    pub const fn mmu_mode(&self) -> MmuMode {
+        self.mmu_mode
+    }
+
+    /// Switches the active MMU mode without flushing the compiled code cache.
+    ///
+    /// Preserves sibling per-`MmuMode` inline native TLB and IBTC banks so returning to a prior
+    /// privilege mode keeps its translations warm while isolating each mode's bank.
+    ///
+    /// # Panics
+    /// Panics if `mode.raw() as usize >= gndli_core::NB_MMU_MODES` (matching
+    /// `SoftMmu::set_mmu_mode`).
+    #[inline]
+    pub fn set_mmu_mode(&mut self, mode: MmuMode) {
+        assert!(
+            mode.is_valid(),
+            "invalid MmuMode {} (must be < {})",
+            mode.raw(),
+            gndli_core::NB_MMU_MODES
+        );
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            self.mmu_mode_explicit = true;
+        }
+        if self.mmu_mode != mode {
+            self.mmu_mode = mode;
+        }
+    }
+
+    /// Returns the active intercept bitmask tagged into [`crate::CompactBlockKey`].
+    #[inline]
+    #[must_use]
+    pub const fn intercept_mask(&self) -> u16 {
+        self.intercept_mask
+    }
+
+    /// Updates the active intercept bitmask without flushing the compiled code cache.
+    #[inline]
+    pub fn set_intercept_mask(&mut self, mask: u16) {
+        self.intercept_mask = mask;
+    }
+
+    /// Returns the active `CALLOTHER` handler epoch tagged into [`crate::CompactBlockKey`].
+    #[inline]
+    #[must_use]
+    pub const fn callother_epoch(&self) -> u32 {
+        self.callother_epoch
+    }
+
+    /// Advances the `CALLOTHER` epoch without flushing the code cache (schedules a flush only if
+    /// the 32-bit counter wraps back to `0`).
+    #[inline]
+    pub fn bump_callother_epoch(&mut self) -> u32 {
+        let next = self.callother_epoch.wrapping_add(1);
+        self.callother_epoch = next;
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        if next == 0 {
+            self.pending_epoch_wrap_flush = true;
+        }
+        next
+    }
+
+    /// Returns the active shadow-tag operating mode tagged into [`crate::CompactBlockKey`].
+    #[inline]
+    #[must_use]
+    pub const fn shadow_mode(&self) -> ShadowTagMode {
+        self.shadow_mode
+    }
+
+    /// Updates the active shadow-tag operating mode without flushing the compiled code cache.
+    #[inline]
+    pub fn set_shadow_mode(&mut self, mode: ShadowTagMode) {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            self.shadow_mode_explicit = true;
+        }
+        self.shadow_mode = mode;
+    }
+
+    /// Returns the current register-shadow non-zero bitmask (`0` = all registers clean).
+    #[inline]
+    #[must_use]
+    pub const fn shadow_nonzero_mask(&self) -> u64 {
+        self.shadow_nonzero_mask
+    }
+
+    /// Sets the register-shadow non-zero bitmask consulted by the untainted fast path.
+    #[inline]
+    pub fn set_shadow_nonzero_mask(&mut self, mask: u64) {
+        self.shadow_nonzero_mask = mask;
+    }
+
+    /// Convenience toggle setting `shadow_nonzero_mask` to `1` (`true`) or `0` (`false`).
+    #[inline]
+    pub fn set_shadow_active(&mut self, active: bool) {
+        self.shadow_nonzero_mask = u64::from(active);
+    }
+
+    /// Returns a shared reference to the native [`JitCodeCache`] when initialized.
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    #[inline]
+    #[must_use]
+    pub const fn code_cache(&self) -> Option<&JitCodeCache> {
+        self.cache.as_ref()
+    }
+
+    /// Returns a mutable reference to the native [`JitCodeCache`] when initialized.
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    #[inline]
+    pub fn code_cache_mut(&mut self) -> Option<&mut JitCodeCache> {
+        self.cache.as_mut()
+    }
+
+    /// Audits `/proc/self/maps` via `cit::find_rwx_mappings()` and returns any `W`+`X` entries.
+    ///
+    /// Fails closed if the memory map cannot be read.
+    #[inline]
+    #[must_use]
+    pub fn check_no_rwx(&self) -> Vec<String> {
+        crate::check_no_rwx()
+    }
+
+    /// Enable or disable per-PC Tier-0 fallback profiling (`0` overhead on compiled hot paths).
+    pub fn set_tier0_profile(&mut self, enable: bool) {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            self.tier0_profile = enable.then(new_fast_map);
+        }
+        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        {
+            let _ignored = enable;
+        }
+    }
+
+    /// Return the top `limit` `(pc, ctx_w0, count)` entries executed in Tier-0 while profiling.
+    #[must_use]
+    pub fn tier0_profile_top(&self, limit: usize) -> Vec<(u64, u32, u64)> {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            let Some(ref map) = self.tier0_profile else {
+                return Vec::new();
+            };
+            let mut entries: Vec<(u64, u32, u64)> =
+                map.iter().map(|(&(pc, cw), &cnt)| (pc, cw, cnt)).collect();
+            entries.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            entries.truncate(limit);
+            entries
+        }
+        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        {
+            let _ignored = limit;
+            Vec::new()
+        }
+    }
+
+    /// Explain how Tier-2 lowering classifies the single instruction at `(addr, ctx_w0)`.
+    #[must_use]
+    pub fn diagnose_inst_lowering(&self, emu: &mut Emulator, addr: Address, ctx_w0: u32) -> String {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            let mut ctx = emu.context();
+            ctx.words[0] = ctx_w0;
+            let Ok(dec) = emu.decode_at_shared(addr, ctx) else {
+                return String::from("decode_failed");
+            };
+            let isa = emu.isa_info().clone();
+            let policy = crate::pcode_opt::LowerPolicy {
+                inline_safe_callothers: (self.intercept_mask() & crate::abi::INTERCEPT_CALLOTHER)
+                    == 0,
+                single_vcpu: self.config().single_vcpu,
+                allow_wide_store: true,
+                allow_tier2_ext: true,
+                allow_float: self.last_fp_fast,
+                strict_fp: self.last_fp_strict,
+            };
+            let span = u64::from(dec.len);
+            let opt = crate::pcode_opt::optimize_decoded_with_policy(
+                core::slice::from_ref(&dec),
+                ctx,
+                span,
+                &isa,
+                crate::pcode_opt::OptOptions::default(),
+                policy,
+            );
+            let status = match opt {
+                None => String::from("opt=None"),
+                Some(ref blk) => match blk.insts.first() {
+                    Some(i) => match &i.kind {
+                        crate::pcode_opt::OptInstKind::Bailout { reason } => {
+                            let ops_desc: Vec<String> = dec
+                                .ops
+                                .iter()
+                                .filter(|o| {
+                                    matches!(
+                                        o.op,
+                                        gndli_sleigh::PcodeOp::CallOther
+                                            | gndli_sleigh::PcodeOp::BranchInd
+                                            | gndli_sleigh::PcodeOp::CallInd
+                                            | gndli_sleigh::PcodeOp::Return
+                                            | gndli_sleigh::PcodeOp::CBranch
+                                    )
+                                })
+                                .map(|o| {
+                                    if o.op == gndli_sleigh::PcodeOp::CallOther {
+                                        let name = o
+                                            .user_op
+                                            .or_else(|| {
+                                                o.inputs.first().map(|v| {
+                                                    gndli_sleigh::UserOpId(v.offset as u32)
+                                                })
+                                            })
+                                            .and_then(|u| isa.user_op_name(u))
+                                            .unwrap_or("?");
+                                        let arg1 = o
+                                            .inputs
+                                            .get(1)
+                                            .map(|v| format!("{:#x}", v.offset))
+                                            .unwrap_or_default();
+                                        format!("CallOther({name},{arg1})")
+                                    } else {
+                                        format!("{:?}", o.op)
+                                    }
+                                })
+                                .collect();
+                            format!("BAIL({reason}) ops=[{}]", ops_desc.join(","))
+                        }
+                        crate::pcode_opt::OptInstKind::Ops { ops, .. } => {
+                            format!(
+                                "OK({} ops, next_ctx={:#x})",
+                                ops.len(),
+                                dec.next_context.words[0]
+                            )
+                        }
+                    },
+                    None => String::from("empty"),
+                },
+            };
+            format!("{} len={} -> {status}", dec.mnemonic, dec.len)
+        }
+        #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+        {
+            let _ignored = (emu, addr, ctx_w0);
+            String::from("unavailable")
+        }
+    }
     /// Invalidates all compiled blocks overlapping `[start, start + len)` (e.g. after guest SMC,
     /// external debugger patching, or a VA-range TLB shootdown including hugepage spans).
     ///
@@ -63,6 +324,13 @@ impl JitEngine {
         }
     }
 
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn invalidate_all_tlb(&mut self) {
+        self.tlb.invalidate_all();
+        self.shared_tlb_token = None;
+    }
+
     /// Flushes inline data TLBs after a guest TLB shootdown (`sfence.vma`, `TLBI`, `invpcid`) or
     /// root page-table switch (`satp`, `TTBR0`, `CR3`) **without** discarding compiled JIT blocks
     /// whose executable `VA -> PA` mappings are unchanged.
@@ -81,7 +349,7 @@ impl JitEngine {
     pub fn flush_data_tlbs(&mut self, emu: &Emulator) -> Result<usize, JitError> {
         #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
         {
-            self.tlb.invalidate_all();
+            self.invalidate_all_tlb();
             let mmu_id = emu.mmu().instance_id();
             if self.last_mmu_id.is_some_and(|id| id != mmu_id)
                 || self.pending_epoch_wrap_flush
@@ -119,7 +387,7 @@ impl JitEngine {
             self.ibtc.clear();
             self.t1_ibtc.clear();
             self.any_float_compiled = false;
-            self.tlb.invalidate_all();
+            self.invalidate_all_tlb();
             self.code_pages.clear();
             self.shadow_tlb.clear();
             self.unsupported_keys.clear();
@@ -214,6 +482,10 @@ impl JitEngine {
         remaining: &mut u64,
         cold_block: bool,
     ) -> Result<Option<EmuExit>, JitError> {
+        if let Some(ref mut prof) = self.tier0_profile {
+            let key = (emu.pc().offset, emu.context().words[0]);
+            *prof.entry(key).or_insert(0) += 1;
+        }
         let before = emu.icount();
         let exit = if cold_block {
             emu.step_cold_block_bounded(*remaining)
@@ -238,7 +510,7 @@ impl JitEngine {
         self.ibtc.clear();
         self.t1_ibtc.clear();
         self.any_float_compiled = false;
-        self.tlb.invalidate_all();
+        self.invalidate_all_tlb();
         self.code_pages.clear();
         self.shadow_tlb.clear();
         self.synced_emu_bps.clear();
@@ -263,11 +535,14 @@ impl JitEngine {
     }
 
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-    pub(crate) fn sync_fp_fast(&mut self, fp_fast: bool) -> Result<(), JitError> {
-        if fp_fast != self.last_fp_fast {
+    pub(crate) fn sync_fp_fast(&mut self, fp_fast: bool, fp_strict: bool) -> Result<(), JitError> {
+        let flush_float =
+            (!fp_fast || (fp_strict && !self.last_fp_strict)) && self.any_float_compiled;
+        if fp_fast != self.last_fp_fast || fp_strict != self.last_fp_strict {
             self.last_fp_fast = fp_fast;
+            self.last_fp_strict = fp_strict;
             self.unsupported_keys.clear();
-            if !fp_fast && self.any_float_compiled {
+            if flush_float {
                 self.l1.clear();
                 self.ibtc.clear();
                 self.t1_ibtc.clear();
@@ -294,7 +569,7 @@ impl JitEngine {
         }
         match (self.last_shared_epochs, now) {
             (Some(prev), Some(cur)) if prev.smc_epoch == cur.smc_epoch => {
-                self.tlb.invalidate_all();
+                self.invalidate_all_tlb();
                 self.l1.clear();
             }
             _ => {
@@ -428,7 +703,7 @@ impl JitEngine {
                 }
             }
             if any_affected {
-                self.tlb.invalidate_all();
+                self.invalidate_all_tlb();
                 self.pending_epoch_wrap_flush = false;
                 let flushes_before = self.stats.flushes;
                 for mode_idx in 0..gndli_core::NB_MMU_MODES {

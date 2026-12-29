@@ -130,49 +130,6 @@ pub(crate) fn alloc_unique_slot(uniq_end: &mut usize, size: u8) -> Result<OptDes
     alloc_u(uniq_end, size)
 }
 
-/// Returns `true` if `ops` reads the architectural PC register before a straight-line write.
-pub(crate) fn reads_undef_pc(ops: &[PcodeInst], pc_vn: Option<Varnode>) -> bool {
-    let Some(pvn) = pc_vn else {
-        return false;
-    };
-    let pc_end = pvn.offset.saturating_add(u64::from(pvn.size));
-    let has_dec_branch = ops
-        .iter()
-        .any(|o| matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch));
-    let mut pc_defined = false;
-    for pinst in ops {
-        let skip = usize::from(matches!(
-            pinst.op,
-            PcodeOp::Load
-                | PcodeOp::Store
-                | PcodeOp::Branch
-                | PcodeOp::CBranch
-                | PcodeOp::Call
-                | PcodeOp::CallOther
-        ));
-        for &inp in pinst.inputs.iter().skip(skip) {
-            if inp.space == pvn.space
-                && inp.offset < pc_end
-                && inp.offset.saturating_add(u64::from(inp.size)) > pvn.offset
-                && !pc_defined
-            {
-                return true;
-            }
-        }
-        if !has_dec_branch && let Some(out) = pinst.output {
-            if out == pvn {
-                pc_defined = true;
-            } else if out.space == pvn.space
-                && out.offset < pc_end
-                && out.offset.saturating_add(u64::from(out.size)) > pvn.offset
-            {
-                pc_defined = false;
-            }
-        }
-    }
-    false
-}
-
 /// Rewrites `x86`/`x86_64` 5-op `BSR` (delta `-4`) and 7-op `TZCNT` (delta `-6`) SLEIGH bit-scan
 /// loops into branchless `LzCount` P-Code ops while preserving surrounding flag/zero guards.
 pub(crate) fn try_rewrite_extra_bitscan(

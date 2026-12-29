@@ -543,7 +543,6 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
     );
 
     if env.shadow.is_none()
-        && next_ctx_w0 == env.entry_ctx_w0
         && let Some(stubs) = &env.chain_stubs
     {
         if check_smc && let Some(smc_var) = env.smc_var {
@@ -594,7 +593,7 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
         );
         let ctx_ok = b
             .ins()
-            .icmp_imm_s(IntCC::Equal, cur_ibtc_ctx, i64::from(env.entry_ctx_w0));
+            .icmp_imm_s(IntCC::Equal, cur_ibtc_ctx, i64::from(next_ctx_w0));
         let ptr_blk = b.create_block();
         b.ins().brif(ctx_ok, ptr_blk, &[], miss_blk, &[]);
         b.switch_to_block(ptr_blk);
@@ -688,14 +687,18 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
 }
 
 /// Emits an ARM/Thumb interworking indirect exit updating `TMode` from `tmode_val != 0`, clearing
-/// bit 0 of `pc_val`, and tail-calling through the inline IBTC when `next_ctx_w0 == entry_ctx_w0`.
+/// bit 0 of `pc_val` and any transient IT state (via `base_ctx_w0`), and tail-calling through the
+/// inline IBTC when the target context matches `IBTC_CTX_W0`.
 #[cfg(feature = "cranelift")]
+// HYGIENE: internal Cranelift lowering helper takes direct SSA values and bit masks without boxing
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_arm_dyn_exit_respecting_smc(
     b: &mut cranelift_frontend::FunctionBuilder<'_>,
     env: &crate::tier2_emit::LowerEnv,
     pc_val: cranelift_codegen::ir::Value,
     tmode_val: cranelift_codegen::ir::Value,
     tmode_bit: u32,
+    base_ctx_w0: u32,
     retired_in_node: u64,
     check_smc: bool,
 ) {
@@ -704,8 +707,8 @@ pub(crate) fn emit_arm_dyn_exit_respecting_smc(
 
     let clean_pc = b.ins().band_imm_s(pc_val, (env.addr_mask & !1u64) as i64);
     let is_thumb = b.ins().icmp_imm_s(IntCC::NotEqual, tmode_val, 0);
-    let entry_thumb = (env.entry_ctx_w0 & tmode_bit) != 0;
-    let same_mode = if entry_thumb {
+    let base_thumb = (base_ctx_w0 & tmode_bit) != 0;
+    let same_mode = if base_thumb {
         is_thumb
     } else {
         b.ins().icmp_imm_s(IntCC::Equal, tmode_val, 0)
@@ -715,15 +718,8 @@ pub(crate) fn emit_arm_dyn_exit_respecting_smc(
     b.set_cold_block(flip_blk);
     b.ins().brif(same_mode, same_blk, &[], flip_blk, &[]);
     b.switch_to_block(same_blk);
-    emit_dyn_exit_respecting_smc(
-        b,
-        env,
-        clean_pc,
-        env.entry_ctx_w0,
-        retired_in_node,
-        check_smc,
-    );
+    emit_dyn_exit_respecting_smc(b, env, clean_pc, base_ctx_w0, retired_in_node, check_smc);
     b.switch_to_block(flip_blk);
-    let flipped = env.entry_ctx_w0 ^ tmode_bit;
+    let flipped = base_ctx_w0 ^ tmode_bit;
     emit_dyn_exit_respecting_smc(b, env, clean_pc, flipped, retired_in_node, check_smc);
 }

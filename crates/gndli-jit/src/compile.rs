@@ -54,6 +54,8 @@ pub(crate) struct CompileCtx<'a> {
     #[cfg(feature = "cranelift")]
     pub(crate) allow_float: bool,
     #[cfg(feature = "cranelift")]
+    pub(crate) strict_fp: bool,
+    #[cfg(feature = "cranelift")]
     pub(crate) any_float_compiled: &'a mut bool,
 }
 
@@ -104,6 +106,7 @@ pub(crate) fn compile_and_install(
                 allow_wide_store: true,
                 allow_tier2_ext: false,
                 allow_float: false,
+                strict_fp: false,
             };
             let artifact = compile_tier1_decoded_with_policy(&insts, ctx, span, isa, policy)?;
             let resolved_pages = CodePageTracker::resolve_ranges(
@@ -183,6 +186,7 @@ pub(crate) fn compile_and_install(
                     allow_wide_store: !shadow_inline,
                     allow_tier2_ext: !shadow_inline,
                     allow_float: !shadow_inline && cc.allow_float,
+                    strict_fp: cc.strict_fp,
                 },
             };
             const MAX_HEAL_TARGET_OPS: usize = 160;

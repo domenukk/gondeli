@@ -15,7 +15,7 @@ use crate::tier2_alu::{emit_alu, mask_val};
 use crate::tier2_emit::{
     LowerEnv, collect_ssa_uniques, emit_const_exit, emit_direct_transfer, read_operand, write_dest,
 };
-use crate::tier2_float::{emit_float_op, float_may_bail};
+use crate::tier2_float::{emit_float_op, float_may_bail_for};
 use crate::tier2_ibtc::{emit_arm_dyn_exit_respecting_smc, emit_dyn_exit_respecting_smc};
 use crate::tier2_lazy::LazyFlags;
 use crate::tier2_mem::{
@@ -230,7 +230,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 dst_lo,
                 dst_hi,
             } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -244,10 +244,9 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                     }
                     write_dest(b, env, d, v);
                 }
-                env.flush_reg_cache(b);
             }
             OptOp::StoreRamQuad { addr, words } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -286,18 +285,29 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 lhs,
                 rhs,
             } => {
-                let may_bail = float_may_bail(fop);
-                if may_bail {
+                let may_bail = float_may_bail_for(fop, env.strict_fp);
+                let bail_blk = if may_bail {
                     env.flush_reg_cache(b);
-                }
-                let bail_blk = *bail_blk_opt.get_or_insert_with(|| {
-                    let blk = b.create_block();
-                    b.set_cold_block(blk);
-                    blk
-                });
+                    Some(*bail_blk_opt.get_or_insert_with(|| {
+                        let blk = b.create_block();
+                        b.set_cold_block(blk);
+                        blk
+                    }))
+                } else {
+                    None
+                };
                 let a = read_operand(b, env, lhs);
                 let c = rhs.map(|r| read_operand(b, env, r));
-                let res = emit_float_op(b, fop, dst.size(), a, lhs.size(), c, bail_blk);
+                let res = emit_float_op(
+                    b,
+                    fop,
+                    dst.size(),
+                    a,
+                    lhs.size(),
+                    c,
+                    bail_blk,
+                    env.strict_fp,
+                );
                 if let OptDest::Unique { offset, size } = dst {
                     env.addr_bases.remove(offset, size);
                 }
@@ -307,7 +317,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 }
             }
             OptOp::LoadRam { dst, addr } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -326,10 +336,9 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                     let stag = sh.emit_load_ram(b, env.ctx_ptr, guest_addr, dst.size(), fault_blk);
                     sh.write_dest(b, env.ctx_ptr, dst, stag);
                 }
-                env.flush_reg_cache(b);
             }
             OptOp::StoreRam { addr, val } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -364,7 +373,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 }
             }
             OptOp::StoreRamPair { addr, lo, hi } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -396,13 +405,8 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 src_unique,
                 byte_len,
             } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
-                    let blk = b.create_block();
-                    b.set_cold_block(blk);
-                    blk
-                });
-                let bail_blk = *bail_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
                     blk
@@ -424,7 +428,6 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                         src_unique,
                         byte_len,
                         fault_blk,
-                        bail_blk,
                         direct_smc_blk,
                     },
                 );
@@ -476,7 +479,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 b.switch_to_block(ok_blk);
             }
             OptOp::ZeroCacheLine { addr } => {
-                env.flush_reg_cache(b);
+                env.flush_dirty_reg_cache(b);
                 let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
                     let blk = b.create_block();
                     b.set_cold_block(blk);
@@ -700,6 +703,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                     dst_pc,
                     tm_val,
                     tmode_bit,
+                    inst.next_ctx_w0,
                     retired_after,
                     *has_store,
                 );

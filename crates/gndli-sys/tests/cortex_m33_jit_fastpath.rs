@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Cortex-M33 JIT fast-path parity & `ChipFastMmio` soundness integration tests:
+//! - Conditional `IT`-block returns (`popge {r4, pc}`, `bxeq lr`) and `IT`-block `vcvt.{s,u}32.f32`,
+//! - Pure 64-bit `USAT`/`SSAT`/`QADD`/`QDADD`/`QSUB`/`QDSUB` + sticky APSR.Q parity,
+//! - Non-strict IEEE-754 float fast path (`strict_softfloat = false`) on normal + subnormal ops,
+//! - Cross-page `StoreRamSpan` (`push.w {r4-r7}`) both succeeding and faulting cleanly,
+//! - `ChipFastMmio` forwarding live `priv_level()` and bypassing when a user `CodeInjector` is set.
+
+#![forbid(unsafe_code)]
+
+use core::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use gndli_core::Address;
+use gndli_emu::{CodeInjector, PagePerm, SharedRamRegion};
+use gndli_sleigh::{Decoder, ExecutionFidelity, LanguageRegistry, RegistryLoadOptions};
+use gndli_sys::periph::cortex_m::{CortexMConfig, CortexMSysDecoder};
+use gndli_sys::{BusError, BusTxn, Chip, ChipConfig, ChipId, Peripheral, SysExit};
+
+const VTOR_BASE: u32 = 0x1000_0000;
+const FLASH_SIZE: u64 = 0x0001_0000;
+const SRAM_BASE: u32 = 0x2000_0000;
+const SRAM_SIZE: u64 = 0x0001_0000;
+const CODE_BASE: u32 = 0x1000_0200;
+const INIT_SP: u32 = 0x2000_7008;
+const MMIO_BASE: u64 = 0x4001_0000;
+const MMIO_SIZE: u64 = 0x1000;
+
+fn find_ghidra_procs() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("GNDLI_GHIDRA_PROCS") {
+        let p = PathBuf::from(env_path);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let rel = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../gondeli-tools/ghidra/ghidra_12.2_PUBLIC/Ghidra/Processors");
+    if rel.is_dir() { Some(rel) } else { None }
+}
+
+fn load_fast_cm33_decoder() -> Option<Arc<dyn Decoder>> {
+    let procs = find_ghidra_procs()?;
+    let cache = std::env::temp_dir().join("gndli_m33_test_isa_cache");
+    let isa = LanguageRegistry::load_or_refresh_cached_with_options(
+        &procs,
+        &cache,
+        "ARM:LE:32:v8-m",
+        None,
+        RegistryLoadOptions::fast_exec(),
+    )
+    .expect("load ARM:LE:32:v8-m fast_exec");
+    Some(CortexMSysDecoder::wrap_with_options(
+        Arc::new(isa),
+        true,
+        false,
+    ))
+}
+
+fn encode_thumb(halfwords: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(halfwords.len() * 2);
+    for &hw in halfwords {
+        out.extend_from_slice(&hw.to_le_bytes());
+    }
+    out
+}
+
+fn reg_u32(chip: &Chip, name: &str) -> u32 {
+    chip.emu().get_reg(name).expect("get_reg") as u32
+}
+
+fn read_u32(chip: &Chip, addr: u64) -> u32 {
+    let mut buf = [0u8; 4];
+    chip.read_phys(addr, &mut buf).expect("read_phys");
+    u32::from_le_bytes(buf)
+}
+
+#[test]
+fn cortex_m33_jit_it_returns_dsp_sat_nonstrict_fp_and_cross_page_span_parity() {
+    let Some(dec) = load_fast_cm33_decoder() else {
+        return;
+    };
+
+    // Main loop calls helper at +0x40 (testing IT conditional `bxeq lr` and `popge {r4, pc}`),
+    // runs saturating DSP ops (USAT/SSAT/QADD/QDADD/QSUB/QDSUB), IT-block VCVT, non-strict
+    // subnormal float multiply/add/div/sqrt, and a cross-page `push.w {r4, r5, r6, r7}` straddling
+    // `0x2000_7000` (INIT_SP = 0x2000_7008 -> writes [0x2000_6ff8..0x2000_7008]).
+    let main_code = encode_thumb(&[
+        // Loop 40 times so Tier-1 -> Tier-2 promotion and T2 -> IT(T2) chaining both fire.
+        0x2028, // 0x00: movs r0, #40
+        // loop (0x02):
+        0xe92d, 0x00f0, // 0x02: push.w {r4, r5, r6, r7} (crosses 0x2000_7000!)
+        0xe8bd, 0x00f0, // 0x06: pop.w  {r4, r5, r6, r7}
+        0xfa83, 0xf182, // 0x0a: qadd  r1, r2, r3
+        0xfa83, 0xf892, // 0x0e: qdadd r8, r2, r3
+        0xfa82, 0xf9a3, // 0x12: qsub  r9, r3, r2
+        0xfa82, 0xfab3, // 0x16: qdsub r10, r3, r2
+        0xf305, 0x0407, // 0x1a: ssat  r4, #8, r5
+        0xf385, 0x0b07, // 0x1e: usat  r11, #7, r5
+        0xee20, 0x0a20, // 0x22: vmul.f32 s0, s0, s1 (subnormal-producing/preserving)
+        0xee30, 0x0a81, // 0x26: vadd.f32 s0, s0, s2
+        0xee80, 0x0a01, // 0x2a: vdiv.f32 s0, s0, s1
+        0xeeb1, 0x1ac0, // 0x2e: vsqrt.f32 s3, s0
+        0x2805, // 0x32: cmp r0, #5
+        0xbfc8, // 0x34: it gt
+        0xeefc, 0x2ac1, // 0x36: vcvtgt.u32.f32 s4, s3
+        0xf000, 0xf803, // 0x3a: bl +0x44 (calls helper at 0x244)
+        0x3801, // 0x3e: subs r0, #1
+        0xd1df, // 0x40: bne loop (0x02)
+        0xbf00, // 0x42: nop (sentinel end)
+        // helper (0x44): tests IT `bxeq lr` (taken on r0==10) and `popge {r4, pc}` (taken on r0>=2)
+        0x280a, // 0x44: cmp r0, #10
+        0xbf08, // 0x46: it eq
+        0x4770, // 0x48: bxeq lr
+        0xb510, // 0x4a: push {r4, lr}
+        0x2802, // 0x4c: cmp r0, #2
+        0xbfa8, // 0x4e: it ge
+        0xbd10, // 0x50: popge {r4, pc}
+        0xbd10, // 0x52: pop {r4, pc}
+    ]);
+
+    let mut snaps = Vec::new();
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        let sram = SharedRamRegion::new(SRAM_SIZE);
+        chip.attach_shared_ram(u64::from(SRAM_BASE), sram)
+            .expect("shared sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("enable cortex-m");
+        // Disable strict softfloat to exercise the non-bailing IEEE-754 JIT float fast path.
+        chip.emu_mut().cpu_mut().fp.strict_softfloat = false;
+
+        chip.load_phys(u64::from(CODE_BASE), &main_code)
+            .expect("code");
+        chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+            .expect("boot");
+
+        chip.emu_mut().set_reg("r2", 0x6000_0000).expect("r2");
+        chip.emu_mut().set_reg("r3", 0x3000_0000).expect("r3");
+        chip.emu_mut().set_reg("r4", 0x1111_1111).expect("r4");
+        chip.emu_mut().set_reg("r5", 200).expect("r5");
+        chip.emu_mut().set_reg("r6", 0x3333_3333).expect("r6");
+        chip.emu_mut().set_reg("r7", 0x4444_4444).expect("r7");
+        // Start s0 at a subnormal f32 so both subnormal and normal arithmetic run.
+        chip.emu_mut()
+            .set_reg("s0", u128::from(f32::from_bits(0x0000_0100).to_bits()))
+            .expect("s0");
+        chip.emu_mut()
+            .set_reg("s1", u128::from(0.5f32.to_bits()))
+            .expect("s1");
+        chip.emu_mut()
+            .set_reg("s2", u128::from(1.25f32.to_bits()))
+            .expect("s2");
+
+        let end_pc = u64::from(CODE_BASE) + 0x42;
+        let space = chip.emu().isa_info().default_space;
+        chip.emu_mut().add_breakpoint(Address::new(space, end_pc));
+        let exit = chip.run_instructions(5_000).expect("run");
+        assert!(
+            matches!(exit, SysExit::Breakpoint { addr, .. } if addr.offset == end_pc),
+            "use_jit={use_jit} did not reach sentinel end; exit={exit:?}"
+        );
+        snaps.push([
+            reg_u32(&chip, "r0"),
+            reg_u32(&chip, "r1"),
+            reg_u32(&chip, "r4"),
+            reg_u32(&chip, "r8"),
+            reg_u32(&chip, "r9"),
+            reg_u32(&chip, "r10"),
+            reg_u32(&chip, "r11"),
+            reg_u32(&chip, "Q"),
+            reg_u32(&chip, "s0"),
+            reg_u32(&chip, "s3"),
+            reg_u32(&chip, "s4"),
+            reg_u32(&chip, "sp"),
+            read_u32(&chip, u64::from(INIT_SP) - 16),
+            read_u32(&chip, u64::from(INIT_SP) - 4),
+        ]);
+    }
+    assert_eq!(snaps[0], snaps[1], "JIT diverged from Tier-0");
+    assert_eq!(snaps[0][1], 0x7fff_ffff, "qadd saturated");
+    assert_eq!(snaps[0][2], 127, "ssat #8");
+    assert_eq!(snaps[0][6], 127, "usat #7");
+    assert_eq!(snaps[0][7], 1, "sticky Q flag set");
+
+    // Cross-page StoreRamSpan fault rollback: make the lower page read-only so `push.w {r4-r7}`
+    // straddling 0x2000_7000 faults cleanly on both Tier-0 and JIT.
+    let fault_code = encode_thumb(&[0xe92d, 0x00f0]); // push.w {r4, r5, r6, r7}
+    for use_jit in [false, true] {
+        let mut cfg = ChipConfig::new(ChipId(0), "cm33-fault");
+        cfg.use_jit = use_jit;
+        let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+        chip.map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash");
+        chip.map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram");
+        chip.enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm");
+        chip.load_phys(u64::from(CODE_BASE), &fault_code)
+            .expect("fault code");
+        chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+            .expect("boot");
+        // Mark [0x2000_6000..0x2000_7000) read-only so the second half of push.w faults.
+        let space = chip.emu().isa_info().default_space;
+        chip.emu_mut()
+            .mmu_mut()
+            .protect_range(
+                Address::new(space, 0x2000_6000),
+                0x1000,
+                PagePerm::READ | PagePerm::INIT,
+            )
+            .expect("ro lower page");
+        let exit = chip.run_instructions(4).expect("run fault");
+        assert!(
+            matches!(exit, SysExit::BusFault { .. }),
+            "use_jit={use_jit}: cross-page StoreRamSpan into RO page must BusFault, got {exit:?}"
+        );
+    }
+}
+
+struct PrivEchoPeriph {
+    last_write_priv: u8,
+}
+
+impl Peripheral for PrivEchoPeriph {
+    fn name(&self) -> &str {
+        "priv-echo"
+    }
+    fn fidelity(&self) -> ExecutionFidelity {
+        ExecutionFidelity::Architectural
+    }
+    fn size(&self) -> u64 {
+        MMIO_SIZE
+    }
+    fn read(&mut self, _offset: u64, txn: &BusTxn, buf: &mut [u8]) -> Result<(), BusError> {
+        let val = u32::from(txn.priv_level) | (u32::from(self.last_write_priv) << 8);
+        let raw = val.to_le_bytes();
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = raw.get(i).copied().unwrap_or(0);
+        }
+        Ok(())
+    }
+    fn write(&mut self, _offset: u64, txn: &BusTxn, _data: &[u8]) -> Result<(), BusError> {
+        self.last_write_priv = txn.priv_level;
+        Ok(())
+    }
+    fn tick(&mut self, _now: gndli_sys::SimTime) -> Result<(), BusError> {
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<(), BusError> {
+        self.last_write_priv = 0;
+        Ok(())
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, BusError> {
+        Ok(vec![self.last_write_priv])
+    }
+    fn restore(&mut self, data: &[u8]) -> Result<(), BusError> {
+        self.last_write_priv = data.first().copied().unwrap_or(0);
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+struct CountingInjector {
+    reads: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl CodeInjector for CountingInjector {
+    fn on_mem_read(&mut self, _addr: Address, _size: u32) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_mem_write(&mut self, _addr: Address, _size: u32) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn chip_fast_mmio_respects_priv_level_and_user_code_injector() {
+    let Some(dec) = load_fast_cm33_decoder() else {
+        return;
+    };
+    let code = encode_thumb(&[
+        // Privileged MMIO write + read -> priv_level == 1 (r1 == 0x101)
+        0x6003, // str r3, [r0]
+        0x6801, // ldr r1, [r0]
+        // Drop Thread mode to unprivileged (`CONTROL.nPRIV = 1`)
+        0xf384, 0x8814, // msr control, r4
+        // Unprivileged MMIO write + read -> priv_level == 0 (r2 == 0x000)
+        0x6003, // str r3, [r0]
+        0x6802, // ldr r2, [r0]
+        0xbf00, // nop
+    ]);
+
+    // Case 1: JIT with ChipFastMmio active observes live priv_level transition 1 -> 0.
+    let mut cfg = ChipConfig::new(ChipId(0), "cm33-fast-mmio");
+    cfg.use_jit = true;
+    let mut chip = Chip::new(cfg, Arc::clone(&dec)).expect("chip");
+    chip.map_ram(
+        u64::from(VTOR_BASE),
+        FLASH_SIZE,
+        PagePerm::RWX | PagePerm::INIT,
+    )
+    .expect("flash");
+    chip.map_ram(
+        u64::from(SRAM_BASE),
+        SRAM_SIZE,
+        PagePerm::RWX | PagePerm::INIT,
+    )
+    .expect("sram");
+    chip.map_peripheral(
+        MMIO_BASE,
+        Box::new(PrivEchoPeriph {
+            last_write_priv: 0xff,
+        }),
+    )
+    .expect("attach mmio");
+    chip.enable_cortex_m(CortexMConfig {
+        vtor: VTOR_BASE,
+        trap_faults_to_host: true,
+        ..CortexMConfig::default()
+    })
+    .expect("cm");
+    chip.load_phys(u64::from(CODE_BASE), &code).expect("code");
+    chip.cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+        .expect("boot");
+    chip.emu_mut()
+        .set_reg("r0", u128::from(MMIO_BASE))
+        .expect("r0");
+    chip.emu_mut().set_reg("r3", 0xdead_beef).expect("r3");
+    chip.emu_mut().set_reg("r4", 1).expect("r4");
+
+    let exit = chip.run_instructions(7).expect("run fast mmio");
+    assert_eq!(exit, SysExit::QuantumLimit);
+    assert_eq!(
+        reg_u32(&chip, "r1"),
+        0x0101,
+        "privileged ChipFastMmio must pass priv_level=1"
+    );
+    assert_eq!(
+        reg_u32(&chip, "r2"),
+        0x0000,
+        "unprivileged ChipFastMmio must pass priv_level=0 after MSR CONTROL"
+    );
+
+    // Case 2: Installing a user CodeInjector must disable ChipFastMmio so callbacks observe MMIO.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut cfg2 = ChipConfig::new(ChipId(0), "cm33-inj-mmio");
+    cfg2.use_jit = true;
+    let mut chip2 = Chip::new(cfg2, dec).expect("chip2");
+    chip2
+        .map_ram(
+            u64::from(VTOR_BASE),
+            FLASH_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("flash2");
+    chip2
+        .map_ram(
+            u64::from(SRAM_BASE),
+            SRAM_SIZE,
+            PagePerm::RWX | PagePerm::INIT,
+        )
+        .expect("sram2");
+    chip2
+        .map_peripheral(
+            MMIO_BASE,
+            Box::new(PrivEchoPeriph {
+                last_write_priv: 0xff,
+            }),
+        )
+        .expect("attach mmio2");
+    chip2
+        .enable_cortex_m(CortexMConfig {
+            vtor: VTOR_BASE,
+            trap_faults_to_host: true,
+            ..CortexMConfig::default()
+        })
+        .expect("cm2");
+    chip2.set_code_injector(Some(Box::new(CountingInjector {
+        reads: Arc::clone(&reads),
+        writes: Arc::clone(&writes),
+    })));
+    chip2.load_phys(u64::from(CODE_BASE), &code).expect("code2");
+    chip2
+        .cortex_m_boot_core(VTOR_BASE, INIT_SP, CODE_BASE | 1)
+        .expect("boot2");
+    chip2
+        .emu_mut()
+        .set_reg("r0", u128::from(MMIO_BASE))
+        .expect("r0");
+    chip2.emu_mut().set_reg("r3", 0xdead_beef).expect("r3");
+    chip2.emu_mut().set_reg("r4", 1).expect("r4");
+
+    let exit2 = chip2.run_instructions(7).expect("run inj mmio");
+    assert_eq!(exit2, SysExit::QuantumLimit);
+    assert!(
+        reads.load(Ordering::Relaxed) >= 2 && writes.load(Ordering::Relaxed) >= 2,
+        "user CodeInjector must observe MMIO accesses (reads={}, writes={})",
+        reads.load(Ordering::Relaxed),
+        writes.load(Ordering::Relaxed)
+    );
+}

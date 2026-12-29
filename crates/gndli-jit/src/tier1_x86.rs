@@ -492,14 +492,12 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 byte_len,
             } => {
                 used_fault_rollback = true;
-                used_bail_rollback = true;
                 crate::tier1_x86_ext::emit_store_ram_span(
                     asm,
                     addr,
                     src_unique,
                     byte_len,
                     fault_rollback_lbl,
-                    bail_rollback_lbl,
                 );
             }
             OptOp::LoadRamPair { .. }

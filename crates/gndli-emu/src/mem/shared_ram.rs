@@ -184,6 +184,13 @@ pub struct SharedRamDirectGuard<'a> {
 }
 
 impl SharedRamDirectGuard<'_> {
+    /// Return the region's current direct-TLB coherence epoch while holding this exclusive guard.
+    #[inline]
+    #[must_use]
+    pub fn tlb_epoch(&self) -> u64 {
+        self.dir.tlb_epoch
+    }
+
     /// Resolve a materialized `4 KiB` page at byte `offset` for direct JIT TLB installation.
     #[inline]
     #[must_use]
@@ -259,6 +266,7 @@ impl SharedRamRegion {
                     size,
                     default_perm,
                     write_gen: 1,
+                    tlb_epoch: 0,
                     pages: BTreeMap::new(),
                     code_pages: BTreeSet::new(),
                     dirty_active: false,
@@ -350,6 +358,14 @@ impl SharedRamRegion {
             .values()
             .filter(|e| matches!(e, SharedPageEntry::Data(_)))
             .count()
+    }
+
+    /// Return the current direct-TLB coherence epoch (bumped on page materialization, CoW,
+    /// permission/watchpoint/code-bit mutations, dirty-log toggles, snapshots, and restores).
+    #[inline]
+    #[must_use]
+    pub fn tlb_epoch(&self) -> u64 {
+        self.read_dir().tlb_epoch
     }
 
     /// Return the current atomic structural `data_version`.
@@ -883,7 +899,9 @@ impl SharedRamRegion {
 
     /// Stop recording per-page mutations without discarding captured entries.
     pub fn stop_dirty_log(&self) {
-        self.lock_exclusive().dir.dirty_active = false;
+        let mut ex = self.lock_exclusive();
+        ex.dir.dirty_active = false;
+        ex.dir.bump_tlb_epoch();
     }
 
     /// Restore every page modified since [`Self::begin_dirty_log`], keeping the log active
@@ -923,6 +941,8 @@ impl SharedRamRegion {
         if pages_restored > 0 || keep_active {
             ex.dir.advance_write_gen();
             ex.gates.clear_all();
+        } else {
+            ex.dir.bump_tlb_epoch();
         }
         if pages_restored > 0 {
             self.bump_data_version();

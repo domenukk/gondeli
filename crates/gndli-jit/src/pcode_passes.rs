@@ -7,8 +7,8 @@ use gndli_core::{AddressSpaceId, AddressSpaceKind, Varnode};
 use gndli_sleigh::{IsaInfo, PcodeInst, PcodeOp};
 
 use crate::pcode_opt::{
-    BranchTarget, MAX_UNDO_SLOTS, OptDest, OptOp, OptOperand, UndoSlot, UniqueComponent,
-    is_scalar_size, map_dest, map_operand, sext_to_i64, width_mask,
+    BranchTarget, MAX_UNDO_SLOTS, OptDest, OptOp, OptOperand, UndoSlot, is_scalar_size, map_dest,
+    map_operand, sext_to_i64, width_mask,
 };
 
 pub(crate) use crate::direct_ram::simd_callother::apply_x86_shift_of_fixup;
@@ -657,6 +657,200 @@ pub(crate) fn single_guard_skip_idx(ops: &[OptOp]) -> Option<usize> {
         }
     }
     found
+}
+
+/// Returns `Some(guard_idx)` when `ops` contains strictly one branch op, at `guard_idx`, and it
+/// is a conditional skip to instruction end (`inst_next` or `ops.len()`), such as a Thumb-2 `IT`
+/// block predicate guard.
+#[must_use]
+pub(crate) fn single_leading_skip_branch_idx(
+    ops: &[PcodeInst],
+    isa: &IsaInfo,
+    code_space: gndli_core::AddressSpaceId,
+    inst_next: u64,
+    addr_mask: u64,
+) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let op_count = ops.len();
+    for (idx, op) in ops.iter().enumerate() {
+        match op.op {
+            PcodeOp::CBranch if found.is_none() => {
+                let target = *op.inputs.first()?;
+                let to_end = if target.space == isa.const_space
+                    || isa
+                        .space(target.space)
+                        .is_some_and(|sp| sp.kind == AddressSpaceKind::Constant)
+                {
+                    let bits = target.size.clamp(1, 8) * 8;
+                    let delta = if bits == 64 {
+                        target.offset as i64
+                    } else {
+                        let sh = 64 - bits;
+                        ((target.offset << sh) as i64) >> sh
+                    };
+                    i128::from(idx as u64) + i128::from(delta) == i128::from(op_count as u64)
+                } else {
+                    target.space == code_space && (target.offset & addr_mask) == inst_next
+                };
+                if !to_end {
+                    return None;
+                }
+                found = Some(idx);
+            }
+            PcodeOp::Branch | PcodeOp::CBranch => return None,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Returns `true` if `ops` reads the architectural PC register before a straight-line write
+/// (accounting for an optional single leading IT-block skip `CBranch`).
+pub(crate) fn reads_undef_pc(
+    ops: &[PcodeInst],
+    pc_vn: Option<Varnode>,
+    leading_skip: Option<usize>,
+) -> bool {
+    let Some(pvn) = pc_vn else {
+        return false;
+    };
+    let pc_end = pvn.offset.saturating_add(u64::from(pvn.size));
+    let straight_from = if !ops
+        .iter()
+        .any(|o| matches!(o.op, PcodeOp::Branch | PcodeOp::CBranch))
+    {
+        Some(0usize)
+    } else {
+        leading_skip.map(|g| g + 1)
+    };
+    let mut pc_defined = false;
+    for (idx, pinst) in ops.iter().enumerate() {
+        let skip = usize::from(matches!(
+            pinst.op,
+            PcodeOp::Load
+                | PcodeOp::Store
+                | PcodeOp::Branch
+                | PcodeOp::CBranch
+                | PcodeOp::Call
+                | PcodeOp::CallOther
+        ));
+        for &inp in pinst.inputs.iter().skip(skip) {
+            if inp.space == pvn.space
+                && inp.offset < pc_end
+                && inp.offset.saturating_add(u64::from(inp.size)) > pvn.offset
+                && !pc_defined
+            {
+                return true;
+            }
+        }
+        if let Some(start) = straight_from
+            && idx >= start
+            && let Some(out) = pinst.output
+        {
+            if out == pvn {
+                pc_defined = true;
+            } else if out.space == pvn.space
+                && out.offset < pc_end
+                && out.offset.saturating_add(u64::from(out.size)) > pvn.offset
+            {
+                pc_defined = false;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UniqueComponent {
+    pub(crate) orig_start: u64,
+    pub(crate) orig_end: u64,
+    pub(crate) packed_base: u32,
+}
+
+/// Packs all `unique` varnodes referenced by `ops` into dense `[0..total)` offsets while
+/// preserving intra-instruction overlaps, reusing caller-owned scratch vectors.
+pub(crate) fn pack_unique_offsets_into(
+    ops: &[PcodeInst],
+    isa: &IsaInfo,
+    ranges: &mut Vec<(u64, u64)>,
+    comps: &mut Vec<UniqueComponent>,
+) -> Option<usize> {
+    ranges.clear();
+    comps.clear();
+    let mut push_vn = |vn: Varnode| -> Option<()> {
+        if vn.space == isa.unique_space {
+            let end = vn.offset.checked_add(u64::from(vn.size))?;
+            ranges.push((vn.offset, end));
+        }
+        Some(())
+    };
+    for inst in ops {
+        if let Some(out) = inst.output {
+            push_vn(out)?;
+        }
+        for &inp in &inst.inputs {
+            push_vn(inp)?;
+        }
+    }
+    if ranges.is_empty() {
+        return Some(0);
+    }
+    ranges.sort_unstable();
+    let mut cursor: u32 = 0;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for &(s, e) in &ranges[1..] {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            let len = match u32::try_from(cur_end - cur_start) {
+                Ok(v) => v,
+                Err(_err) => return None,
+            };
+            let aligned = cursor.checked_add(7).map(|v| v & !7)?;
+            comps.push(UniqueComponent {
+                orig_start: cur_start,
+                orig_end: cur_end,
+                packed_base: aligned,
+            });
+            cursor = aligned.checked_add(len)?;
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    let len = match u32::try_from(cur_end - cur_start) {
+        Ok(v) => v,
+        Err(_err) => return None,
+    };
+    let aligned = cursor.checked_add(7).map(|v| v & !7)?;
+    comps.push(UniqueComponent {
+        orig_start: cur_start,
+        orig_end: cur_end,
+        packed_base: aligned,
+    });
+    cursor = aligned.checked_add(len)?;
+    if u64::from(cursor) <= (usize::MAX as u64) {
+        Some(cursor as usize)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn map_unique(comps: &[UniqueComponent], vn: Varnode) -> Option<u32> {
+    let idx = comps
+        .partition_point(|c| c.orig_start <= vn.offset)
+        .checked_sub(1)?;
+    let comp = comps.get(idx)?;
+    let end = vn.offset.checked_add(u64::from(vn.size))?;
+    if vn.offset >= comp.orig_start && end <= comp.orig_end {
+        let delta = match u32::try_from(vn.offset - comp.orig_start) {
+            Ok(d) => d,
+            Err(_err) => return None,
+        };
+        comp.packed_base.checked_add(delta)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if `ops` contains any forward intra-instruction branch.
