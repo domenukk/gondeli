@@ -16,6 +16,7 @@ pub enum Effect {
     CallInd(u64),
     Return(u16, u64, u32),
     CallOther(String, Vec<u64>, u64),
+    SpaceWrite(u16, u64, u32, u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,12 +96,12 @@ pub fn eval_pcode_semantic(
             b
         }
     };
-    let read_vn = |vn: Varnode, regs: &BTreeMap<u64, u8>, uniq: &BTreeMap<u64, u8>| -> u64 {
+    let read_vn128 = |vn: Varnode, regs: &BTreeMap<u64, u8>, uniq: &BTreeMap<u64, u8>| -> u128 {
         if vn.space == info.const_space {
-            return mask_size(vn.offset, vn.size);
+            return u128::from(mask_size(vn.offset, vn.size));
         }
-        let mut acc = 0u64;
-        for i in 0..u64::from(vn.size.min(8)) {
+        let mut acc = 0u128;
+        for i in 0..u64::from(vn.size.min(16)) {
             let b = if vn.space == info.register_space {
                 regs.get(&(vn.offset + i))
                     .copied()
@@ -110,31 +111,50 @@ pub fn eval_pcode_semantic(
             } else {
                 synth(u64::from(vn.space.0) + 10, vn.offset + i)
             };
-            acc |= u64::from(b) << (i * 8);
+            acc |= u128::from(b) << (i * 8);
         }
         acc
     };
-    let write_vn =
-        |vn: Varnode, val: u64, regs: &mut BTreeMap<u64, u8>, uniq: &mut BTreeMap<u64, u8>| {
-            let map = if vn.space == info.register_space {
-                regs
-            } else if vn.space == info.unique_space {
-                uniq
-            } else {
-                return;
-            };
-            for i in 0..u64::from(vn.size.min(8)) {
-                let off = vn.offset + i;
-                if vn.space == info.register_space
-                    && let Some(zo) = zero_off
-                    && off >= zo
-                    && off < zo + 8
-                {
-                    continue;
-                }
-                let _prev = map.insert(off, ((val >> (i * 8)) & 0xff) as u8);
-            }
+    let read_vn = |vn: Varnode, regs: &BTreeMap<u64, u8>, uniq: &BTreeMap<u64, u8>| -> u64 {
+        read_vn128(vn, regs, uniq) as u64
+    };
+    let write_vn128 = |vn: Varnode,
+                       val: u128,
+                       regs: &mut BTreeMap<u64, u8>,
+                       uniq: &mut BTreeMap<u64, u8>,
+                       effects: &mut Vec<Effect>| {
+        let map = if vn.space == info.register_space {
+            regs
+        } else if vn.space == info.unique_space {
+            uniq
+        } else {
+            effects.push(Effect::SpaceWrite(
+                vn.space.0,
+                vn.offset,
+                vn.size,
+                mask_size(val as u64, vn.size),
+            ));
+            return;
         };
+        for i in 0..u64::from(vn.size.min(16)) {
+            let off = vn.offset + i;
+            if vn.space == info.register_space
+                && let Some(zo) = zero_off
+                && off >= zo
+                && off < zo + 8
+            {
+                continue;
+            }
+            let _prev = map.insert(off, ((val >> (i * 8)) & 0xff) as u8);
+        }
+    };
+    let write_vn = |vn: Varnode,
+                    val: u64,
+                    regs: &mut BTreeMap<u64, u8>,
+                    uniq: &mut BTreeMap<u64, u8>,
+                    effects: &mut Vec<Effect>| {
+        write_vn128(vn, u128::from(val), regs, uniq, effects);
+    };
 
     let mut load_seq = 0u64;
     let mut ip = 0usize;
@@ -152,49 +172,101 @@ pub fn eval_pcode_semantic(
             | PcodeOp::PopCount
             | PcodeOp::LzCount
             | PcodeOp::BoolNegate => {
-                let a = mask_size(read_vn(op.inputs[0], &regs, &uniq), op.inputs[0].size);
                 if let Some(out) = op.output {
-                    let v = match op.op {
-                        PcodeOp::Copy | PcodeOp::IntZExt => a,
-                        PcodeOp::IntSExt => mask_size(sext(a, op.inputs[0].size) as u64, out.size),
-                        PcodeOp::Int2Comp => mask_size(a.wrapping_neg(), out.size),
-                        PcodeOp::IntNegate => mask_size(!a, out.size),
-                        PcodeOp::PopCount => u64::from(a.count_ones()),
-                        PcodeOp::LzCount => {
-                            let bits = op.inputs[0].size.clamp(1, 8) * 8;
-                            u64::from(a.leading_zeros().saturating_sub(64 - bits))
-                        }
-                        _ => u64::from((a & 1) == 0),
-                    };
-                    write_vn(out, v, &mut regs, &mut uniq);
+                    if out.size > 8
+                        && matches!(op.op, PcodeOp::Copy | PcodeOp::IntZExt | PcodeOp::IntSExt)
+                    {
+                        let v = match op.op {
+                            PcodeOp::IntSExt => sext(
+                                mask_size(read_vn(op.inputs[0], &regs, &uniq), op.inputs[0].size),
+                                op.inputs[0].size,
+                            ) as u128,
+                            _ => read_vn128(op.inputs[0], &regs, &uniq),
+                        };
+                        write_vn128(out, v, &mut regs, &mut uniq, &mut effects);
+                    } else {
+                        let a = mask_size(read_vn(op.inputs[0], &regs, &uniq), op.inputs[0].size);
+                        let v = match op.op {
+                            PcodeOp::Copy | PcodeOp::IntZExt => a,
+                            PcodeOp::IntSExt => {
+                                mask_size(sext(a, op.inputs[0].size) as u64, out.size)
+                            }
+                            PcodeOp::Int2Comp => mask_size(a.wrapping_neg(), out.size),
+                            PcodeOp::IntNegate => mask_size(!a, out.size),
+                            PcodeOp::PopCount => u64::from(a.count_ones()),
+                            PcodeOp::LzCount => {
+                                let bits = op.inputs[0].size.clamp(1, 8) * 8;
+                                u64::from(a.leading_zeros().saturating_sub(64 - bits))
+                            }
+                            _ => u64::from((a & 1) == 0),
+                        };
+                        write_vn(out, v, &mut regs, &mut uniq, &mut effects);
+                    }
                 }
             }
             PcodeOp::SubPiece => {
-                let a = read_vn(op.inputs[0], &regs, &uniq);
+                let a = read_vn128(op.inputs[0], &regs, &uniq);
                 let sh = (read_vn(op.inputs[1], &regs, &uniq) * 8) as u32;
-                let v = if sh >= 64 { 0 } else { a >> sh };
+                let v = if sh >= 128 { 0 } else { a >> sh };
                 if let Some(out) = op.output {
-                    write_vn(out, mask_size(v, out.size), &mut regs, &mut uniq);
+                    write_vn128(out, v, &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::IntAdd
             | PcodeOp::IntSub
             | PcodeOp::IntMult
+            | PcodeOp::IntDiv
+            | PcodeOp::IntSDiv
+            | PcodeOp::IntRem
+            | PcodeOp::IntSRem
             | PcodeOp::IntAnd
             | PcodeOp::IntOr
             | PcodeOp::IntXor => {
-                let a = read_vn(op.inputs[0], &regs, &uniq);
-                let b = read_vn(op.inputs[1], &regs, &uniq);
                 if let Some(out) = op.output {
-                    let r = match op.op {
-                        PcodeOp::IntAdd => a.wrapping_add(b),
-                        PcodeOp::IntSub => a.wrapping_sub(b),
-                        PcodeOp::IntMult => a.wrapping_mul(b),
-                        PcodeOp::IntAnd => a & b,
-                        PcodeOp::IntOr => a | b,
-                        _ => a ^ b,
-                    };
-                    write_vn(out, mask_size(r, out.size), &mut regs, &mut uniq);
+                    if op.op == PcodeOp::IntMult && out.size > 8 {
+                        let a = read_vn128(op.inputs[0], &regs, &uniq);
+                        let b = read_vn128(op.inputs[1], &regs, &uniq);
+                        write_vn128(out, a.wrapping_mul(b), &mut regs, &mut uniq, &mut effects);
+                    } else {
+                        let sz = op.inputs[0].size;
+                        let a = mask_size(read_vn(op.inputs[0], &regs, &uniq), sz);
+                        let b = mask_size(read_vn(op.inputs[1], &regs, &uniq), op.inputs[1].size);
+                        let r = match op.op {
+                            PcodeOp::IntAdd => a.wrapping_add(b),
+                            PcodeOp::IntSub => a.wrapping_sub(b),
+                            PcodeOp::IntMult => a.wrapping_mul(b),
+                            PcodeOp::IntDiv => a.checked_div(b).unwrap_or(0),
+                            PcodeOp::IntRem => a.checked_rem(b).unwrap_or(0),
+                            PcodeOp::IntSDiv => {
+                                let sa = sext(a, sz);
+                                let sb = sext(b, op.inputs[1].size);
+                                if sb == 0 {
+                                    0
+                                } else {
+                                    sa.wrapping_div(sb) as u64
+                                }
+                            }
+                            PcodeOp::IntSRem => {
+                                let sa = sext(a, sz);
+                                let sb = sext(b, op.inputs[1].size);
+                                if sb == 0 {
+                                    0
+                                } else {
+                                    sa.wrapping_rem(sb) as u64
+                                }
+                            }
+                            PcodeOp::IntAnd => a & b,
+                            PcodeOp::IntOr => a | b,
+                            _ => a ^ b,
+                        };
+                        write_vn(
+                            out,
+                            mask_size(r, out.size),
+                            &mut regs,
+                            &mut uniq,
+                            &mut effects,
+                        );
+                    }
                 }
             }
             PcodeOp::IntLeft | PcodeOp::IntRight | PcodeOp::IntSRight => {
@@ -217,7 +289,7 @@ pub fn eval_pcode_semantic(
                             ),
                         }
                     };
-                    write_vn(out, v, &mut regs, &mut uniq);
+                    write_vn(out, v, &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::IntEqual
@@ -237,7 +309,7 @@ pub fn eval_pcode_semantic(
                     _ => sext(a, op.inputs[0].size) <= sext(b, op.inputs[1].size),
                 };
                 if let Some(out) = op.output {
-                    write_vn(out, u64::from(res), &mut regs, &mut uniq);
+                    write_vn(out, u64::from(res), &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::IntCarry => {
@@ -246,7 +318,7 @@ pub fn eval_pcode_semantic(
                 let bits = op.inputs[0].size * 8;
                 let carry = (u128::from(a) + u128::from(b)) >= (1u128 << bits);
                 if let Some(out) = op.output {
-                    write_vn(out, u64::from(carry), &mut regs, &mut uniq);
+                    write_vn(out, u64::from(carry), &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::IntSCarry | PcodeOp::IntSBorrow => {
@@ -260,7 +332,7 @@ pub fn eval_pcode_semantic(
                     (a < 0 && b >= 0 && r >= 0) || (a >= 0 && b < 0 && r < 0)
                 };
                 if let Some(out) = op.output {
-                    write_vn(out, u64::from(ov), &mut regs, &mut uniq);
+                    write_vn(out, u64::from(ov), &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::BoolAnd | PcodeOp::BoolOr | PcodeOp::BoolXor => {
@@ -272,7 +344,7 @@ pub fn eval_pcode_semantic(
                     _ => a ^ b,
                 };
                 if let Some(out) = op.output {
-                    write_vn(out, u64::from(r), &mut regs, &mut uniq);
+                    write_vn(out, u64::from(r), &mut regs, &mut uniq, &mut effects);
                 }
             }
             PcodeOp::Load => {
@@ -285,7 +357,7 @@ pub fn eval_pcode_semantic(
                 for i in 0..u64::from(out.size.min(8)) {
                     val |= u64::from(synth(100 + load_seq, ptr.wrapping_add(i))) << (i * 8);
                 }
-                write_vn(out, val, &mut regs, &mut uniq);
+                write_vn(out, val, &mut regs, &mut uniq, &mut effects);
             }
             PcodeOp::Store => {
                 let sp = op.target_space.expect("store sp");
@@ -333,7 +405,13 @@ pub fn eval_pcode_semantic(
                 let ret_val = u64::from(synth(200, u64::from(uid.0))) | 0xdead_0000;
                 effects.push(Effect::CallOther(name, args, ret_val));
                 if let Some(out) = op.output {
-                    write_vn(out, mask_size(ret_val, out.size), &mut regs, &mut uniq);
+                    write_vn(
+                        out,
+                        mask_size(ret_val, out.size),
+                        &mut regs,
+                        &mut uniq,
+                        &mut effects,
+                    );
                 }
             }
             other => panic!("unexpected opcode {other:?}"),

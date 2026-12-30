@@ -10,6 +10,7 @@ pub mod aarch64;
 mod aarch64_ext;
 pub(crate) mod aarch64_fp;
 mod aarch64_kern;
+mod aarch64_kern_ext;
 mod aarch64_sys;
 pub mod arm;
 mod arm_thumb;

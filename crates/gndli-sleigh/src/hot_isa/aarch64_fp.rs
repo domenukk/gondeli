@@ -276,7 +276,7 @@ impl Aarch64HotTable {
         };
         let rt = (word & 0x1f) as usize;
         let call = if is_mrs {
-            let dst = (rt < 31).then_some(self.x[rt]);
+            let dst = self.x.get(rt).copied();
             self.fp_call_inst(dst, word, &[])?
         } else {
             self.fp_call_inst(None, word, &[self.x_or_zero(rt)])?
@@ -410,7 +410,7 @@ impl Aarch64HotTable {
                 _ => None,
             };
             if let Some(mnem) = cvt_mnem {
-                let dst = (rd < 31).then_some(self.x[rd]);
+                let dst = self.x.get(rd).copied();
                 let call = self.fp_call_inst(dst, word, &[simd.q[rn]])?;
                 let txt = if xo {
                     String::new()
@@ -515,7 +515,7 @@ impl Aarch64HotTable {
             let fbits = 64 - scale;
             if rmode == 3 && (opcode == 0 || opcode == 1) {
                 let mnem = if opcode == 0 { "fcvtzs" } else { "fcvtzu" };
-                let dst = (rd < 31).then_some(self.x[rd]);
+                let dst = self.x.get(rd).copied();
                 let call = self.fp_call_inst(dst, word, &[simd.q[rn]])?;
                 let txt = if xo {
                     String::new()

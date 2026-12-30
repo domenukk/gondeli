@@ -39,7 +39,9 @@ pub(crate) struct Aarch64HotTable {
     pub(super) x: [Varnode; 31],
     pub(super) w: [Varnode; 31],
     pub(super) sp: Varnode,
+    pub(super) wsp: Varnode,
     pub(super) pc: Varnode,
+    pub(super) show_pac: bool,
     pub(super) tmp_flags: Option<[Varnode; 4]>, // [tmpCY, tmpOV, tmpNG, tmpZR]
     pub(super) nzcv: Option<[Varnode; 4]>,      // [CY, OV, NG, ZR]
     pub(super) uop_dmb: Option<UserOpId>,
@@ -76,10 +78,16 @@ impl Aarch64HotTable {
             w[i] = vw;
         }
         let sp = info.registers.varnode_by_name("sp")?;
+        let wsp = info.registers.varnode_by_name("wsp").unwrap_or(Varnode {
+            space: sp.space,
+            offset: sp.offset,
+            size: 4,
+        });
         let pc = info.registers.varnode_by_name("pc")?;
-        if sp.size != 8 || pc.size != 8 {
+        if sp.size != 8 || wsp.size != 4 || pc.size != 8 {
             return None;
         }
+        let show_pac = info.get_context_field(ctx, "ShowPAC").unwrap_or(0) != 0;
         let tmp_flags = match (
             info.registers.varnode_by_name("tmpCY"),
             info.registers.varnode_by_name("tmpOV"),
@@ -127,7 +135,9 @@ impl Aarch64HotTable {
             x,
             w,
             sp,
+            wsp,
             pc,
+            show_pac,
             tmp_flags,
             nzcv,
             uop_dmb: find_uop("DataMemoryBarrier"),
@@ -141,8 +151,17 @@ impl Aarch64HotTable {
                 lo_release: find_uop("LORelease"),
                 isb: find_uop("InstructionSynchronizationBarrier"),
                 svc: find_uop("CallSupervisor"),
+                smc: find_uop("CallSecureMonitor"),
+                hvc: find_uop("CallHyperVisor"),
                 eret: find_uop("ExceptionReturn"),
                 wfi: find_uop("WaitForInterrupt"),
+                wfe: find_uop("WaitForEvent"),
+                yield_op: find_uop("Yield"),
+                sev: find_uop("SendEvent"),
+                sevl: find_uop("SendEventLocally"),
+                udf: find_uop("UndefinedInstructionException"),
+                unk_sysreg_read: find_uop("UnkSytemRegRead"),
+                unk_sysreg_write: find_uop("UnkSytemRegWrite"),
             },
             lse_regs: resolve_lse_regs(info),
             sysregs: resolve_sysregs(info),

@@ -35,7 +35,7 @@ impl Aarch64HotTable {
         }
 
         // Conditional select: `csel`, `csinc`, `csinv`, `csneg` (+ `cset`/`csetm`/`cinc`/`cinv`/`cneg`)
-        if (word & 0x1fe0_0800) == 0x1a80_0000 {
+        if (word & 0x3fe0_0800) == 0x1a80_0000 {
             return self.decode_csel(addr, word, exec_only);
         }
 
@@ -72,13 +72,15 @@ impl Aarch64HotTable {
             return Some(self.decode_ldrs_uoff(addr, word, exec_only));
         }
 
-        // Unscaled immediate `ldur` / `stur` / `ldurb` / `sturb` / `ldurh` / `sturh` / `ldursw`
+        // Unscaled / unprivileged immediate `ldur`/`stur`/`ldtr`/`sttr` (+ `b`/`h`/`sw`/`sb`/`sh` 64-bit)
         if matches!(
-            word & 0xffe0_0c00,
+            word & 0xffe0_0400,
             0x3800_0000
                 | 0x3840_0000
+                | 0x3880_0000
                 | 0x7800_0000
                 | 0x7840_0000
+                | 0x7880_0000
                 | 0xb800_0000
                 | 0xb840_0000
                 | 0xb880_0000
@@ -96,6 +98,10 @@ impl Aarch64HotTable {
         // `brk #imm16`
         if (word & 0xffe0_001f) == 0xd420_0000 {
             return self.decode_brk(addr, word, exec_only);
+        }
+
+        if let Some(d) = self.decode_kern_ext(addr, word, exec_only) {
+            return Some(d);
         }
 
         self.decode_sys(addr, word, exec_only)
@@ -169,6 +175,15 @@ impl Aarch64HotTable {
             };
             if opc == 3 && rd == 31 {
                 ("tst", format!("{}, #{imm_s}", reg_zr_name(rn, is_64)))
+            } else if opc == 1 && n == 0 && imms == 0 && rn == 31 && (is_64 || immr < 32) {
+                let dst_s = if is_64 {
+                    reg_sp_name(rd)
+                } else if rd == 31 {
+                    "wsp"
+                } else {
+                    reg_zr_name(rd, false)
+                };
+                ("mov", format!("{dst_s}, #{imm_s}"))
             } else {
                 let m = match opc {
                     0 => "and",
@@ -275,15 +290,15 @@ impl Aarch64HotTable {
             let d = reg_zr_name(rd, is_64);
             let n = reg_zr_name(rn, is_64);
             let m = reg_zr_name(rm, is_64);
-            let sh_sfx = if imm6 == 0 {
+            let sh_sfx = if shift_ty == 0 && imm6 == 0 {
                 String::new()
             } else {
                 format!(", {} #{imm6:#x}", SHIFT_NAMES[shift_ty])
             };
             if !invert && opc == 3 && rd == 31 {
                 ("tst", format!("{n}, {m}{sh_sfx}"))
-            } else if !invert && opc == 1 && rn == 31 && imm6 == 0 {
-                ("mov", format!("{d}, {m}"))
+            } else if !invert && opc == 1 && rn == 31 {
+                ("mov", format!("{d}, {m}{sh_sfx}"))
             } else if invert && opc == 1 && rn == 31 {
                 ("mvn", format!("{d}, {m}{sh_sfx}"))
             } else {
@@ -303,7 +318,12 @@ impl Aarch64HotTable {
         Some(self.finish(addr, exec_only, mnem, txt, ops))
     }
 
-    fn emit_cond(&self, ops: &mut Vec<PcodeInst>, cond_code: usize, dst: Varnode) -> Option<()> {
+    pub(super) fn emit_cond(
+        &self,
+        ops: &mut Vec<PcodeInst>,
+        cond_code: usize,
+        dst: Varnode,
+    ) -> Option<()> {
         let [cy, ov, ng, zr] = self.nzcv?;
         let t = uniq_vn(self.uniq_sp, self.uniq_base, 6, 1);
         match cond_code {
@@ -335,6 +355,7 @@ impl Aarch64HotTable {
                 ops.push(op_bin(PcodeOp::IntNotEqual, t, ng, ov));
                 ops.push(op_bin(PcodeOp::BoolOr, dst, zr, t));
             }
+            14 | 15 => ops.push(op_copy(dst, const_vn(self.const_sp, 1, 1))),
             _ => return None,
         }
         Some(())
@@ -850,16 +871,30 @@ impl Aarch64HotTable {
             ));
             ta
         };
-        let (mnem, is_64) = match (size, opc) {
-            (0, 0) => ("sturb", false),
-            (0, 1) => ("ldurb", false),
-            (1, 0) => ("sturh", false),
-            (1, 1) => ("ldurh", false),
-            (2, 0) => ("stur", false),
-            (2, 1) => ("ldur", false),
-            (2, 2) => ("ldursw", true),
-            (3, 0) => ("stur", true),
-            _ => ("ldur", true),
+        let is_unpriv = ((word >> 11) & 1) != 0;
+        let (mnem, is_64) = match (is_unpriv, size, opc) {
+            (false, 0, 0) => ("sturb", false),
+            (false, 0, 1) => ("ldurb", false),
+            (false, 0, 2) => ("ldursb", true),
+            (false, 1, 0) => ("sturh", false),
+            (false, 1, 1) => ("ldurh", false),
+            (false, 1, 2) => ("ldursh", true),
+            (false, 2, 0) => ("stur", false),
+            (false, 2, 1) => ("ldur", false),
+            (false, 2, 2) => ("ldursw", true),
+            (false, 3, 0) => ("stur", true),
+            (false, _, _) => ("ldur", true),
+            (true, 0, 0) => ("sttrb", false),
+            (true, 0, 1) => ("ldtrb", false),
+            (true, 0, 2) => ("ldtrsb", true),
+            (true, 1, 0) => ("sttrh", false),
+            (true, 1, 1) => ("ldtrh", false),
+            (true, 1, 2) => ("ldtrsh", true),
+            (true, 2, 0) => ("sttr", false),
+            (true, 2, 1) => ("ldtr", false),
+            (true, 2, 2) => ("ldtrsw", true),
+            (true, 3, 0) => ("sttr", true),
+            (true, _, _) => ("ldtr", true),
         };
         if opc == 0 {
             let src = self.reg_or_zero(rt, is_64);

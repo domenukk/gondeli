@@ -24,6 +24,17 @@ pub(super) const REG_NAMES: [&str; 32] = [
     "t5", "t6",
 ];
 
+/// Optional system `CALLOTHER` userop IDs for `riscv64`.
+#[derive(Clone, Copy, Debug, Default)]
+struct RiscvSysUserOps {
+    ebreak: Option<UserOpId>,
+    ecall: Option<UserOpId>,
+    fence: Option<UserOpId>,
+    fence_i: Option<UserOpId>,
+    wfi: Option<UserOpId>,
+    sfence_vma: Option<UserOpId>,
+}
+
 /// Pre-resolved `riscv64` register varnodes for [`crate::hot_isa`].
 #[derive(Clone, Debug)]
 pub(crate) struct Riscv64HotTable {
@@ -32,8 +43,11 @@ pub(crate) struct Riscv64HotTable {
     pub(super) const_sp: AddressSpaceId,
     uniq_sp: AddressSpaceId,
     uniq_base: u64,
+    csreg_sp: Option<AddressSpaceId>,
     pub(super) x: [Varnode; 32],
     pub(super) f: Option<[Varnode; 32]>,
+    reserve: Option<[Varnode; 3]>,
+    sys_uops: RiscvSysUserOps,
     pub(super) fp_op: Option<UserOpId>,
     pub(super) rvv_op: Option<UserOpId>,
 }
@@ -76,14 +90,46 @@ impl Riscv64HotTable {
         } else {
             info.unique_base.wrapping_add(15) & !15
         };
+        let csreg_sp = info
+            .spaces
+            .iter()
+            .find(|s| s.name == "csreg" && s.wordsize == 8)
+            .map(|s| s.id);
+        let reserve = match (
+            info.registers.varnode_by_name("RESERVE_ADDRESS"),
+            info.registers.varnode_by_name("RESERVE"),
+            info.registers.varnode_by_name("RESERVE_LENGTH"),
+        ) {
+            (Some(a), Some(f), Some(l)) if a.size == 8 && f.size == 1 && l.size == 1 => {
+                Some([a, f, l])
+            }
+            _ => None,
+        };
+        let find_uop = |want: &str| -> Option<UserOpId> {
+            let pos = info.user_ops.iter().position(|n| n == want)?;
+            match u32::try_from(pos) {
+                Ok(id) => Some(UserOpId(id)),
+                Err(_overflow) => None,
+            }
+        };
         Some(Self {
             expected_ctx: ctx,
             ram_sp: info.default_space,
             const_sp: info.const_space,
             uniq_sp: info.unique_space,
             uniq_base,
+            csreg_sp,
             x,
             f: has_fp.then_some(f_arr),
+            reserve,
+            sys_uops: RiscvSysUserOps {
+                ebreak: find_uop("ebreak"),
+                ecall: find_uop("ecall"),
+                fence: find_uop("fence"),
+                fence_i: find_uop("fence.i"),
+                wfi: find_uop("wfi"),
+                sfence_vma: find_uop("sfence.vma"),
+            },
             fp_op: find_fp_user_op(&info.user_ops),
             rvv_op: find_user_op(&info.user_ops),
         })
@@ -102,6 +148,18 @@ impl Riscv64HotTable {
         }
         let half = u16::from_le_bytes([bytes[0], bytes[1]]);
         if (half & 3) != 3 {
+            if half == 0x9002
+                && let Some(uid) = self.sys_uops.ebreak
+            {
+                return Some(self.finish(
+                    addr,
+                    2,
+                    exec_only,
+                    "c.ebreak",
+                    String::new(),
+                    vec![self.callother(uid, &[])],
+                ));
+            }
             self.decode_rvc(addr, half, exec_only)
                 .or_else(|| self.decode_rva23_16(addr, half, exec_only))
         } else if bytes.len() >= 4 {
@@ -170,15 +228,33 @@ impl Riscv64HotTable {
         operands: String,
         ops: Vec<PcodeInst>,
     ) -> DecodedInst {
-        DecodedInst {
+        self.finish_owned(
             addr,
             len,
-            mnemonic: if exec_only {
+            if exec_only {
                 String::new()
             } else {
                 mnem.to_string()
             },
-            operands_text: operands,
+            operands,
+            ops,
+        )
+    }
+
+    #[inline]
+    fn finish_owned(
+        &self,
+        addr: Address,
+        len: u8,
+        mnemonic: String,
+        operands_text: String,
+        ops: Vec<PcodeInst>,
+    ) -> DecodedInst {
+        DecodedInst {
+            addr,
+            len,
+            mnemonic,
+            operands_text,
             ops,
             delay_slot_bytes: 0,
             next_context: self.expected_ctx,
@@ -430,14 +506,9 @@ impl Riscv64HotTable {
                     _ => return None,
                 };
                 let ops = self.emit_load(rd, rs1, imm_i, sz, signed);
-                Some(self.finish(
-                    addr,
-                    4,
-                    exec_only,
-                    mnem,
-                    txt(&|| format!("{},{}({})", REG_NAMES[rd], fmt_shex(imm_i), REG_NAMES[rs1])),
-                    ops,
-                ))
+                let s =
+                    txt(&|| format!("{},{}({})", REG_NAMES[rd], fmt_shex(imm_i), REG_NAMES[rs1]));
+                Some(self.finish(addr, 4, exec_only, mnem, s, ops))
             }
             // Stores
             0x23 => {
@@ -451,14 +522,9 @@ impl Riscv64HotTable {
                 let s11 = if (w >> 31) != 0 { -2048i64 } else { 0 };
                 let off = s11 | i64::from(((w >> 25) & 0x3f) << 5) | i64::from((w >> 7) & 0x1f);
                 let ops = self.emit_store(rs2, rs1, off, sz);
-                Some(self.finish(
-                    addr,
-                    4,
-                    exec_only,
-                    mnem,
-                    txt(&|| format!("{},{}({})", REG_NAMES[rs2], fmt_shex(off), REG_NAMES[rs1])),
-                    ops,
-                ))
+                let s =
+                    txt(&|| format!("{},{}({})", REG_NAMES[rs2], fmt_shex(off), REG_NAMES[rs1]));
+                Some(self.finish(addr, 4, exec_only, mnem, s, ops))
             }
             // OP-IMM (64-bit)
             0x13 => {
@@ -468,40 +534,22 @@ impl Riscv64HotTable {
                 if rd == 0 {
                     return None;
                 }
+                let fmt_ri = || format!("{},{},{}", REG_NAMES[rd], REG_NAMES[rs1], fmt_shex(imm_i));
+                let fmt_rr = || format!("{},{}", REG_NAMES[rd], REG_NAMES[rs1]);
+                let imm_vn = self.c(imm_i as u64, 8);
                 match f3 {
+                    0 if imm_i == 0 => {
+                        let ops = vec![op_copy(self.x[rd], self.reg(rs1))];
+                        Some(self.finish(addr, 4, exec_only, "mv", txt(&fmt_rr), ops))
+                    }
+                    0 if rs1 == 0 => {
+                        let s = txt(&|| format!("{},{}", REG_NAMES[rd], fmt_shex(imm_i)));
+                        let ops = vec![op_copy(self.x[rd], imm_vn)];
+                        Some(self.finish(addr, 4, exec_only, "li", s, ops))
+                    }
                     0 => {
-                        let (mnem, op_txt, ops) = if imm_i == 0 {
-                            (
-                                "mv",
-                                txt(&|| format!("{},{}", REG_NAMES[rd], REG_NAMES[rs1])),
-                                vec![op_copy(self.x[rd], self.reg(rs1))],
-                            )
-                        } else if rs1 == 0 {
-                            (
-                                "li",
-                                txt(&|| format!("{},{}", REG_NAMES[rd], fmt_shex(imm_i))),
-                                vec![op_copy(self.x[rd], self.c(imm_i as u64, 8))],
-                            )
-                        } else {
-                            (
-                                "addi",
-                                txt(&|| {
-                                    format!(
-                                        "{},{},{}",
-                                        REG_NAMES[rd],
-                                        REG_NAMES[rs1],
-                                        fmt_shex(imm_i)
-                                    )
-                                }),
-                                vec![op_bin(
-                                    PcodeOp::IntAdd,
-                                    self.x[rd],
-                                    self.reg(rs1),
-                                    self.c(imm_i as u64, 8),
-                                )],
-                            )
-                        };
-                        Some(self.finish(addr, 4, exec_only, mnem, op_txt, ops))
+                        let ops = vec![op_bin(PcodeOp::IntAdd, self.x[rd], self.reg(rs1), imm_vn)];
+                        Some(self.finish(addr, 4, exec_only, "addi", txt(&fmt_ri), ops))
                     }
                     2 | 3 => {
                         let (mnem, cmp) = if f3 == 2 {
@@ -511,72 +559,35 @@ impl Riscv64HotTable {
                         };
                         let t = self.u(0, 1);
                         let ops = vec![
-                            op_bin(cmp, t, self.reg(rs1), self.c(imm_i as u64, 8)),
+                            op_bin(cmp, t, self.reg(rs1), imm_vn),
                             op_un(PcodeOp::IntZExt, self.x[rd], t),
                         ];
-                        Some(self.finish(
-                            addr,
-                            4,
-                            exec_only,
-                            mnem,
-                            txt(&|| {
-                                format!("{},{},{}", REG_NAMES[rd], REG_NAMES[rs1], fmt_shex(imm_i))
-                            }),
-                            ops,
-                        ))
+                        Some(self.finish(addr, 4, exec_only, mnem, txt(&fmt_ri), ops))
+                    }
+                    4 if imm_i == -1 => {
+                        let ops = vec![op_un(PcodeOp::IntNegate, self.x[rd], self.reg(rs1))];
+                        Some(self.finish(addr, 4, exec_only, "not", txt(&fmt_rr), ops))
                     }
                     4 | 6 | 7 => {
-                        if f3 == 4 && imm_i == -1 {
-                            let ops = vec![op_un(PcodeOp::IntNegate, self.x[rd], self.reg(rs1))];
-                            return Some(self.finish(
-                                addr,
-                                4,
-                                exec_only,
-                                "not",
-                                txt(&|| format!("{},{}", REG_NAMES[rd], REG_NAMES[rs1])),
-                                ops,
-                            ));
-                        }
                         let (mnem, op) = match f3 {
                             4 => ("xori", PcodeOp::IntXor),
                             6 => ("ori", PcodeOp::IntOr),
                             _ => ("andi", PcodeOp::IntAnd),
                         };
-                        let ops = vec![op_bin(
-                            op,
-                            self.x[rd],
-                            self.reg(rs1),
-                            self.c(imm_i as u64, 8),
-                        )];
-                        Some(self.finish(
-                            addr,
-                            4,
-                            exec_only,
-                            mnem,
-                            txt(&|| {
-                                format!("{},{},{}", REG_NAMES[rd], REG_NAMES[rs1], fmt_shex(imm_i))
-                            }),
-                            ops,
-                        ))
+                        let ops = vec![op_bin(op, self.x[rd], self.reg(rs1), imm_vn)];
+                        Some(self.finish(addr, 4, exec_only, mnem, txt(&fmt_ri), ops))
                     }
                     1 | 5 => {
                         let sh = u64::from((w >> 20) & 0x3f);
-                        let f6 = w >> 26;
-                        let (mnem, op) = match (f3, f6) {
+                        let (mnem, op) = match (f3, w >> 26) {
                             (1, 0) => ("slli", PcodeOp::IntLeft),
                             (5, 0) => ("srli", PcodeOp::IntRight),
                             (5, 0x10) => ("srai", PcodeOp::IntSRight),
                             _ => return None,
                         };
+                        let s = txt(&|| format!("{},{},{sh:#x}", REG_NAMES[rd], REG_NAMES[rs1]));
                         let ops = vec![op_bin(op, self.x[rd], self.reg(rs1), self.c(sh, 8))];
-                        Some(self.finish(
-                            addr,
-                            4,
-                            exec_only,
-                            mnem,
-                            txt(&|| format!("{},{},{sh:#x}", REG_NAMES[rd], REG_NAMES[rs1])),
-                            ops,
-                        ))
+                        Some(self.finish(addr, 4, exec_only, mnem, s, ops))
                     }
                     _ => None,
                 }
@@ -584,27 +595,24 @@ impl Riscv64HotTable {
             // OP-IMM-32 (64-bit)
             0x1b if rd != 0 => match (f3, f7) {
                 (0, _) => {
-                    let t0 = self.u(0, 8);
-                    let t1 = self.u(1, 4);
-                    let (mnem, op_txt) = if imm_i == 0 {
+                    let (t0, t1) = (self.u(0, 8), self.u(1, 4));
+                    let (mnem, s) = if imm_i == 0 {
                         (
                             "sext.w",
                             txt(&|| format!("{},{}", REG_NAMES[rd], REG_NAMES[rs1])),
                         )
                     } else {
-                        (
-                            "addiw",
-                            txt(&|| {
-                                format!("{},{},{}", REG_NAMES[rd], REG_NAMES[rs1], fmt_shex(imm_i))
-                            }),
-                        )
+                        let t = txt(&|| {
+                            format!("{},{},{}", REG_NAMES[rd], REG_NAMES[rs1], fmt_shex(imm_i))
+                        });
+                        ("addiw", t)
                     };
                     let ops = vec![
                         op_bin(PcodeOp::IntAdd, t0, self.reg(rs1), self.c(imm_i as u64, 8)),
                         self.subpiece(t1, t0, 0),
                         op_un(PcodeOp::IntSExt, self.x[rd], t1),
                     ];
-                    Some(self.finish(addr, 4, exec_only, mnem, op_txt, ops))
+                    Some(self.finish(addr, 4, exec_only, mnem, s, ops))
                 }
                 (1, 0) | (5, 0) | (5, 0x20) => {
                     let sh = rs2 as u64;
@@ -613,27 +621,26 @@ impl Riscv64HotTable {
                         (5, 0) => ("srliw", PcodeOp::IntRight),
                         _ => ("sraiw", PcodeOp::IntSRight),
                     };
-                    let a = self.u(0, 4);
-                    let r = self.u(1, 4);
+                    let (a, r) = (self.u(0, 4), self.u(1, 4));
                     let ops = vec![
                         self.subpiece(a, self.reg(rs1), 0),
                         op_bin(op, r, a, self.c(sh, 8)),
                         op_un(PcodeOp::IntSExt, self.x[rd], r),
                     ];
-                    Some(self.finish(
-                        addr,
-                        4,
-                        exec_only,
-                        mnem,
-                        txt(&|| format!("{},{},{sh:#x}", REG_NAMES[rd], REG_NAMES[rs1])),
-                        ops,
-                    ))
+                    let s = txt(&|| format!("{},{},{sh:#x}", REG_NAMES[rd], REG_NAMES[rs1]));
+                    Some(self.finish(addr, 4, exec_only, mnem, s, ops))
                 }
                 _ => None,
             },
-            // OP (64-bit, incl. RV64M `mul`)
+            // MISC-MEM (`fence` / `fence.i`, excluding `Zihintpause` `0x0100_000f`)
+            0x0f => self.decode_misc_mem(addr, w, exec_only),
+            // ATOMIC (`lr.{w,d}`, `sc.{w,d}`, `amo*.{w,d}`)
+            0x2f => self.decode_amo(addr, w, exec_only),
+            // SYSTEM (`csr*`, `ecall`, `ebreak`, `wfi`, `sret`, `mret`, `sfence.vma`)
+            0x73 => self.decode_system(addr, w, exec_only),
+            // OP (64-bit, incl. RV64M `mul*`/`div*`/`rem*`)
             0x33 if rd != 0 => self.decode_op64(addr, w, exec_only),
-            // OP-32 (64-bit, incl. RV64M `mulw`)
+            // OP-32 (64-bit, incl. RV64M `mulw`/`div*w`/`rem*w`)
             0x3b if rd != 0 => self.decode_op32(addr, w, exec_only),
             _ => None,
         }
@@ -678,6 +685,49 @@ impl Riscv64HotTable {
                 vec![op_bin(PcodeOp::IntMult, self.x[rd], a, b)],
                 false,
             )),
+            (1..=3, 1) => {
+                let (m, op_a, op_b) = match f3 {
+                    1 => ("mulh", PcodeOp::IntSExt, PcodeOp::IntSExt),
+                    2 => ("mulhsu", PcodeOp::IntSExt, PcodeOp::IntZExt),
+                    _ => ("mulhu", PcodeOp::IntZExt, PcodeOp::IntZExt),
+                };
+                let a16 = self.u(0, 16);
+                let b16 = self.u(1, 16);
+                let p16 = self.u(2, 16);
+                Some(txt(
+                    m,
+                    vec![
+                        op_un(op_a, a16, a),
+                        op_un(op_b, b16, b),
+                        op_bin(PcodeOp::IntMult, p16, a16, b16),
+                        self.subpiece(self.x[rd], p16, 8),
+                    ],
+                    false,
+                ))
+            }
+            (4..=7, 1) => {
+                let (m, op, adj) = match f3 {
+                    4 => ("div", PcodeOp::IntSDiv, self.c(u64::MAX, 8)),
+                    5 => ("divu", PcodeOp::IntDiv, self.c(u64::MAX, 8)),
+                    6 => ("rem", PcodeOp::IntSRem, a),
+                    _ => ("remu", PcodeOp::IntRem, a),
+                };
+                let nz = self.u(0, 1);
+                Some(txt(
+                    m,
+                    vec![
+                        op_bin(PcodeOp::IntNotEqual, nz, b, self.c(0, 8)),
+                        op_cbranch(self.c(3, 4), nz),
+                        op_copy(self.x[rd], adj),
+                        op_ctrl(
+                            PcodeOp::Branch,
+                            ram_vn(self.ram_sp, addr.offset.wrapping_add(4), 8),
+                        ),
+                        op_bin(op, self.x[rd], a, b),
+                    ],
+                    false,
+                ))
+            }
             (4, 0) => Some(txt(
                 "xor",
                 vec![op_bin(PcodeOp::IntXor, self.x[rd], a, b)],
@@ -756,6 +806,31 @@ impl Riscv64HotTable {
                 ops.push(op_bin(PcodeOp::IntMult, r, a, b));
                 ("mulw", false)
             }
+            (4..=7, 1) => {
+                let (m, op, is_rem) = match f3 {
+                    4 => ("divw", PcodeOp::IntSDiv, false),
+                    5 => ("divuw", PcodeOp::IntDiv, false),
+                    6 => ("remw", PcodeOp::IntSRem, true),
+                    _ => ("remuw", PcodeOp::IntRem, true),
+                };
+                let adj = if is_rem {
+                    let sa = self.u(3, 8);
+                    ops.push(op_un(PcodeOp::IntSExt, sa, a));
+                    sa
+                } else {
+                    self.c(u64::MAX, 8)
+                };
+                let nz = self.u(4, 1);
+                ops.push(op_bin(PcodeOp::IntNotEqual, nz, b, self.c(0, 4)));
+                ops.push(op_cbranch(self.c(3, 4), nz));
+                ops.push(op_copy(self.x[rd], adj));
+                ops.push(op_ctrl(
+                    PcodeOp::Branch,
+                    ram_vn(self.ram_sp, addr.offset.wrapping_add(4), 8),
+                ));
+                ops.push(op_bin(op, r, a, b));
+                (m, false)
+            }
             (1, 0) | (5, 0) | (5, 0x20) => {
                 let (m, op) = match (f3, f7) {
                     (1, 0) => ("sllw", PcodeOp::IntLeft),
@@ -779,6 +854,308 @@ impl Riscv64HotTable {
         };
         Some(self.finish(addr, 4, exec_only, mnem, s, ops))
     }
+
+    #[inline]
+    fn callother(&self, uid: UserOpId, args: &[Varnode]) -> PcodeInst {
+        let mut inputs = Vec::with_capacity(args.len() + 1);
+        inputs.push(self.c(u64::from(uid.0), 4));
+        inputs.extend_from_slice(args);
+        PcodeInst {
+            op: PcodeOp::CallOther,
+            output: None,
+            inputs,
+            target_space: None,
+            user_op: Some(uid),
+        }
+    }
+
+    fn decode_misc_mem(&self, addr: Address, w: u32, exec_only: bool) -> Option<DecodedInst> {
+        if w == 0x0100_000f {
+            return None; // Zihintpause `pause` handled by `riscv64_rva23.rs`
+        }
+        if (w & 0xf00f_ffff) == 0x0000_000f {
+            let ops = vec![self.callother(self.sys_uops.fence?, &[])];
+            let txt = if exec_only {
+                String::new()
+            } else {
+                format!("{:#x},{:#x}", (w >> 24) & 0xf, (w >> 20) & 0xf)
+            };
+            return Some(self.finish(addr, 4, exec_only, "fence", txt, ops));
+        }
+        if w == 0x0000_100f {
+            let ops = vec![self.callother(self.sys_uops.fence_i?, &[])];
+            return Some(self.finish(addr, 4, exec_only, "fence.i", String::new(), ops));
+        }
+        None
+    }
+
+    fn decode_system(&self, addr: Address, w: u32, exec_only: bool) -> Option<DecodedInst> {
+        let f3 = (w >> 12) & 7;
+        let rd = ((w >> 7) & 0x1f) as usize;
+        let rs1 = ((w >> 15) & 0x1f) as usize;
+        if f3 == 0 {
+            let simple = match w {
+                0x0000_0073 => Some(("ecall", self.sys_uops.ecall?)),
+                0x0010_0073 => Some(("ebreak", self.sys_uops.ebreak?)),
+                0x1050_0073 => Some(("wfi", self.sys_uops.wfi?)),
+                _ => None,
+            };
+            if let Some((mnem, uid)) = simple {
+                let ops = vec![self.callother(uid, &[])];
+                return Some(self.finish(addr, 4, exec_only, mnem, String::new(), ops));
+            }
+            if w == 0x1020_0073 || w == 0x3020_0073 {
+                let (mnem, id) = if w == 0x1020_0073 {
+                    ("sret", 0x141u64)
+                } else {
+                    ("mret", 0x341u64)
+                };
+                let epc = Varnode {
+                    space: self.csreg_sp?,
+                    offset: id * 8,
+                    size: 8,
+                };
+                let ops = vec![op_ctrl(PcodeOp::Return, epc)];
+                return Some(self.finish(addr, 4, exec_only, mnem, String::new(), ops));
+            }
+            if (w & 0xfe00_7fff) == 0x1200_0073 {
+                let rs2 = ((w >> 20) & 0x1f) as usize;
+                let ops = vec![
+                    self.callother(self.sys_uops.sfence_vma?, &[self.reg(rs1), self.reg(rs2)]),
+                ];
+                let txt = if exec_only {
+                    String::new()
+                } else {
+                    format!("{},{}", REG_NAMES[rs1], REG_NAMES[rs2])
+                };
+                return Some(self.finish(addr, 4, exec_only, "sfence.vma", txt, ops));
+            }
+            return None;
+        }
+        let csr = w >> 20;
+        // Never shadow `unimp` (`0xc000_1073`), `f3 == 4`, FP CSRs, or RVV CSRs.
+        if w == 0xc000_1073
+            || f3 == 4
+            || matches!(csr, 0x001..=0x003 | 0x008..=0x00f | 0xc20..=0xc22)
+        {
+            return None;
+        }
+        let csr_vn = Varnode {
+            space: self.csreg_sp?,
+            offset: u64::from(csr) * 8,
+            size: 8,
+        };
+        let is_imm = f3 >= 5;
+        let src = if is_imm {
+            self.c(rs1 as u64, 8)
+        } else {
+            self.reg(rs1)
+        };
+        let (old, tmp) = (self.u(0, 8), self.u(1, 8));
+        let mut ops = Vec::with_capacity(4);
+        let (mnem, txt) = if !is_imm && f3 == 2 && rs1 == 0 {
+            ops.push(op_copy(if rd != 0 { self.x[rd] } else { old }, csr_vn));
+            let t = if exec_only {
+                String::new()
+            } else {
+                format!("{},{csr:#x}", REG_NAMES[rd])
+            };
+            ("csrr", t)
+        } else {
+            let cur = if rd != 0 {
+                ops.push(op_copy(old, csr_vn));
+                old
+            } else {
+                csr_vn
+            };
+            match f3 & 3 {
+                1 if rd != 0 => {
+                    ops.push(op_copy(tmp, src));
+                    ops.push(op_copy(csr_vn, tmp));
+                }
+                1 => ops.push(op_copy(csr_vn, src)),
+                2 => ops.push(op_bin(PcodeOp::IntOr, csr_vn, cur, src)),
+                _ => {
+                    ops.push(op_un(PcodeOp::IntNegate, tmp, src));
+                    ops.push(op_bin(PcodeOp::IntAnd, csr_vn, cur, tmp));
+                }
+            }
+            if rd != 0 {
+                ops.push(op_copy(self.x[rd], old));
+            }
+            const CSR_MNEMS: [&str; 12] = [
+                "csrw", "csrwi", "csrrw", "csrrwi", "csrs", "csrsi", "csrrs", "csrrsi", "csrc",
+                "csrci", "csrrc", "csrrci",
+            ];
+            let idx =
+                (((f3 & 3) - 1) as usize) * 4 + usize::from(rd != 0) * 2 + usize::from(is_imm);
+            let t = if exec_only {
+                String::new()
+            } else {
+                let rhs = if is_imm {
+                    format!("{rs1:#x}")
+                } else {
+                    REG_NAMES[rs1].to_string()
+                };
+                if rd == 0 {
+                    format!("{csr:#x},{rhs}")
+                } else {
+                    format!("{},{csr:#x},{rhs}", REG_NAMES[rd])
+                }
+            };
+            (CSR_MNEMS[idx], t)
+        };
+        Some(self.finish(addr, 4, exec_only, mnem, txt, ops))
+    }
+
+    fn decode_amo(&self, addr: Address, w: u32, exec_only: bool) -> Option<DecodedInst> {
+        let f3 = (w >> 12) & 7;
+        if f3 != 2 && f3 != 3 {
+            return None;
+        }
+        let is_64 = f3 == 3;
+        let sz = if is_64 { 8u32 } else { 4u32 };
+        let rd = ((w >> 7) & 0x1f) as usize;
+        let rs1 = ((w >> 15) & 0x1f) as usize;
+        let rs2 = ((w >> 20) & 0x1f) as usize;
+        let f5 = w >> 27;
+        let base_mnem = match f5 {
+            0x00 => "amoadd",
+            0x01 => "amoswap",
+            0x02 if rs2 == 0 => "lr",
+            0x03 => "sc",
+            0x04 => "amoxor",
+            0x08 => "amoor",
+            0x0c => "amoand",
+            0x10 => "amomin",
+            0x14 => "amomax",
+            0x18 => "amominu",
+            0x1c => "amomaxu",
+            _ => return None,
+        };
+        let next_pc = ram_vn(self.ram_sp, addr.offset.wrapping_add(4), 8);
+        let mut ops = Vec::with_capacity(14);
+
+        if f5 == 0x02 {
+            let [res_addr, res_flag, res_len] = self.reserve?;
+            let ea = self.reg(rs1);
+            ops.push(op_copy(res_addr, ea));
+            ops.push(op_copy(res_flag, self.c(1, 1)));
+            ops.push(op_copy(res_len, self.c(u64::from(sz), 1)));
+            let raw = if is_64 && rd != 0 {
+                self.x[rd]
+            } else {
+                self.u(0, sz)
+            };
+            ops.push(op_load(self.const_sp, self.ram_sp, raw, ea));
+            if !is_64 && rd != 0 {
+                ops.push(op_un(PcodeOp::IntSExt, self.x[rd], raw));
+            }
+            let mnem = fmt_amo_mnem(exec_only, base_mnem, is_64, (w >> 25) & 3);
+            let txt = if exec_only {
+                String::new()
+            } else {
+                format!("{},({})", REG_NAMES[rd], REG_NAMES[rs1])
+            };
+            return Some(self.finish_owned(addr, 4, mnem, txt, ops));
+        }
+
+        let (tmprs1, tmprs2) = (self.u(0, 8), self.u(1, sz));
+        ops.push(op_copy(tmprs1, self.reg(rs1)));
+        ops.push(if is_64 {
+            op_copy(tmprs2, self.reg(rs2))
+        } else {
+            self.subpiece(tmprs2, self.reg(rs2), 0)
+        });
+
+        if f5 == 0x03 {
+            let [res_addr, res_flag, res_len] = self.reserve?;
+            if rd != 0 {
+                ops.push(op_copy(self.x[rd], self.c(1, 8)));
+            }
+            let (c1, c2, c12, c3, fail) = (
+                self.u(2, 1),
+                self.u(3, 1),
+                self.u(4, 1),
+                self.u(5, 1),
+                self.u(6, 1),
+            );
+            ops.push(op_bin(PcodeOp::IntEqual, c1, res_flag, self.c(0, 1)));
+            ops.push(op_bin(PcodeOp::IntNotEqual, c2, res_addr, tmprs1));
+            ops.push(op_bin(PcodeOp::BoolOr, c12, c1, c2));
+            ops.push(op_bin(
+                PcodeOp::IntNotEqual,
+                c3,
+                res_len,
+                self.c(u64::from(sz), 1),
+            ));
+            ops.push(op_bin(PcodeOp::BoolOr, fail, c12, c3));
+            ops.push(op_cbranch(next_pc, fail));
+            ops.push(op_store(self.const_sp, self.ram_sp, tmprs1, tmprs2));
+            if rd != 0 {
+                ops.push(op_copy(self.x[rd], self.c(0, 8)));
+            }
+            ops.push(op_copy(res_addr, self.c(0, 8)));
+            ops.push(op_copy(res_flag, self.c(0, 1)));
+            ops.push(op_copy(res_len, self.c(0, 1)));
+        } else {
+            let old = self.u(2, sz);
+            ops.push(op_load(self.const_sp, self.ram_sp, old, tmprs1));
+            if rd != 0 {
+                ops.push(if is_64 {
+                    op_copy(self.x[rd], old)
+                } else {
+                    op_un(PcodeOp::IntSExt, self.x[rd], old)
+                });
+            }
+            match f5 {
+                0x01 => ops.push(op_store(self.const_sp, self.ram_sp, tmprs1, tmprs2)),
+                0x00 | 0x04 | 0x08 | 0x0c => {
+                    let pop = match f5 {
+                        0x00 => PcodeOp::IntAdd,
+                        0x04 => PcodeOp::IntXor,
+                        0x08 => PcodeOp::IntOr,
+                        _ => PcodeOp::IntAnd,
+                    };
+                    ops.push(op_bin(pop, old, old, tmprs2));
+                    ops.push(op_store(self.const_sp, self.ram_sp, tmprs1, old));
+                }
+                _ => {
+                    let cond = self.u(3, 1);
+                    let (cmp, lhs, rhs) = match f5 {
+                        0x10 => (PcodeOp::IntSLessEqual, old, tmprs2),
+                        0x14 => (PcodeOp::IntSLessEqual, tmprs2, old),
+                        0x18 => (PcodeOp::IntLessEqual, old, tmprs2),
+                        _ => (PcodeOp::IntLessEqual, tmprs2, old),
+                    };
+                    ops.push(op_bin(cmp, cond, lhs, rhs));
+                    ops.push(op_cbranch(next_pc, cond));
+                    ops.push(op_store(self.const_sp, self.ram_sp, tmprs1, tmprs2));
+                }
+            }
+        }
+        let mnem = fmt_amo_mnem(exec_only, base_mnem, is_64, (w >> 25) & 3);
+        let txt = if exec_only {
+            String::new()
+        } else {
+            format!("{},{},({})", REG_NAMES[rd], REG_NAMES[rs2], REG_NAMES[rs1])
+        };
+        Some(self.finish_owned(addr, 4, mnem, txt, ops))
+    }
+}
+
+fn fmt_amo_mnem(exec_only: bool, base: &str, is_64: bool, aqrl: u32) -> String {
+    if exec_only {
+        return String::new();
+    }
+    let w = if is_64 { ".d" } else { ".w" };
+    let ord = match aqrl {
+        1 => ".rl",
+        2 => ".aq",
+        3 => ".aqrl",
+        _ => "",
+    };
+    format!("{base}{w}{ord}")
 }
 
 #[inline]
