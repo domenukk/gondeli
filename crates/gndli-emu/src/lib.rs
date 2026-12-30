@@ -31,6 +31,7 @@ mod linux_user_stack;
 mod linux_user_stat;
 mod linux_user_threads;
 pub mod mem;
+mod overlay_a64_fp;
 mod overlay_avx;
 mod overlay_avx_alu;
 mod overlay_avx_fp;

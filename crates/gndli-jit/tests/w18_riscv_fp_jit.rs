@@ -339,3 +339,173 @@ fn riscv64_fp_dyn_nan_and_csr_match_tier0_in_jit() {
     assert_eq!(t0_csr.cpu().fp.rounding_mode, RoundingMode::TowardZero);
     assert_eq!(t0_csr.cpu().fp.flags, FpFlags::OVERFLOW | FpFlags::INEXACT);
 }
+
+const fn enc_bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
+    let u = (imm as u32) & 0x1ffe;
+    (((u >> 12) & 1) << 31)
+        | (((u >> 5) & 0x3f) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (1 << 12)
+        | (((u >> 1) & 0xf) << 8)
+        | (((u >> 11) & 1) << 7)
+        | 0x63
+}
+
+#[test]
+fn riscv64_zfa_fround_fminm_fleq_match_tier0_in_jit() {
+    const NANBOX_HI: u64 = 0xffff_ffff_0000_0000;
+    const CANON_QNAN_S: u64 = NANBOX_HI | 0x7fc0_0000;
+    const CANON_QNAN_D: u64 = 0x7ff8_0000_0000_0000;
+
+    // Hot loop exercising Zfa fround.{s,d}, froundnx.{s,d} (all 6 modes incl. dyn via fsrmi),
+    // fminm/fmaxm (.s/.d), and fleq/fltq (.s/.d, incl. qNaN & rd == x0) in Tier-2 JIT.
+    let words: &[u32] = &[
+        0x4245_8653,        // 0x00: fround.d   fa2, fa1, rne   (-0.5 -> -0.0, no NX)
+        0x4245_96d3,        // 0x04: fround.d   fa3, fa1, rtz   (-0.5 -> -0.0, no NX)
+        0x4245_a753,        // 0x08: fround.d   fa4, fa1, rdn   (-0.5 -> -1.0, no NX)
+        0x4245_b7d3,        // 0x0c: fround.d   fa5, fa1, rup   (-0.5 -> -0.0, no NX)
+        0x4245_c853,        // 0x10: fround.d   fa6, fa1, rmm   (-0.5 -> -1.0, no NX)
+        0x0021_52f3,        // 0x14: fsrmi      t0, 2           (RDN)
+        0x4255_f8d3,        // 0x18: froundnx.d fa7, fa1, dyn   (-0.5 -> -1.0, sets NX)
+        0x0022_9073,        // 0x1c: fsrm       zero, t0        (restore RNE)
+        0x4049_8053,        // 0x20: fround.s   ft0, fs3, rne   (boxed -2.5f32 -> boxed -2.0f32)
+        0x404a_00d3,        // 0x24: fround.s   ft1, fs4, rne   (unboxed 1.0f32 -> CANON_QNAN_S)
+        0x2a89_2153,        // 0x28: fminm.d    ft2, fs2, fs0   (-0.0 vs +0.0 -> -0.0)
+        0x2a89_31d3,        // 0x2c: fmaxm.d    ft3, fs2, fs0   (-0.0 vs +0.0 -> +0.0)
+        0x2a99_2253,        // 0x30: fminm.d    ft4, fs2, fs1   (-0.0 vs qNaN -> CANON_QNAN_D)
+        0xa299_4553,        // 0x34: fleq.d     a0, fs2, fs1    (qNaN -> 0, no NV)
+        0xa299_55d3,        // 0x38: fltq.d     a1, fs2, fs1    (qNaN -> 0, no NV)
+        0xa289_4653,        // 0x3c: fleq.d     a2, fs2, fs0    (-0.0 <= +0.0 -> 1)
+        0xa289_56d3,        // 0x40: fltq.d     a3, fs2, fs0    (-0.0 < +0.0 -> 0)
+        0xa299_4053,        // 0x44: fleq.d     zero, fs2, fs1  (rd == x0, qNaN -> no NV)
+        0xfff4_8493,        // 0x48: addi       s1, s1, -1
+        enc_bne(9, 0, -76), // 0x4c: bne        s1, zero, -0x4c
+        0x0010_0073,        // 0x50: ebreak
+    ];
+    let mut code = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let t0 = assert_tier0_matches_jit(
+        &code,
+        |emu| {
+            emu.set_reg("s1", 6).expect("s1");
+            emu.set_reg("fa1", u128::from((-0.5f64).to_bits()))
+                .expect("fa1");
+            emu.set_reg("fs0", u128::from(0.0f64.to_bits()))
+                .expect("fs0");
+            emu.set_reg("fs1", u128::from(0xfff8_0000_0000_0005u64))
+                .expect("fs1");
+            emu.set_reg("fs2", u128::from((-0.0f64).to_bits()))
+                .expect("fs2");
+            emu.set_reg(
+                "fs3",
+                u128::from(NANBOX_HI | u64::from((-2.5f32).to_bits())),
+            )
+            .expect("fs3");
+            emu.set_reg("fs4", u128::from(u64::from(1.0f32.to_bits())))
+                .expect("fs4");
+        },
+        3000,
+        &[
+            "a0", "a1", "a2", "a3", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "ft0", "ft1", "ft2",
+            "ft3", "ft4", "s1",
+        ],
+    );
+
+    assert_eq!(t0.get_reg("fa2").expect("rne") as u64, (-0.0f64).to_bits());
+    assert_eq!(t0.get_reg("fa3").expect("rtz") as u64, (-0.0f64).to_bits());
+    assert_eq!(t0.get_reg("fa4").expect("rdn") as u64, (-1.0f64).to_bits());
+    assert_eq!(t0.get_reg("fa5").expect("rup") as u64, (-0.0f64).to_bits());
+    assert_eq!(t0.get_reg("fa6").expect("rmm") as u64, (-1.0f64).to_bits());
+    assert_eq!(t0.get_reg("fa7").expect("dyn") as u64, (-1.0f64).to_bits());
+    assert_eq!(
+        t0.get_reg("ft0").expect("fround.s") as u64,
+        NANBOX_HI | u64::from((-2.0f32).to_bits())
+    );
+    assert_eq!(t0.get_reg("ft1").expect("unbox") as u64, CANON_QNAN_S);
+    assert_eq!(
+        t0.get_reg("ft2").expect("fminm") as u64,
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(t0.get_reg("ft3").expect("fmaxm") as u64, 0.0f64.to_bits());
+    assert_eq!(t0.get_reg("ft4").expect("fminm qnan") as u64, CANON_QNAN_D);
+    assert_eq!(t0.get_reg("a0").expect("fleq qnan") as u64, 0);
+    assert_eq!(t0.get_reg("a1").expect("fltq qnan") as u64, 0);
+    assert_eq!(t0.get_reg("a2").expect("fleq 0") as u64, 1);
+    assert_eq!(t0.get_reg("a3").expect("fltq 0") as u64, 0);
+    assert_eq!(t0.cpu().fp.flags, FpFlags::INEXACT);
+}
+
+#[test]
+fn riscv64_floor_ceil_trunc_rint_fma_match_tier0_in_jit() {
+    // Hot loop exercising both Zfa (`fround*`/`fmadd.d`) and RV64GC fallback (`fcvt.l.d`/
+    // `fcvt.d.l`/`fsgnj.d`/`fadd.d`/`fsub.d`) for `floor`/`ceil`/`trunc`/`rint`/`fma`, matching
+    // `python/tests/test_cross_arch_user.py` inputs (`x = 1.25`, `y = -2.75`, `ep = 1+2^-52`,
+    // `em = 1-2^-52`).
+    let words: &[u32] = &[
+        0x5a05_75d3,        // 0x00: fsqrt.d    fa1, fa0, dyn
+        0x4248_a653,        // 0x04: fround.d   fa2, fa7, rdn (floor)
+        0x4248_b6d3,        // 0x08: fround.d   fa3, fa7, rup (ceil)
+        0x4248_9753,        // 0x0c: fround.d   fa4, fa7, rtz (trunc)
+        0x4258_f7d3,        // 0x10: froundnx.d fa5, fa7, dyn (rint)
+        0x02d6_7653,        // 0x14: fadd.d     fa2, fa2, fa3, dyn
+        0x02e6_7653,        // 0x18: fadd.d     fa2, fa2, fa4, dyn
+        0x02f6_7653,        // 0x1c: fadd.d     fa2, fa2, fa5, dyn
+        0x02c5_f5d3,        // 0x20: fadd.d     fa1, fa1, fa2, dyn
+        0xa329_f843,        // 0x24: fmadd.d    fa6, fs3, fs2, fs4, dyn (-2^-104)
+        0xc228_a553,        // 0x28: fcvt.l.d   a0, fa7, rdn       (RV64GC fallback floor)
+        0xd225_2053,        // 0x2c: fcvt.d.l   ft0, a0, rdn
+        0x2310_0053,        // 0x30: fsgnj.d    ft0, ft0, fa7
+        0x231a_80d3,        // 0x34: fsgnj.d    ft1, fs5, fa7      (copysign(2^52, y))
+        0x0218_f153,        // 0x38: fadd.d     ft2, fa7, ft1, dyn (RV64GC s_rint)
+        0x0a11_7153,        // 0x3c: fsub.d     ft2, ft2, ft1, dyn
+        0x2311_0153,        // 0x40: fsgnj.d    ft2, ft2, fa7
+        0xfff4_8493,        // 0x44: addi       s1, s1, -1
+        enc_bne(9, 0, -72), // 0x48: bne        s1, zero, -0x48
+        0x0010_0073,        // 0x4c: ebreak
+    ];
+    let mut code = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let ep = 1.0f64 + f64::from_bits(0x3cb0_0000_0000_0000);
+    let em = 1.0f64 - f64::from_bits(0x3cb0_0000_0000_0000);
+    let neg_2m104 = (-f64::from_bits(0x3970_0000_0000_0000)).to_bits();
+    let y = -2.75f64;
+    let want_r = 1.25f64.sqrt() + (y.floor() + y.ceil() + y.trunc() + y.round_ties_even());
+
+    let t0 = assert_tier0_matches_jit(
+        &code,
+        |emu| {
+            emu.set_reg("s1", 6).expect("s1");
+            emu.set_reg("fa0", u128::from(1.25f64.to_bits()))
+                .expect("fa0");
+            emu.set_reg("fa7", u128::from(y.to_bits())).expect("fa7");
+            emu.set_reg("fs2", u128::from(em.to_bits())).expect("fs2");
+            emu.set_reg("fs3", u128::from(ep.to_bits())).expect("fs3");
+            emu.set_reg("fs4", u128::from((-1.0f64).to_bits()))
+                .expect("fs4");
+            emu.set_reg("fs5", u128::from(((1u64 << 52) as f64).to_bits()))
+                .expect("fs5");
+        },
+        3000,
+        &[
+            "a0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "ft0", "ft2", "s1",
+        ],
+    );
+
+    assert_eq!(t0.get_reg("fa1").expect("r") as u64, want_r.to_bits());
+    assert_eq!(t0.get_reg("fa6").expect("fma") as u64, neg_2m104);
+    assert_eq!(
+        t0.get_reg("ft0").expect("fb floor") as u64,
+        (-3.0f64).to_bits()
+    );
+    assert_eq!(
+        t0.get_reg("ft2").expect("fb rint") as u64,
+        (-3.0f64).to_bits()
+    );
+}

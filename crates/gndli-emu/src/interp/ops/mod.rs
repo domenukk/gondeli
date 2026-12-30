@@ -303,7 +303,10 @@ impl Emulator {
                         &fallback_name
                     }
                 };
-                let is_neon_addlv = matches!(name, "NEON_uaddlv" | "NEON_saddlv");
+                let is_neon_zext = matches!(
+                    name,
+                    "NEON_uaddlv" | "NEON_saddlv" | "NEON_scvtf" | "NEON_ucvtf"
+                ) || name.starts_with("NEON_f");
                 if matches!(self.info.arch, ArchId::X86 | ArchId::X86_64)
                     && let Some(spec) = gather_spec(name)
                 {
@@ -403,7 +406,7 @@ impl Emulator {
                             // bytes of the enclosing SIMD/SVE register per ARMv8-A semantics.
                             if self.info.arch == ArchId::Aarch64
                                 && out_vn.space == self.info.register_space
-                                && is_neon_addlv
+                                && is_neon_zext
                                 && let Some(q0) = self.info.registers.varnode_by_name("q0")
                             {
                                 let stride = self

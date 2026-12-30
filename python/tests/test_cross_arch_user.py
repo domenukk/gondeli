@@ -69,19 +69,15 @@ static uint64_t fp_libm_hash(double x, double y) {
     double (*volatile p_sq)(double) = sqrt;
     double (*volatile p_sn)(double) = sin;
     double (*volatile p_cs)(double) = cos;
-    double r = p_sq(x), t = p_sn(x) + p_cs(x), fm = 0.0;
-#if defined(__x86_64__)
     double (*volatile p_fl)(double) = floor;
     double (*volatile p_ce)(double) = ceil;
     double (*volatile p_tr)(double) = trunc;
     double (*volatile p_ri)(double) = rint;
     double (*volatile p_fm)(double, double, double) = fma;
+    double r = p_sq(x), t = p_sn(x) + p_cs(x);
     r += p_fl(y) + p_ce(y) + p_tr(y) + p_ri(y);
     volatile double ep = 1.0 + 0x1p-52, em = 1.0 - 0x1p-52;
-    fm = p_fm(ep, em, -1.0);
-#else
-    (void)y;
-#endif
+    double fm = p_fm(ep, em, -1.0);
     uint64_t h = f64_bits(r) ^ (f64_bits(t) * 0x9e3779b97f4a7c15ULL) ^ f64_bits(fm);
 #if defined(__AVX2__) && defined(__FMA__)
     volatile double va[4] = {25.0, 16.0, 4.0, 9.0}, vb[4] = {5.0, 4.0, 2.0, 2.0};
@@ -181,10 +177,9 @@ def _expected_stdout(use_v3_mix: bool) -> str:
     total, chk = sum(out) & 0xFFFFFFFF, out[0] ^ out[-1]
     mix = total
     x, y = 1.25, -2.75
-    r, t, fm = math.sqrt(x), math.sin(x) + math.cos(x), 0.0
-    if use_v3_mix:
-        r += math.floor(y) + math.ceil(y) + math.trunc(y) + round(y)
-        fm = -(2.0**-104)  # exact fma(1 + 2^-52, 1 - 2^-52, -1) = -2^-104
+    r, t = math.sqrt(x), math.sin(x) + math.cos(x)
+    r += math.floor(y) + math.ceil(y) + math.trunc(y) + round(y)
+    fm = -(2.0**-104)  # exact fma(1 + 2^-52, 1 - 2^-52, -1) = -2^-104
     mask64 = 0xFFFFFFFFFFFFFFFF
     fph = (_f64_bits(r) ^ ((_f64_bits(t) * 0x9E3779B97F4A7C15) & mask64) ^ _f64_bits(fm)) & mask64
     if use_v3_mix:

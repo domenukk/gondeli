@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Scalar RISC-V RVA23U64 pure P-Code decoders (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zfa`,
+//! Scalar RISC-V RVA23U64 decoders (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zfa`,
 //! `Zicboz`, `Zicbom`, `Zicbop`, `Zihintpause`, `Zihintntl`, and `Zimop`).
+//!
+//! Pure P-Code for integer/`fli.*` ops, and architectural `CALLOTHER riscv_fp_exec` routing for
+//! `Zfa` `fround*`/`fminm*`/`fmaxm*`/`fleq*`/`fltq*` (preserving exact rounding modes, `NX`/`NV`
+//! flags, signed zeros, NaN canonicalization, and FLEN=64 `.s` NaN-boxing/unboxing).
 //!
 //! Invoked both from `hot_isa` and (when `enable_hot_isa == false`) for RVA23 encodings that
 //! Ghidra 12.2 `riscv.lp64d.sla` omits or lowers as empty no-ops (e.g. `Zba` `sh3add`).
@@ -13,6 +17,7 @@ use crate::hot_isa::{op_bin, op_copy, op_store, op_un};
 use crate::model::{DecodedInst, PcodeInst, PcodeOp};
 
 use super::riscv64::{REG_NAMES, Riscv64HotTable, fmt_shex};
+use super::riscv64_fp::rm_name;
 
 macro_rules! def_consts {
     ($ty:ty; $($name:ident = $val:expr),* $(,)?) => { $(const $name: $ty = $val;)* };
@@ -61,7 +66,7 @@ def_consts! { u32;
     F7_FMM_S = 0x14, F7_FMM_D = 0x15, F7_FRND_S = 0x20, F7_FRND_D = 0x21,
     F7_FCMPQ_S = 0x50, F7_FCMPQ_D = 0x51, F7_FLI_S = 0x78, F7_FLI_D = 0x79,
     F3_FMINM = 2, F3_FMAXM = 3, F3_FLEQ = 4, F3_FLTQ = 5,
-    RM_RNE = 0, RM_RTZ = 1, RM_RDN = 2, RM_RUP = 3, RM_RMM = 4, RM_DYN = 7,
+    RM_RNE = 0, RM_RMM = 4, RM_DYN = 7,
 }
 
 def_consts! { usize; RS2_FLI = 1, RS2_FROUND = 4, RS2_FROUNDNX = 5 }
@@ -69,10 +74,6 @@ def_consts! { usize; RS2_FLI = 1, RS2_FROUND = 4, RS2_FROUNDNX = 5 }
 def_consts! { u64;
     WBITS = 32, DBITS = 64, WMASK = 0x1f, DMASK = 0x3f,
     LINE_MASK = !63u64, LINE_DWORDS = 8, NANBOX_HI = 0xffff_ffff_0000_0000,
-    QNAN_S = 0x7fc0_0000, QNAN_D = 0x7ff8_0000_0000_0000,
-    SIGN_S = 0x8000_0000, SIGN_D = 0x8000_0000_0000_0000,
-    HALF_S = 0x3f00_0000, HALF_D = 0x3fe0_0000_0000_0000,
-    ONE_S = 0x3f80_0000, ONE_D = 0x3ff0_0000_0000_0000,
     ORCB_LO7 = 0x7f7f_7f7f_7f7f_7f7f, ORCB_HI1 = 0x8080_8080_8080_8080,
     ORCB_SH = 7, ORCB_MUL = 0xff,
     REV_BMASK = 0x00ff_00ff_00ff_00ff, REV_HMASK = 0x0000_ffff_0000_ffff,
@@ -192,30 +193,6 @@ impl RvFields {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FloatFmt {
-    size: u32,
-    qnan: u64,
-    sign: u64,
-    half: u64,
-    one: u64,
-}
-
-impl FloatFmt {
-    const fn new(size: u32, qnan: u64, sign: u64, half: u64, one: u64) -> Self {
-        Self {
-            size,
-            qnan,
-            sign,
-            half,
-            one,
-        }
-    }
-}
-
-const FMT_S: FloatFmt = FloatFmt::new(SZ4, QNAN_S, SIGN_S, HALF_S, ONE_S);
-const FMT_D: FloatFmt = FloatFmt::new(SZ8, QNAN_D, SIGN_D, HALF_D, ONE_D);
-
 struct OpRes {
     mnem: &'static str,
     ops: Vec<PcodeInst>,
@@ -224,19 +201,6 @@ struct OpRes {
 impl OpRes {
     fn new(mnem: &'static str, ops: Vec<PcodeInst>) -> Self {
         Self { mnem, ops }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FloatSpec {
-    mnem: &'static str,
-    fmt: FloatFmt,
-    flag: bool,
-}
-
-impl FloatSpec {
-    const fn new(mnem: &'static str, fmt: FloatFmt, flag: bool) -> Self {
-        Self { mnem, fmt, flag }
     }
 }
 
@@ -636,39 +600,33 @@ impl Riscv64HotTable {
                 pick(nx, "froundnx.s", "fround.s"),
                 pick(nx, "froundnx.d", "fround.d"),
             );
-            let ops = self.emit_fround(fr[f.rd], fr[f.rs1], pick(s, FMT_S, FMT_D), f.f3);
-            let t = fmt2(xo, FREG_NAMES[f.rd], FREG_NAMES[f.rs1]);
-            return Some(self.finish(addr, INSN_LEN_32, xo, m, t, ops));
+            let call = self.fp_call_inst(Some(fr[f.rd]), f.raw, &[fr[f.rs1]])?;
+            let t = fmt3(xo, FREG_NAMES[f.rd], FREG_NAMES[f.rs1], rm_name(f.f3));
+            return Some(self.finish(addr, INSN_LEN_32, xo, m, t, vec![call]));
         }
-        let sp = match (f.f7, f.f3) {
-            (F7_FMM_S, F3_FMINM) => Some(FloatSpec::new("fminm.s", FMT_S, false)),
-            (F7_FMM_S, F3_FMAXM) => Some(FloatSpec::new("fmaxm.s", FMT_S, true)),
-            (F7_FMM_D, F3_FMINM) => Some(FloatSpec::new("fminm.d", FMT_D, false)),
-            (F7_FMM_D, F3_FMAXM) => Some(FloatSpec::new("fmaxm.d", FMT_D, true)),
+        let mm = match (f.f7, f.f3) {
+            (F7_FMM_S, F3_FMINM) => Some("fminm.s"),
+            (F7_FMM_S, F3_FMAXM) => Some("fmaxm.s"),
+            (F7_FMM_D, F3_FMINM) => Some("fminm.d"),
+            (F7_FMM_D, F3_FMAXM) => Some("fmaxm.d"),
             _ => None,
         };
-        if let Some(sp) = sp {
-            let ops = self.emit_fminmaxm(fr[f.rd], fr[f.rs1], fr[f.rs2], sp);
+        if let Some(mnem) = mm {
+            let call = self.fp_call_inst(Some(fr[f.rd]), f.raw, &[fr[f.rs1], fr[f.rs2]])?;
             let t = fmt3(xo, FREG_NAMES[f.rd], FREG_NAMES[f.rs1], FREG_NAMES[f.rs2]);
-            return Some(self.finish(addr, INSN_LEN_32, xo, sp.mnem, t, ops));
+            return Some(self.finish(addr, INSN_LEN_32, xo, mnem, t, vec![call]));
         }
         let cmp = match (f.f7, f.f3) {
-            (F7_FCMPQ_S, F3_FLEQ) => FloatSpec::new("fleq.s", FMT_S, false),
-            (F7_FCMPQ_S, F3_FLTQ) => FloatSpec::new("fltq.s", FMT_S, true),
-            (F7_FCMPQ_D, F3_FLEQ) => FloatSpec::new("fleq.d", FMT_D, false),
-            (F7_FCMPQ_D, F3_FLTQ) => FloatSpec::new("fltq.d", FMT_D, true),
+            (F7_FCMPQ_S, F3_FLEQ) => "fleq.s",
+            (F7_FCMPQ_S, F3_FLTQ) => "fltq.s",
+            (F7_FCMPQ_D, F3_FLEQ) => "fleq.d",
+            (F7_FCMPQ_D, F3_FLTQ) => "fltq.d",
             _ => return None,
         };
-        let mut ops = Vec::with_capacity(4);
-        if f.rd != 0 {
-            let a = self.narrow(&mut ops, fr[f.rs1], cmp.fmt.size == SZ4, 0);
-            let b = self.narrow(&mut ops, fr[f.rs2], cmp.fmt.size == SZ4, 1);
-            let op = pick(cmp.flag, PcodeOp::FloatLess, PcodeOp::FloatLessEqual);
-            ops.push(op_bin(op, self.u(2, SZ1), a, b));
-            ops.push(op_un(PcodeOp::IntZExt, self.x[f.rd], self.u(2, SZ1)));
-        }
+        let dst = (f.rd != 0).then_some(self.x[f.rd]);
+        let call = self.fp_call_inst(dst, f.raw, &[fr[f.rs1], fr[f.rs2]])?;
         let t = fmt3(xo, REG_NAMES[f.rd], FREG_NAMES[f.rs1], FREG_NAMES[f.rs2]);
-        Some(self.finish(addr, INSN_LEN_32, xo, cmp.mnem, t, ops))
+        Some(self.finish(addr, INSN_LEN_32, xo, cmp, t, vec![call]))
     }
 
     fn narrow(&self, ops: &mut Vec<PcodeInst>, a: Varnode, word: bool, slot: u64) -> Varnode {
@@ -678,123 +636,6 @@ impl Riscv64HotTable {
         let lo = self.u(slot, SZ4);
         ops.push(self.subpiece(lo, a, 0));
         lo
-    }
-
-    fn store_fp(
-        &self,
-        ops: &mut Vec<PcodeInst>,
-        dst: Varnode,
-        val: Varnode,
-        fmt: FloatFmt,
-        s: u64,
-    ) {
-        if fmt.size == SZ8 {
-            ops.push(op_copy(dst, val));
-        } else {
-            emit_ops! { self, ops; self.u(s, SZ8) => IntZExt(val); dst => IntOr(self.u(s, SZ8), self.c(NANBOX_HI, SZ8)); }
-        }
-    }
-
-    fn push_sign_nan(
-        &self,
-        ops: &mut Vec<PcodeInst>,
-        orig: Varnode,
-        mag: Varnode,
-        dst: Varnode,
-        fmt: FloatFmt,
-        s: u64,
-    ) {
-        let sz = fmt.size;
-        emit_ops! { self, ops;
-            self.u(s, sz) => IntAnd(mag, self.c(!fmt.sign, sz)); self.u(s + 1, sz) => IntAnd(orig, self.c(fmt.sign, sz));
-            self.u(s + 2, sz) => IntOr(self.u(s, sz), self.u(s + 1, sz)); self.u(s + 3, SZ1) => FloatNaN(orig);
-        }
-        self.push_sel(
-            ops,
-            self.u(s + 3, SZ1),
-            self.c(fmt.qnan, sz),
-            self.u(s + 2, sz),
-            dst,
-            s + 4,
-        );
-    }
-
-    fn emit_fminmaxm(
-        &self,
-        dst: Varnode,
-        s1: Varnode,
-        s2: Varnode,
-        sp: FloatSpec,
-    ) -> Vec<PcodeInst> {
-        let sz = sp.fmt.size;
-        let mut ops = Vec::with_capacity(28);
-        let a = self.narrow(&mut ops, s1, sz == SZ4, 0);
-        let b = self.narrow(&mut ops, s2, sz == SZ4, 1);
-        emit_ops! { self, ops;
-            self.u(2, SZ1) => FloatNaN(a); self.u(3, SZ1) => FloatNaN(b);
-            self.u(4, SZ1) => BoolOr(self.u(2, SZ1), self.u(3, SZ1)); self.u(5, SZ1) => FloatEqual(a, b);
-        }
-        let cmp_l = pick(sp.flag, b, a);
-        let cmp_r = pick(sp.flag, a, b);
-        ops.push(op_bin(PcodeOp::FloatLess, self.u(6, SZ1), cmp_l, cmp_r));
-        let tie_op = pick(sp.flag, PcodeOp::IntAnd, PcodeOp::IntOr);
-        ops.push(op_bin(tie_op, self.u(7, sz), a, b));
-        self.push_sel(&mut ops, self.u(6, SZ1), a, b, self.u(8, sz), 11);
-        self.push_sel(
-            &mut ops,
-            self.u(5, SZ1),
-            self.u(7, sz),
-            self.u(8, sz),
-            self.u(9, sz),
-            15,
-        );
-        let qn = self.c(sp.fmt.qnan, sz);
-        self.push_sel(
-            &mut ops,
-            self.u(4, SZ1),
-            qn,
-            self.u(9, sz),
-            self.u(10, sz),
-            19,
-        );
-        self.store_fp(&mut ops, dst, self.u(10, sz), sp.fmt, 23);
-        ops
-    }
-
-    fn emit_fround(&self, dst: Varnode, src: Varnode, fmt: FloatFmt, rm: u32) -> Vec<PcodeInst> {
-        let sz = fmt.size;
-        let mut ops = Vec::with_capacity(20);
-        let a = self.narrow(&mut ops, src, sz == SZ4, 0);
-        let res = self.u(1, sz);
-        match rm {
-            RM_RNE | RM_DYN => ops.push(op_un(PcodeOp::FloatRound, res, a)),
-            RM_RDN => ops.push(op_un(PcodeOp::FloatFloor, res, a)),
-            RM_RUP => ops.push(op_un(PcodeOp::FloatCeil, res, a)),
-            RM_RTZ => {
-                emit_ops! { self, ops; self.u(2, sz) => FloatAbs(a); self.u(3, sz) => FloatFloor(self.u(2, sz)); }
-                self.push_sign_nan(&mut ops, a, self.u(3, sz), res, fmt, 4);
-            }
-            _ => {
-                emit_ops! { self, ops;
-                    self.u(2, sz) => FloatAbs(a);
-                    self.u(3, sz) => FloatFloor(self.u(2, sz));
-                    self.u(4, sz) => FloatSub(self.u(2, sz), self.u(3, sz));
-                    self.u(5, sz) => FloatAdd(self.u(3, sz), self.c(fmt.one, sz));
-                    self.u(6, SZ1) => FloatLessEqual(self.c(fmt.half, sz), self.u(4, sz));
-                }
-                self.push_sel(
-                    &mut ops,
-                    self.u(6, SZ1),
-                    self.u(5, sz),
-                    self.u(3, sz),
-                    self.u(7, sz),
-                    8,
-                );
-                self.push_sign_nan(&mut ops, a, self.u(7, sz), res, fmt, 12);
-            }
-        }
-        self.store_fp(&mut ops, dst, res, fmt, 20);
-        ops
     }
 
     fn emit_shadd(

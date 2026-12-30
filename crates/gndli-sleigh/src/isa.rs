@@ -423,7 +423,7 @@ impl CompiledIsa {
         };
 
         let mut user_ops = backend.user_ops().to_vec();
-        crate::hot_isa::riscv64_rvv::register_user_op(arch, endian, addr_bits, &mut user_ops);
+        crate::hot_isa::register_user_ops(arch, endian, addr_bits, &mut user_ops);
 
         let info = IsaInfo {
             language_id,
@@ -562,7 +562,7 @@ impl CompiledIsa {
             backend_tag,
             spec_digest: self.spec_digest,
             exec_only: self.exec_only,
-            enable_hot_isa: self.hot_isa.is_some(),
+            enable_hot_isa: self.hot_isa_enabled(),
             metadata: self.meta.as_ref(),
             backend: CachedBackendRef::Wazabin(&backend_bytes),
         };
@@ -586,7 +586,7 @@ impl CompiledIsa {
                 (other, _) => return Err(SleighError::UnsupportedBackend(other.to_string())),
             };
         let info = &mut envelope.metadata.info;
-        crate::hot_isa::riscv64_rvv::register_user_op(
+        crate::hot_isa::register_user_ops(
             info.arch,
             info.endian,
             info.addr_bits,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Architectural RISC-V RV64FD (`F` + `D` + `Zfa` `fcvtmod.w.d`) `CALLOTHER` user-op evaluator
+//! Architectural RISC-V RV64FD (`F` + `D` + `Zfa`) `CALLOTHER` user-op evaluator
 //! and `fcsr`/`frm`/`fflags` CSR synchronization helpers.
 
 #![forbid(unsafe_code)]
@@ -44,9 +44,13 @@ const RM_DYN: u32 = 7;
 
 const F3_FMIN: u32 = 0;
 const F3_FMAX: u32 = 1;
+const F3_FMINM: u32 = 2;
+const F3_FMAXM: u32 = 3;
 const F3_FLE: u32 = 0;
 const F3_FLT: u32 = 1;
 const F3_FEQ: u32 = 2;
+const F3_FLEQ: u32 = 4;
+const F3_FLTQ: u32 = 5;
 
 const F7_FADD_S: u32 = 0x00;
 const F7_FADD_D: u32 = 0x01;
@@ -60,9 +64,12 @@ const F7_FMM_S: u32 = 0x14;
 const F7_FMM_D: u32 = 0x15;
 const F7_FCVT_S_D: u32 = 0x20;
 const F7_FCVT_D_S: u32 = 0x21;
+const F7_FRND_S: u32 = 0x20;
+const F7_FRND_D: u32 = 0x21;
 const F7_FSQRT_S: u32 = 0x2c;
 const F7_FSQRT_D: u32 = 0x2d;
 const F7_FCMP_S: u32 = 0x50;
+const F7_FCMP_D: u32 = 0x51;
 const F7_FCVT_INT_S: u32 = 0x60;
 const F7_FCVT_INT_D: u32 = 0x61;
 const F7_FCVT_S_INT: u32 = 0x68;
@@ -72,6 +79,8 @@ const RS2_W: u32 = 0;
 const RS2_WU: u32 = 1;
 const RS2_L: u32 = 2;
 const RS2_LU: u32 = 3;
+const RS2_FROUND: u32 = 4;
+const RS2_FROUNDNX: u32 = 5;
 const RS2_FCVTMOD: u32 = 8;
 
 const NANBOX_HI: u64 = 0xffff_ffff_0000_0000;
@@ -290,13 +299,50 @@ pub(crate) fn try_handle_riscv_fp_userop(
             }
         }
         OPC_OP_FP => match (f7, rs2, f3) {
-            (F7_FMM_S, _, F3_FMIN | F3_FMAX) => {
-                eval_fminmax::<SingleS>(unbox_f32_bits(a1), unbox_f32_bits(a2), f3 == F3_FMAX, fp)
-                    | NANBOX_HI
+            (F7_FMM_S, _, F3_FMIN | F3_FMAX | F3_FMINM | F3_FMAXM) => {
+                let is_max = matches!(f3, F3_FMAX | F3_FMAXM);
+                let prop_nan = matches!(f3, F3_FMINM | F3_FMAXM);
+                eval_fminmax::<SingleS>(
+                    unbox_f32_bits(a1),
+                    unbox_f32_bits(a2),
+                    is_max,
+                    prop_nan,
+                    fp,
+                ) | NANBOX_HI
             }
-            (F7_FMM_D, _, F3_FMIN | F3_FMAX) => eval_fminmax::<DoubleS>(a1, a2, f3 == F3_FMAX, fp),
+            (F7_FMM_D, _, F3_FMIN | F3_FMAX | F3_FMINM | F3_FMAXM) => {
+                let is_max = matches!(f3, F3_FMAX | F3_FMAXM);
+                let prop_nan = matches!(f3, F3_FMINM | F3_FMAXM);
+                eval_fminmax::<DoubleS>(a1, a2, is_max, prop_nan, fp)
+            }
             (F7_FCMP_S, _, F3_FLE | F3_FLT | F3_FEQ) => {
                 eval_fcmp_s(unbox_f32_bits(a1), unbox_f32_bits(a2), f3, fp)
+            }
+            (F7_FCMP_S, _, F3_FLEQ | F3_FLTQ) => {
+                eval_fcmpq::<SingleS>(unbox_f32_bits(a1), unbox_f32_bits(a2), f3 == F3_FLTQ, fp)
+            }
+            (F7_FCMP_D, _, F3_FLEQ | F3_FLTQ) => eval_fcmpq::<DoubleS>(a1, a2, f3 == F3_FLTQ, fp),
+            (F7_FRND_S, RS2_FROUND | RS2_FROUNDNX, _) => {
+                let Some(rm_mode) = resolve_rm(f3, fp) else {
+                    return Ok(None);
+                };
+                box_f32(eval_fround::<SingleS>(
+                    unbox_f32_bits(a1),
+                    to_ap_round(rm_mode),
+                    rs2 == RS2_FROUNDNX,
+                    fp,
+                ))
+            }
+            (F7_FRND_D, RS2_FROUND | RS2_FROUNDNX, _) => {
+                let Some(rm_mode) = resolve_rm(f3, fp) else {
+                    return Ok(None);
+                };
+                canon_f64(eval_fround::<DoubleS>(
+                    a1,
+                    to_ap_round(rm_mode),
+                    rs2 == RS2_FROUNDNX,
+                    fp,
+                ))
             }
             (F7_FCVT_INT_S, RS2_W..=RS2_LU, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
@@ -508,13 +554,19 @@ fn eval_sqrt_d(
     Ok(res.value.as_u64())
 }
 
-fn eval_fminmax<S: Semantics>(a_bits: u64, b_bits: u64, is_max: bool, fp: &mut FpConfig) -> u64 {
+fn eval_fminmax<S: Semantics>(
+    a_bits: u64,
+    b_bits: u64,
+    is_max: bool,
+    propagate_nan: bool,
+    fp: &mut FpConfig,
+) -> u64 {
     let a = IeeeFloat::<S>::from_bits(u128::from(a_bits));
     let b = IeeeFloat::<S>::from_bits(u128::from(b_bits));
     if a.is_signaling() || b.is_signaling() {
         fp.flags |= FpFlags::INVALID_OP;
     }
-    if a.is_nan() && b.is_nan() {
+    if (propagate_nan && (a.is_nan() || b.is_nan())) || (a.is_nan() && b.is_nan()) {
         return IeeeFloat::<S>::qnan(None).to_bits() as u64;
     }
     if a.is_nan() {
@@ -538,6 +590,37 @@ fn eval_fminmax<S: Semantics>(a_bits: u64, b_bits: u64, is_max: bool, fp: &mut F
         _ => true,
     };
     if pick_a { a_bits } else { b_bits }
+}
+
+fn eval_fround<S: Semantics>(
+    bits: u64,
+    rm: Round,
+    signal_nx: bool,
+    fp: &mut FpConfig,
+) -> IeeeFloat<S> {
+    let val = IeeeFloat::<S>::from_bits(u128::from(bits));
+    let sa = val.round_to_integral(rm);
+    if sa.status.contains(Status::INVALID_OP) {
+        fp.flags |= FpFlags::INVALID_OP;
+    }
+    if signal_nx && sa.status.contains(Status::INEXACT) {
+        fp.flags |= FpFlags::INEXACT;
+    }
+    sa.value
+}
+
+fn eval_fcmpq<S: Semantics>(a_bits: u64, b_bits: u64, is_lt: bool, fp: &mut FpConfig) -> u64 {
+    let a = IeeeFloat::<S>::from_bits(u128::from(a_bits));
+    let b = IeeeFloat::<S>::from_bits(u128::from(b_bits));
+    if a.is_signaling() || b.is_signaling() {
+        fp.flags |= FpFlags::INVALID_OP;
+    }
+    let hit = if is_lt {
+        a.partial_cmp(&b) == Some(Ordering::Less)
+    } else {
+        matches!(a.partial_cmp(&b), Some(Ordering::Less | Ordering::Equal))
+    };
+    u64::from(hit)
 }
 
 fn eval_fcmp_s(a_bits: u64, b_bits: u64, f3: u32, fp: &mut FpConfig) -> u64 {

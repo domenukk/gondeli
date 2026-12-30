@@ -11,6 +11,7 @@ use crate::hot_isa::{
 use crate::isa::IsaInfo;
 use crate::model::{DecodedInst, PcodeInst, PcodeOp, UserOpId};
 
+use super::aarch64_fp::{Aarch64SimdRegs, find_user_op as find_fp_user_op, resolve_simd_regs};
 use super::aarch64_sys::{
     Aarch64LseRegs, Aarch64SysUserOps, SysRegEntry, resolve_lse_regs, resolve_sysregs,
 };
@@ -48,6 +49,8 @@ pub(crate) struct Aarch64HotTable {
     pub(super) sys_uops: Aarch64SysUserOps,
     pub(super) lse_regs: Option<Aarch64LseRegs>,
     pub(super) sysregs: Vec<SysRegEntry>,
+    pub(super) simd: Option<Aarch64SimdRegs>,
+    pub(super) fp_op: Option<UserOpId>,
 }
 
 impl Aarch64HotTable {
@@ -143,6 +146,8 @@ impl Aarch64HotTable {
             },
             lse_regs: resolve_lse_regs(info),
             sysregs: resolve_sysregs(info),
+            simd: resolve_simd_regs(info),
+            fp_op: find_fp_user_op(&info.user_ops),
         })
     }
 
@@ -238,6 +243,10 @@ impl Aarch64HotTable {
             0xa900_0000 | 0xa980_0000 | 0xa880_0000 | 0xa940_0000 | 0xa9c0_0000 | 0xa8c0_0000
         ) {
             return Some(self.decode_ldp_stp64(addr, word, exec_only));
+        }
+
+        if let Some(d) = self.decode_fp(addr, word, exec_only) {
+            return Some(d);
         }
 
         self.decode_ext(addr, word, exec_only)

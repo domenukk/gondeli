@@ -712,3 +712,392 @@ fn riscv64_fp_dyn_double_ops_canonicalize_nans_without_breaking_fsgnj() {
         assert!(!emu_s.cpu().fp.default_nan);
     }
 }
+
+const fn enc_fround(single: bool, nx: bool, rm: u32) -> u32 {
+    let f7 = if single { 0x20u32 } else { 0x21u32 };
+    let rs2 = if nx { 5u32 } else { 4u32 };
+    (f7 << 25) | (rs2 << 20) | (11 << 15) | (rm << 12) | (10 << 7) | 0x53
+}
+
+struct FroundCaseD {
+    input: u64,
+    out: [u64; 5],
+    nx: bool,
+    nv: bool,
+}
+
+impl FroundCaseD {
+    const fn new(input: u64, out: [u64; 5], nx: bool, nv: bool) -> Self {
+        Self { input, out, nx, nv }
+    }
+    const fn same(input: u64, want: u64, nv: bool) -> Self {
+        Self::new(input, [want; 5], false, nv)
+    }
+}
+
+struct FroundCaseS {
+    inp: u64,
+    wants: [u64; 6],
+    nx: bool,
+    nv: bool,
+}
+
+struct BinPairCase {
+    a: u64,
+    b: u64,
+    single: bool,
+    w0: u64,
+    w1: u64,
+    nv: bool,
+}
+
+impl BinPairCase {
+    const fn new(a: u64, b: u64, single: bool, w0: u64, w1: u64, nv: bool) -> Self {
+        Self {
+            a,
+            b,
+            single,
+            w0,
+            w1,
+            nv,
+        }
+    }
+}
+
+#[test]
+fn riscv64_zfa_fround_and_froundnx_all_modes_edge_cases() {
+    let (qnan_neg5, snan_neg1) = (0xfff8_0000_0000_0005u64, 0xfff0_0000_0000_0001u64);
+    let p52 = ((1u64 << 52) as f64).to_bits();
+    let p52_m1 = (((1u64 << 52) - 1) as f64).to_bits();
+    let [n3, n2, n1, n0, p0, p1, p2, p3] =
+        [-3.0f64, -2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 3.0].map(f64::to_bits);
+    let (inf, ninf, fmax) = (
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::MAX.to_bits(),
+    );
+    let d_cases = [
+        FroundCaseD::new((-2.75f64).to_bits(), [n3, n2, n3, n2, n3], true, false),
+        FroundCaseD::new((-2.5f64).to_bits(), [n2, n2, n3, n2, n3], true, false),
+        FroundCaseD::new(2.5f64.to_bits(), [p2, p2, p2, p3, p3], true, false),
+        FroundCaseD::new((-0.5f64).to_bits(), [n0, n0, n1, n0, n1], true, false),
+        FroundCaseD::new(0.5f64.to_bits(), [p0, p0, p0, p1, p1], true, false),
+        FroundCaseD::same(n0, n0, false),
+        FroundCaseD::same(p0, p0, false),
+        FroundCaseD::same(n3, n3, false),
+        FroundCaseD::new(0x8000_0000_0000_0001, [n0, n0, n1, n0, n0], true, false),
+        FroundCaseD::new(
+            0x432f_ffff_ffff_ffff,
+            [p52, p52_m1, p52_m1, p52, p52],
+            true,
+            false,
+        ),
+        FroundCaseD::same(1e20f64.to_bits(), 1e20f64.to_bits(), false),
+        FroundCaseD::same(fmax, fmax, false),
+        FroundCaseD::same(inf, inf, false),
+        FroundCaseD::same(ninf, ninf, false),
+        FroundCaseD::same(qnan_neg5, CANON_QNAN_D, false),
+        FroundCaseD::same(snan_neg1, CANON_QNAN_D, true),
+    ];
+
+    for (hot, exec_only) in [(false, false), (true, false), (true, true)] {
+        let isa = load_rv64(hot, exec_only);
+        let ram = isa.info().default_space;
+
+        // Invalid rm = 5, 6 must be rejected for both fround and froundnx (.s and .d).
+        for single in [false, true] {
+            for nx in [false, true] {
+                for bad_rm in [5u32, 6] {
+                    let bytes = enc_fround(single, nx, bad_rm).to_le_bytes();
+                    assert!(
+                        isa.decode(Address::new(ram, CODE_ADDR), &bytes, isa.default_context())
+                            .is_err(),
+                        "invalid rm={bad_rm} must be rejected"
+                    );
+                }
+            }
+        }
+
+        // All 5 static modes (with frm set to RDN to verify static rm overrides frm) + DYN.
+        for nx in [false, true] {
+            let static_code = pack_words(&[
+                enc_fround(false, nx, 0),
+                enc_fround(false, nx, 1),
+                enc_fround(false, nx, 2),
+                enc_fround(false, nx, 3),
+                enc_fround(false, nx, 4),
+            ]);
+            for tc in &d_cases {
+                let mut emu = new_emu(Arc::clone(&isa), &static_code);
+                emu.cpu_mut().fp.rounding_mode = RoundingMode::TowardNegative;
+                emu.set_reg("fa1", u128::from(tc.input)).expect("fa1");
+                for (rm_idx, &want) in tc.out.iter().enumerate() {
+                    emu.cpu_mut().fp.flags = FpFlags::empty();
+                    assert_eq!(emu.run(1), EmuExit::StepLimit);
+                    assert_eq!(
+                        emu.get_reg("fa0").expect("fa0") as u64,
+                        want,
+                        "fround(nx={nx}) static rm={rm_idx} input={:#018x}",
+                        tc.input
+                    );
+                    let mut wf = FpFlags::empty();
+                    if tc.nv {
+                        wf |= FpFlags::INVALID_OP;
+                    }
+                    if nx && tc.nx {
+                        wf |= FpFlags::INEXACT;
+                    }
+                    assert_eq!(emu.cpu().fp.flags, wf);
+                }
+            }
+
+            let dyn_code = pack_words(&[
+                0x0020_5073,
+                enc_fround(false, nx, 7),
+                0x0020_d073,
+                enc_fround(false, nx, 7),
+                0x0021_5073,
+                enc_fround(false, nx, 7),
+                0x0021_d073,
+                enc_fround(false, nx, 7),
+                0x0022_5073,
+                enc_fround(false, nx, 7),
+            ]);
+            for tc in [&d_cases[1], &d_cases[3]] {
+                let mut emu = new_emu(Arc::clone(&isa), &dyn_code);
+                emu.set_reg("fa1", u128::from(tc.input)).expect("fa1");
+                for &want in &tc.out {
+                    emu.cpu_mut().fp.flags = FpFlags::empty();
+                    assert_eq!(emu.run(2), EmuExit::StepLimit);
+                    assert_eq!(emu.get_reg("fa0").expect("fa0") as u64, want);
+                    let wf = if nx {
+                        FpFlags::INEXACT
+                    } else {
+                        FpFlags::empty()
+                    };
+                    assert_eq!(emu.cpu().fp.flags, wf);
+                }
+            }
+        }
+
+        // Single-precision fround.s / froundnx.s: NaN-boxing, NaN-unboxing, signed zero, large.
+        let s_code = pack_words(&[
+            enc_fround(true, false, 0),
+            enc_fround(true, false, 1),
+            enc_fround(true, false, 2),
+            enc_fround(true, false, 3),
+            enc_fround(true, false, 4),
+            enc_fround(true, true, 7),
+        ]);
+        let (sn0, sn1) = (box_f32(-0.0), box_f32(-1.0));
+        let s_cases = [
+            FroundCaseS {
+                inp: box_f32(-0.5),
+                wants: [sn0, sn0, sn1, sn0, sn1, sn0],
+                nx: true,
+                nv: false,
+            },
+            FroundCaseS {
+                inp: box_f32(1e20),
+                wants: [box_f32(1e20); 6],
+                nx: false,
+                nv: false,
+            },
+            FroundCaseS {
+                inp: u64::from(1.0f32.to_bits()),
+                wants: [CANON_QNAN_S; 6],
+                nx: false,
+                nv: false,
+            },
+            FroundCaseS {
+                inp: u64::from(0x7f80_0001u32),
+                wants: [CANON_QNAN_S; 6],
+                nx: false,
+                nv: false,
+            },
+            FroundCaseS {
+                inp: NANBOX_HI | 0xff80_0001,
+                wants: [CANON_QNAN_S; 6],
+                nx: false,
+                nv: true,
+            },
+        ];
+        for sc in &s_cases {
+            let mut emu = new_emu(Arc::clone(&isa), &s_code);
+            emu.set_reg("fa1", u128::from(sc.inp)).expect("fa1");
+            for (idx, &want) in sc.wants.iter().enumerate() {
+                emu.cpu_mut().fp.flags = FpFlags::empty();
+                assert_eq!(emu.run(1), EmuExit::StepLimit);
+                assert_eq!(emu.get_reg("fa0").expect("fa0") as u64, want);
+                let mut wf = FpFlags::empty();
+                if sc.nv {
+                    wf |= FpFlags::INVALID_OP;
+                }
+                if idx == 5 && sc.nx {
+                    wf |= FpFlags::INEXACT;
+                }
+                assert_eq!(emu.cpu().fp.flags, wf);
+            }
+        }
+    }
+}
+
+#[test]
+fn riscv64_zfa_fminm_fmaxm_and_fleq_fltq_spec_semantics() {
+    let (qnan_d, snan_d) = (0xfff8_0000_0000_0007u64, 0xfff0_0000_0000_0001u64);
+    let (qnan_s, snan_s) = (NANBOX_HI | 0xffc0_0007, NANBOX_HI | 0xff80_0001);
+    let (nz, pz, d35, d1) = (
+        (-0.0f64).to_bits(),
+        0.0f64.to_bits(),
+        3.5f64.to_bits(),
+        1.0f64.to_bits(),
+    );
+    let (snz, spz, s1, s2) = (box_f32(-0.0), box_f32(0.0), box_f32(1.0), box_f32(2.0));
+    let (ub1, ubs) = (u64::from(1.0f32.to_bits()), u64::from(0x7f80_0001u32));
+    let mm_code = pack_words(&[0x2ac5_a553, 0x2ac5_b553, 0x28c5_a553, 0x28c5_b553]);
+    let cmp_code = pack_words(&[
+        0xa2c5_c553,
+        0xa2c5_d553,
+        0xa0c5_c553,
+        0xa0c5_d553,
+        0xa2c5_c053,
+        0xa2c5_d053,
+    ]);
+    let mm_cases = [
+        BinPairCase::new(nz, pz, false, nz, pz, false),
+        BinPairCase::new(pz, nz, false, nz, pz, false),
+        BinPairCase::new(qnan_d, d35, false, CANON_QNAN_D, CANON_QNAN_D, false),
+        BinPairCase::new(d35, snan_d, false, CANON_QNAN_D, CANON_QNAN_D, true),
+        BinPairCase::new(snz, spz, true, snz, spz, false),
+        BinPairCase::new(ub1, s2, true, CANON_QNAN_S, CANON_QNAN_S, false),
+        BinPairCase::new(qnan_s, s2, true, CANON_QNAN_S, CANON_QNAN_S, false),
+        BinPairCase::new(s2, snan_s, true, CANON_QNAN_S, CANON_QNAN_S, true),
+    ];
+    let cmp_cases = [
+        BinPairCase::new(nz, pz, false, 1, 0, false),
+        BinPairCase::new(qnan_d, d1, false, 0, 0, false),
+        BinPairCase::new(snan_d, d1, false, 0, 0, true),
+        BinPairCase::new(ub1, s2, true, 0, 0, false),
+        BinPairCase::new(ubs, s2, true, 0, 0, false),
+        BinPairCase::new(s1, snan_s, true, 0, 0, true),
+    ];
+
+    for hot in [false, true] {
+        let isa = load_rv64(hot, false);
+        let ram = isa.info().default_space;
+        for (code, cases, dst) in [
+            (&mm_code, &mm_cases[..], "fa0"),
+            (&cmp_code, &cmp_cases[..], "a0"),
+        ] {
+            for tc in cases {
+                let mut emu = new_emu(Arc::clone(&isa), code);
+                if tc.single {
+                    emu.set_pc(Address::new(ram, CODE_ADDR + 8));
+                }
+                emu.set_reg("fa1", u128::from(tc.a)).expect("fa1");
+                emu.set_reg("fa2", u128::from(tc.b)).expect("fa2");
+                for want in [tc.w0, tc.w1] {
+                    emu.cpu_mut().fp.flags = FpFlags::empty();
+                    assert_eq!(emu.run(1), EmuExit::StepLimit);
+                    assert_eq!(emu.get_reg(dst).expect(dst) as u64, want);
+                    assert_eq!(emu.cpu().fp.flags.contains(FpFlags::INVALID_OP), tc.nv);
+                }
+            }
+        }
+        // rd == x0 on fleq.d / fltq.d: x0 stays 0, sNaN still sets NV, qNaN does not.
+        for (inp, expect_nv) in [(qnan_d, false), (snan_d, true)] {
+            let mut emu = new_emu(Arc::clone(&isa), &cmp_code);
+            emu.set_pc(Address::new(ram, CODE_ADDR + 16));
+            emu.set_reg("fa1", u128::from(inp)).expect("fa1");
+            emu.set_reg("fa2", u128::from(d1)).expect("fa2");
+            for _ in 0..2 {
+                emu.cpu_mut().fp.flags = FpFlags::empty();
+                assert_eq!(emu.run(1), EmuExit::StepLimit);
+                assert_eq!(emu.get_reg("zero").expect("x0"), 0);
+                assert_eq!(emu.cpu().fp.flags.contains(FpFlags::INVALID_OP), expect_nv);
+            }
+        }
+    }
+}
+
+#[test]
+fn riscv64_floor_ceil_trunc_rint_fma_zfa_and_rv64gc_fallback() {
+    let fmadd_fa5 =
+        (17u32 << 27) | (1 << 25) | (16 << 20) | (15 << 15) | (7 << 12) | (15 << 7) | 0x43;
+    let zfa_code = pack_words(&[
+        0x4245_25d3, // fround.d   fa1, fa0, rdn (floor)
+        0x4245_3653, // fround.d   fa2, fa0, rup (ceil)
+        0x4245_16d3, // fround.d   fa3, fa0, rtz (trunc)
+        0x4255_7753, // froundnx.d fa4, fa0, dyn (rint)
+        fmadd_fa5,   // fmadd.d    fa5, fa5, fa6, fa7, dyn (fma)
+    ]);
+    // RV64GC non-Zfa fallback (clang -march=rv64gc + glibc s_rint two52 pattern).
+    let fb_code = pack_words(&[
+        0x0005_3007,
+        0x22a5_20d3,
+        0xa200_9553,
+        0x0205_0c63,
+        0xc225_25d3,
+        0xd225_a5d3,
+        0x22a5_85d3,
+        0xc225_35d3,
+        0xd225_b653,
+        0x22a6_0653,
+        0xc225_15d3,
+        0xd225_96d3,
+        0x22a6_86d3,
+        0x22a0_0153,
+        0x0225_7753,
+        0x0a27_7753,
+        0x22a7_0753,
+        fmadd_fa5,
+    ]);
+    let ep = 1.0f64 + f64::from_bits(0x3cb0_0000_0000_0000);
+    let em = 1.0f64 - f64::from_bits(0x3cb0_0000_0000_0000);
+    let neg_2m104 = (-f64::from_bits(0x3970_0000_0000_0000)).to_bits();
+    let two52 = ((1u64 << 52) as f64).to_bits().to_le_bytes();
+
+    for hot in [false, true] {
+        let isa = load_rv64(hot, false);
+        let ram = isa.info().default_space;
+        for &y in &[-2.75f64, -0.5, -0.0, 2.5, 1e20, f64::NEG_INFINITY] {
+            let mut emu_zfa = new_emu(Arc::clone(&isa), &zfa_code);
+            let mut emu_fb = new_emu(Arc::clone(&isa), &fb_code);
+            emu_fb
+                .mmu_mut()
+                .write_bytes_raw(Address::new(ram, DATA_ADDR), &two52, true)
+                .expect("write two52");
+            emu_fb.set_reg("a0", u128::from(DATA_ADDR)).expect("a0");
+
+            for emu in [&mut emu_zfa, &mut emu_fb] {
+                for r in ["fa0", "fa1", "fa2", "fa3", "fa4"] {
+                    emu.set_reg(r, u128::from(y.to_bits())).expect(r);
+                }
+                emu.set_reg("fa5", u128::from(ep.to_bits())).expect("fa5");
+                emu.set_reg("fa6", u128::from(em.to_bits())).expect("fa6");
+                emu.set_reg("fa7", u128::from((-1.0f64).to_bits()))
+                    .expect("fa7");
+            }
+            assert_eq!(emu_zfa.run(5), EmuExit::StepLimit);
+            let fb_steps = if y.abs() < ((1u64 << 52) as f64) {
+                18
+            } else {
+                5
+            };
+            assert_eq!(emu_fb.run(fb_steps), EmuExit::StepLimit);
+
+            for (reg, want) in [
+                ("fa1", y.floor().to_bits()),
+                ("fa2", y.ceil().to_bits()),
+                ("fa3", y.trunc().to_bits()),
+                ("fa4", y.round_ties_even().to_bits()),
+                ("fa5", neg_2m104),
+            ] {
+                let got_zfa = emu_zfa.get_reg(reg).expect(reg) as u64;
+                let got_fb = emu_fb.get_reg(reg).expect(reg) as u64;
+                assert_eq!(got_zfa, want, "Zfa mismatch on {reg} for y={y}");
+                assert_eq!(got_fb, want, "RV64GC fallback mismatch on {reg} for y={y}");
+            }
+        }
+    }
+}

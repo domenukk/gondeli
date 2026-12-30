@@ -199,7 +199,7 @@ const fn valid_rm(f3: u32) -> bool {
 }
 
 #[inline]
-const fn rm_name(f3: u32) -> &'static str {
+pub(super) const fn rm_name(f3: u32) -> &'static str {
     match f3 {
         0 => "rne",
         1 => "rtz",
@@ -296,7 +296,7 @@ impl Riscv64HotTable {
         }
     }
 
-    fn fp_call_inst(
+    pub(super) fn fp_call_inst(
         &self,
         output: Option<Varnode>,
         word: u32,

@@ -231,9 +231,18 @@ pub(crate) fn try_handle_arch_userop(
             Ok(None)
         }
 
+        "aarch64_fp_exec" => crate::overlay_a64_fp::try_handle_a64_fp_userop(args, out_len, ctx),
         "riscv_fp_exec" => crate::overlay_riscv_fp::try_handle_riscv_fp_userop(args, out_len, ctx),
         "riscv_rvv_exec" => crate::overlay_rvv::try_handle_rvv_userop(args, out_len, ctx),
-        _ => crate::overlay_avx::try_handle_x86_avx_userop(name, args, out_len, ctx),
+        _ => {
+            if let Some(out) =
+                crate::overlay_a64_fp::try_handle_neon_fp_userop(name, args, out_len, ctx)?
+            {
+                Ok(Some(out))
+            } else {
+                crate::overlay_avx::try_handle_x86_avx_userop(name, args, out_len, ctx)
+            }
+        }
     }
 }
 

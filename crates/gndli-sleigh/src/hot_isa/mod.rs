@@ -8,6 +8,7 @@
 
 pub mod aarch64;
 mod aarch64_ext;
+pub(crate) mod aarch64_fp;
 mod aarch64_kern;
 mod aarch64_sys;
 pub mod arm;
@@ -37,6 +38,8 @@ pub(crate) enum HotIsaDecoder {
     X86_64(Box<x86_64::X86HotTable>),
     /// 64-bit AArch64 (A64, little-endian).
     Aarch64(Box<aarch64::Aarch64HotTable>),
+    /// 64-bit AArch64 FP/NEON architectural supplement (active even when `hot_isa` is off).
+    Aarch64Fp(Box<aarch64::Aarch64HotTable>),
     /// 64-bit RISC-V (RV64IM + RVC + RVA23 + RVV 1.0, little-endian).
     Riscv64(Box<riscv64::Riscv64HotTable>),
     /// 64-bit RISC-V RVA23 / RVV 1.0 extension decoder (active even when `hot_isa` is off).
@@ -45,29 +48,48 @@ pub(crate) enum HotIsaDecoder {
     Arm(Box<arm::ArmHotTable>),
 }
 
+/// Registers synthetic `CALLOTHER` user-ops required by always-on ISA supplements.
+pub(crate) fn register_user_ops(
+    arch: ArchId,
+    endian: Endianness,
+    addr_bits: u32,
+    user_ops: &mut Vec<String>,
+) {
+    riscv64_rvv::register_user_op(arch, endian, addr_bits, user_ops);
+    aarch64_fp::register_user_op(arch, endian, addr_bits, user_ops);
+}
+
 impl HotIsaDecoder {
-    /// Builds a [`HotIsaDecoder`] honoring `enable_hot_isa`. For little-endian `riscv64`,
-    /// returns the RVA23/RVV-only supplement even when `enable_hot_isa` is `false`.
+    /// Builds a [`HotIsaDecoder`] honoring `enable_hot_isa`. For little-endian `riscv64` and
+    /// `aarch64`, returns the always-on architectural supplement even when `enable_hot_isa` is
+    /// `false`.
     pub(crate) fn build_for_config(info: &IsaInfo, enable_hot_isa: bool) -> Option<Self> {
         if enable_hot_isa {
             return Self::build(info);
         }
-        if info.arch == ArchId::Riscv64
-            && info.endian == Endianness::Little
-            && info.addr_bits == 64
-            && info.space(info.default_space)?.wordsize == 1
-            && info.space(info.default_space)?.addr_bytes == 8
+        let ram = info.space(info.default_space)?;
+        if info.endian != Endianness::Little
+            || info.addr_bits != 64
+            || ram.wordsize != 1
+            || ram.addr_bytes != 8
         {
-            riscv64::Riscv64HotTable::build(info).map(|t| Self::Riscv64Rva23(Box::new(t)))
-        } else {
-            None
+            return None;
+        }
+        match info.arch {
+            ArchId::Riscv64 => {
+                riscv64::Riscv64HotTable::build(info).map(|t| Self::Riscv64Rva23(Box::new(t)))
+            }
+            ArchId::Aarch64 => {
+                aarch64::Aarch64HotTable::build(info).map(|t| Self::Aarch64Fp(Box::new(t)))
+            }
+            _ => None,
         }
     }
 
     /// Returns `true` when the full `hot_isa` fast pre-decoder is enabled (not extension-only).
     #[inline]
     pub(crate) const fn is_hot_enabled(&self) -> bool {
-        !matches!(self, Self::Riscv64Rva23(_))
+        !matches!(self, Self::Riscv64Rva23(_) | Self::Aarch64Fp(_))
     }
 
     /// Builds a [`HotIsaDecoder`] from `info`, returning `None` for unsupported ISAs or
@@ -110,6 +132,7 @@ impl HotIsaDecoder {
         match self {
             Self::X86_64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Aarch64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
+            Self::Aarch64Fp(tbl) => tbl.decode_fp_only(addr, bytes, ctx, exec_only),
             Self::Riscv64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Riscv64Rva23(tbl) => tbl.decode_rva23_only(addr, bytes, ctx, exec_only),
             Self::Arm(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
