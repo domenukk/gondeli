@@ -231,6 +231,35 @@ fn collect_all_uniques(ops: &[OptOp]) -> FastSet<(u32, u8)> {
                 }
                 record_dst(&mut all, dst);
             }
+            OptOp::FloatExt { dst, a, b, c, .. } => {
+                record_op(&mut all, a);
+                if let Some(bv) = b {
+                    record_op(&mut all, bv);
+                }
+                if let Some(cv) = c {
+                    record_op(&mut all, cv);
+                }
+                record_dst(&mut all, dst);
+            }
+            OptOp::VecFloat {
+                kind, dst, a, b, c, ..
+            } => {
+                let mut rec_v = |loc: crate::pcode_opt::VecLoc| {
+                    if let crate::pcode_opt::VecLoc::Unique(off) = loc {
+                        all.insert((off, 16));
+                    }
+                };
+                rec_v(dst);
+                if kind != crate::pcode_opt::VecFloatKind::Zero {
+                    rec_v(a);
+                }
+                if let Some(bl) = b {
+                    rec_v(bl);
+                }
+                if let Some(cl) = c {
+                    rec_v(cl);
+                }
+            }
             OptOp::CBranch { cond, .. } => record_op(&mut all, cond),
             OptOp::BranchInd { target } => record_op(&mut all, target),
             OptOp::ArmBranchInd { target, tmode, .. } => {

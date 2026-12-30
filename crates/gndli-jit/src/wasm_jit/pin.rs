@@ -34,6 +34,8 @@ pub(super) fn is_inst_supported(kind: &OptInstKind) -> bool {
                     | OptOp::UMulHi { .. }
                     | OptOp::UDiv128 { .. }
                     | OptOp::SDiv128 { .. }
+                    | OptOp::FloatExt { .. }
+                    | OptOp::VecFloat { .. }
             )
         })
 }
@@ -458,6 +460,13 @@ fn visit_op_slots(op: OptOp, want_unique: bool, f: &mut impl FnMut(u32, u8, bool
             reads[1] = rhs;
             dsts[0] = Some(dst);
         }
+        OptOp::FloatExt { dst, a, b, c, .. } => {
+            reads[0] = Some(a);
+            reads[1] = b;
+            reads[2] = c;
+            dsts[0] = Some(dst);
+        }
+        OptOp::VecFloat { .. } => {}
         OptOp::SubPiece { dst, src, .. } => {
             reads[0] = Some(src);
             dsts[0] = Some(dst);

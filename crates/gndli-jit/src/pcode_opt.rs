@@ -12,13 +12,14 @@ use crate::direct_ram::wide16::{
     Wide16Ctx, collect_arch_scratch_bytes, collect_zero_regs, expand_wide16_and_bitscan,
     is_exclusive_load_mnemonic, overlaps_any, try_lower_wide16_op,
 };
-pub(crate) use crate::pcode_passes::UniqueComponent;
 pub use crate::pcode_passes::eval_const_alu;
 use crate::pcode_passes::{
     InstLowerCtx, apply_x86_shift_of_fixup, collect_undo_slots, eliminate_dead_stores,
     fold_unique_constants, is_guarded_trap_pair, lower_guarded_trap_cond, lower_one_op, map_unique,
-    pack_unique_offsets_into, reads_undef_pc, single_leading_skip_branch_idx,
+    pack_unique_offsets_into, reads_undef_pc, redirect_dest, rescan_coalesced_ops,
+    single_leading_skip_branch_idx,
 };
+pub(crate) use crate::pcode_passes::{UniqueComponent, can_fallthrough_inst};
 use crate::tier2_float::float_may_bail_for;
 
 use gndli_core::{ArchId, Endianness, Varnode};
@@ -140,6 +141,8 @@ pub(crate) struct LowerPolicy {
     pub(crate) allow_wide_store: bool,
     pub(crate) allow_tier2_ext: bool,
     pub(crate) allow_float: bool,
+    pub(crate) allow_fp_ext: bool,
+    pub(crate) allow_fma: bool,
     pub(crate) strict_fp: bool,
 }
 
@@ -353,33 +356,6 @@ pub(crate) fn optimize_decoded_with_policy<T: AsRef<DecodedInst>>(
         direct_targets,
         has_compilable_prefix,
     })
-}
-
-pub(crate) fn can_fallthrough_inst(ops: &[OptOp]) -> bool {
-    if ops.iter().any(|op| {
-        matches!(
-            *op,
-            OptOp::Branch {
-                target: BranchTarget::IntraOp(t),
-            } | OptOp::CBranch {
-                target: BranchTarget::IntraOp(t),
-                ..
-            } if t == ops.len()
-        )
-    }) {
-        return true;
-    }
-    match ops.last() {
-        Some(OptOp::Branch {
-            target: BranchTarget::ExternalPc(_),
-        })
-        | Some(OptOp::BranchInd { .. })
-        | Some(OptOp::ArmBranchInd { .. }) => false,
-        Some(OptOp::Branch {
-            target: BranchTarget::IntraOp(t),
-        }) => *t == ops.len(),
-        _ => true,
-    }
 }
 
 pub(crate) fn map_operand(
@@ -653,7 +629,7 @@ fn lower_inst(
             && !(allow_guarded_trap
                 && is_guarded_trap_pair(&raw_ops, i, isa, dec.addr.space, inst_next, addr_mask))
     });
-    let raw_skip = has_raw_branch
+    let mut raw_skip = has_raw_branch
         .then(|| {
             single_leading_skip_branch_idx(
                 &raw_ops,
@@ -665,8 +641,45 @@ fn lower_inst(
             )
         })
         .flatten();
+    let mut handled_whole_fp = false;
+    if !is_x86_any_div
+        && let Some(res) = crate::direct_ram::fp_callother::try_lower_whole_fp_inst(
+            dec,
+            &raw_ops,
+            crate::direct_ram::fp_callother::WholeFpCtx {
+                isa,
+                comps,
+                addr_mask,
+                policy,
+            },
+            &mut min_regs,
+            &mut uniq_end,
+        )
+    {
+        match res {
+            Ok(emitted) => {
+                if let Err(reason) = crate::direct_ram::fp_callother::record_fp_emitted_flags(
+                    &emitted,
+                    policy.strict_fp,
+                    &mut store_count,
+                    &mut has_mem_after_store,
+                    &mut has_float_any,
+                    &mut may_fault_any,
+                ) {
+                    return bail(reason);
+                }
+                ops = emitted;
+                raw_skip = None;
+                handled_whole_fp = true;
+            }
+            Err(reason) => return bail(reason),
+        }
+    }
     let mut skip_next_op = false;
     for (op_idx, pinst) in raw_ops.iter().enumerate() {
+        if handled_whole_fp {
+            break;
+        }
         if skip_next_op {
             skip_next_op = false;
             continue;
@@ -761,7 +774,6 @@ fn lower_inst(
         if pinst.op == PcodeOp::CallOther
             && policy.inline_safe_callothers
             && allow_co
-            && pinst.output.is_some()
             && let Some(name) = pinst
                 .user_op
                 .or_else(|| {
@@ -771,16 +783,28 @@ fn lower_inst(
                         .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
                 })
                 .and_then(|u| isa.user_op_name(u))
-            && let Some(res) = crate::direct_ram::simd_callother::try_lower_simd_callother(
+            && let Some(res) = crate::direct_ram::fp_callother::try_lower_arch_fp_callother(
                 name,
                 pinst,
                 isa,
                 comps,
+                policy,
                 &mut min_regs,
                 &mut uniq_end,
             )
             .or_else(|| {
-                (policy.allow_float && policy.allow_tier2_ext)
+                pinst.output?;
+                crate::direct_ram::simd_callother::try_lower_simd_callother(
+                    name,
+                    pinst,
+                    isa,
+                    comps,
+                    &mut min_regs,
+                    &mut uniq_end,
+                )
+            })
+            .or_else(|| {
+                (pinst.output.is_some() && policy.allow_float && policy.allow_tier2_ext)
                     .then(|| {
                         crate::direct_ram::simd_callother::try_lower_arm_fp_callother(
                             name,
@@ -795,17 +819,27 @@ fn lower_inst(
             })
         {
             match res {
-                Ok(emitted) => {
-                    for &op in &emitted {
-                        if policy.strict_fp {
-                            has_float_any |= matches!(op, OptOp::Float { .. });
-                        }
-                        if matches!(op, OptOp::BailIfNonZero { .. })
-                            || matches!(op, OptOp::Float { op: fop, .. } if float_may_bail_for(fop, policy.strict_fp))
-                        {
-                            has_mem_after_store |= store_count > 0;
-                            may_fault_any = true;
-                        }
+                Ok(mut emitted) => {
+                    if let Some(out_vn) = pinst.output
+                        && overlaps_any(out_vn, zero_regs)
+                        && let Some(first) = emitted.first_mut()
+                    {
+                        let aligned = uniq_end.saturating_add(7) & !7;
+                        let Ok(off) = u32::try_from(aligned) else {
+                            return bail("zero-reg discard slot overflow");
+                        };
+                        uniq_end = aligned.saturating_add(8);
+                        redirect_dest(first, off);
+                    }
+                    if let Err(reason) = crate::direct_ram::fp_callother::record_fp_emitted_flags(
+                        &emitted,
+                        policy.strict_fp,
+                        &mut store_count,
+                        &mut has_mem_after_store,
+                        &mut has_float_any,
+                        &mut may_fault_any,
+                    ) {
+                        return bail(reason);
                     }
                     ops.extend(emitted);
                     last_const_copy = None;
@@ -965,7 +999,10 @@ fn lower_inst(
                 store_count += 1;
                 may_fault_any = true;
             }
-            OptOp::LoadRam { .. } | OptOp::LoadSpace { .. } | OptOp::DivRem { .. } => {
+            OptOp::LoadRam { .. }
+            | OptOp::LoadSpace { .. }
+            | OptOp::DivRem { .. }
+            | OptOp::BailIfNonZero { .. } => {
                 if store_count > 0 {
                     has_mem_after_store = true;
                 }
@@ -1075,41 +1112,8 @@ fn lower_inst(
         &mut uniq_end,
     );
     if pair_changed || span_changed {
-        store_count = 0;
-        has_mem_after_store = false;
-        may_fault_any = false;
-        for &op in &ops {
-            match op {
-                OptOp::StoreRam { .. }
-                | OptOp::StoreSpace { .. }
-                | OptOp::StoreRamPair { .. }
-                | OptOp::StoreRamQuad { .. }
-                | OptOp::StoreRamSpan { .. }
-                | OptOp::ZeroCacheLine { .. } => {
-                    store_count += 1;
-                    may_fault_any = true;
-                }
-                OptOp::LoadRam { .. }
-                | OptOp::LoadRamPair { .. }
-                | OptOp::LoadSpace { .. }
-                | OptOp::DivRem { .. }
-                | OptOp::UDiv128 { .. }
-                | OptOp::SDiv128 { .. }
-                | OptOp::BailIfNonZero { .. } => {
-                    if store_count > 0 {
-                        has_mem_after_store = true;
-                    }
-                    may_fault_any = true;
-                }
-                OptOp::Float { op: fop, .. } if float_may_bail_for(fop, policy.strict_fp) => {
-                    if store_count > 0 {
-                        has_mem_after_store = true;
-                    }
-                    may_fault_any = true;
-                }
-                _ => {}
-            }
-        }
+        (store_count, has_mem_after_store, may_fault_any) =
+            rescan_coalesced_ops(&ops, policy.strict_fp);
     }
 
     // Multi-store or store-followed-by-load/div instructions delegate to Tier-0 for exact
@@ -1171,22 +1175,4 @@ fn lower_inst(
         min_regs,
         uniq_end,
     )
-}
-
-fn redirect_dest(op: &mut OptOp, discard_off: u32) {
-    match op {
-        OptOp::Alu { dst, .. }
-        | OptOp::SubPiece { dst, .. }
-        | OptOp::LoadRam { dst, .. }
-        | OptOp::LoadSpace { dst, .. }
-        | OptOp::DivRem { dst, .. }
-        | OptOp::UMulHi { dst, .. }
-        | OptOp::Float { dst, .. } => {
-            *dst = OptDest::Unique {
-                offset: discard_off,
-                size: dst.size(),
-            };
-        }
-        _ => {}
-    }
 }

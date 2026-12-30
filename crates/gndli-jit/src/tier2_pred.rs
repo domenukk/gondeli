@@ -273,6 +273,18 @@ fn body_reads_prefix_uniques(prefix: &[OptOp], body: &[OptOp]) -> bool {
         }
         OptOp::BailIfNonZero { cond } => hits(cond),
         OptOp::Float { lhs, rhs, .. } => hits(lhs) || rhs.is_some_and(hits),
+        OptOp::FloatExt { a, b, c, .. } => hits(a) || b.is_some_and(hits) || c.is_some_and(hits),
+        OptOp::VecFloat { kind, a, b, c, .. } => {
+            let hits_v = |loc: crate::pcode_opt::VecLoc| match loc {
+                crate::pcode_opt::VecLoc::Unique(uo) => defs.iter().any(|&(doff, dsz)| {
+                    uo < doff.saturating_add(u32::from(dsz)) && uo.saturating_add(16) > doff
+                }),
+                crate::pcode_opt::VecLoc::Reg(_) => false,
+            };
+            (kind != crate::pcode_opt::VecFloatKind::Zero && hits_v(a))
+                || b.is_some_and(hits_v)
+                || c.is_some_and(hits_v)
+        }
         OptOp::CBranch { cond, .. } => hits(cond),
         OptOp::BranchInd { target } => hits(target),
         OptOp::ArmBranchInd { target, tmode, .. } => hits(target) || hits(tmode),

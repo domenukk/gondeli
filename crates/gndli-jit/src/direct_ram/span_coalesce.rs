@@ -789,7 +789,21 @@ pub(crate) fn collect_undo_slots_qword(
             | OptOp::LoadSpace { dst, .. }
             | OptOp::DivRem { dst, .. }
             | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. } => [Some(dst), None],
+            | OptOp::Float { dst, .. }
+            | OptOp::FloatExt { dst, .. } => [Some(dst), None],
+            OptOp::VecFloat {
+                dst: crate::pcode_opt::VecLoc::Reg(off),
+                ..
+            } => [
+                Some(OptDest::Reg {
+                    offset: off,
+                    size: 8,
+                }),
+                Some(OptDest::Reg {
+                    offset: off + 8,
+                    size: 8,
+                }),
+            ],
             OptOp::LoadRamPair { dst_lo, dst_hi, .. } => [Some(dst_lo), Some(dst_hi)],
             OptOp::UDiv128 { dst_q, dst_r, .. } | OptOp::SDiv128 { dst_q, dst_r, .. } => {
                 [Some(dst_q), Some(dst_r)]

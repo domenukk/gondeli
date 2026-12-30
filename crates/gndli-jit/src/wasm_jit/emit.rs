@@ -542,6 +542,11 @@ impl EmitState {
                 );
                 false
             }
+            OptOp::FloatExt { .. } | OptOp::VecFloat { .. } => {
+                self.emit_restore_undo(undo_slots);
+                self.emit_bailout_return(inst.pc, entry_w0, retired_before);
+                true
+            }
             OptOp::BailIfNonZero { cond } => {
                 self.emit_load_operand(cond);
                 self.insns(&[I::I64Const(0), I::I64Ne]);

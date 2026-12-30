@@ -232,22 +232,39 @@ pub(crate) fn build_bp_trampoline(
 }
 
 /// Lifts a single straight-line guest basic block starting at `(start, start_ctx)` directly
-/// from `Emulator`'s verified shared decode cache (zero `DecodedInst` clones, zero duplicate
-/// instruction fetches, and zero per-instruction `blake3` hashes).
+/// from `Emulator`'s verified shared decode cache into `insts` (reusing its allocation across
+/// compiles, zero `DecodedInst` clones, zero duplicate fetches), permitting bounded lookahead
+/// across up to 2 early-exit `CBranch`es between paired exclusive loads and stores.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
-pub(crate) fn lift_shared_block(
+pub(crate) fn lift_shared_block_into(
     emu: &mut Emulator,
     start: Address,
     start_ctx: ContextState,
     max_insns: usize,
-) -> Result<(Vec<Arc<DecodedInst>>, u64), JitError> {
+    insts: &mut Vec<Arc<DecodedInst>>,
+) -> Result<u64, JitError> {
+    const MAX_EXCL_LOOKAHEAD: u8 = 12;
+    const MAX_EXCL_CBRANCHES: u8 = 2;
+
     let const_space = emu.isa_info().const_space;
-    let mut insts: Vec<Arc<DecodedInst>> = Vec::with_capacity(8);
+    let arch = emu.isa_info().arch;
+    let track_excl = matches!(
+        arch,
+        gndli_core::ArchId::Aarch64 | gndli_core::ArchId::Riscv64
+    );
+    insts.clear();
     let mut cur_addr = start;
     let mut cur_ctx = start_ctx;
+    let mut open_excl_rem: u8 = 0;
+    let mut open_excl_cbranches: u8 = 0;
+    let mut first_cbranch_idx: Option<usize> = None;
+    let mut earliest_fwd_exit: Option<u64> = None;
 
     for _ in 0..max_insns.max(1) {
         if !insts.is_empty() && emu.has_breakpoint(cur_addr) {
+            break;
+        }
+        if earliest_fwd_exit.is_some_and(|t| cur_addr.offset == t) {
             break;
         }
         let decoded = match emu.decode_at_shared(cur_addr, cur_ctx) {
@@ -267,12 +284,75 @@ pub(crate) fn lift_shared_block(
         let next_addr = decoded.fallthrough_addr();
         let next_ctx = decoded.next_context;
         let is_term = decoded_terminates_block(&decoded, const_space);
+
+        if track_excl {
+            if is_excl_store_mnemonic(arch, &decoded.mnemonic) {
+                insts.push(decoded);
+                cur_addr = next_addr;
+                cur_ctx = next_ctx;
+                open_excl_rem = 0;
+                first_cbranch_idx = None;
+                if is_term || next_ctx != start_ctx {
+                    break;
+                }
+                continue;
+            }
+            if is_excl_load_mnemonic(arch, &decoded.mnemonic) {
+                if open_excl_rem > 0 && first_cbranch_idx.is_some() {
+                    break;
+                }
+                open_excl_rem = MAX_EXCL_LOOKAHEAD;
+                open_excl_cbranches = 0;
+                first_cbranch_idx = None;
+            }
+        }
+
+        if is_term {
+            let allow_early_exit = open_excl_rem > 0
+                && open_excl_cbranches < MAX_EXCL_CBRANCHES
+                && next_ctx == start_ctx;
+            let early_target = allow_early_exit
+                .then(|| early_exit_cbranch_target(&decoded, const_space))
+                .flatten();
+            let decoded_pc = decoded.addr.offset;
+            insts.push(decoded);
+            cur_addr = next_addr;
+            cur_ctx = next_ctx;
+            if let Some(target_pc) = early_target {
+                if first_cbranch_idx.is_none() {
+                    first_cbranch_idx = Some(insts.len() - 1);
+                }
+                open_excl_cbranches += 1;
+                if target_pc > decoded_pc {
+                    earliest_fwd_exit =
+                        Some(earliest_fwd_exit.map_or(target_pc, |e| e.min(target_pc)));
+                }
+                open_excl_rem = open_excl_rem.saturating_sub(1);
+                if open_excl_rem == 0 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
         insts.push(decoded);
         cur_addr = next_addr;
         cur_ctx = next_ctx;
-        if is_term || next_ctx != start_ctx {
+        if next_ctx != start_ctx {
             break;
         }
+        if open_excl_rem > 0 {
+            open_excl_rem -= 1;
+            if open_excl_rem == 0 && first_cbranch_idx.is_some() {
+                break;
+            }
+        }
+    }
+
+    // Never keep speculative mid-block `CBranch`es when no matching exclusive store closed them.
+    if let Some(cut) = first_cbranch_idx {
+        insts.truncate(cut + 1);
     }
 
     let Some(last) = insts.last() else {
@@ -282,7 +362,21 @@ pub(crate) fn lift_shared_block(
         });
     };
     let end_off = last.fallthrough_addr().offset;
-    Ok((insts, end_off.saturating_sub(start.offset)))
+    Ok(end_off.saturating_sub(start.offset))
+}
+
+/// Lifts a single straight-line guest basic block starting at `(start, start_ctx)` directly
+/// from `Emulator`'s verified shared decode cache.
+#[cfg(feature = "cranelift")]
+pub(crate) fn lift_shared_block(
+    emu: &mut Emulator,
+    start: Address,
+    start_ctx: ContextState,
+    max_insns: usize,
+) -> Result<(Vec<Arc<DecodedInst>>, u64), JitError> {
+    let mut insts = Vec::with_capacity(8);
+    let span = lift_shared_block_into(emu, start, start_ctx, max_insns, &mut insts)?;
+    Ok((insts, span))
 }
 
 /// Applies deterministic exponential-backoff compilation cooldown for PCs recently invalidated
@@ -700,6 +794,103 @@ pub(crate) fn tier2_into_chain_exits(
             linked_target: None,
         })
         .collect()
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+#[inline]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+fn is_excl_load_mnemonic(arch: gndli_core::ArchId, mnem: &str) -> bool {
+    match arch {
+        gndli_core::ArchId::Aarch64 => {
+            mnem.eq_ignore_ascii_case("ldxr")
+                || mnem.eq_ignore_ascii_case("ldaxr")
+                || mnem.eq_ignore_ascii_case("ldxrb")
+                || mnem.eq_ignore_ascii_case("ldaxrb")
+                || mnem.eq_ignore_ascii_case("ldxrh")
+                || mnem.eq_ignore_ascii_case("ldaxrh")
+                || mnem.eq_ignore_ascii_case("ldxp")
+                || mnem.eq_ignore_ascii_case("ldaxp")
+        }
+        gndli_core::ArchId::Riscv64 => starts_with_ci(mnem, "lr.w") || starts_with_ci(mnem, "lr.d"),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+fn is_excl_store_mnemonic(arch: gndli_core::ArchId, mnem: &str) -> bool {
+    match arch {
+        gndli_core::ArchId::Aarch64 => {
+            mnem.eq_ignore_ascii_case("stxr")
+                || mnem.eq_ignore_ascii_case("stlxr")
+                || mnem.eq_ignore_ascii_case("stxrb")
+                || mnem.eq_ignore_ascii_case("stlxrb")
+                || mnem.eq_ignore_ascii_case("stxrh")
+                || mnem.eq_ignore_ascii_case("stlxrh")
+                || mnem.eq_ignore_ascii_case("stxp")
+                || mnem.eq_ignore_ascii_case("stlxp")
+        }
+        gndli_core::ArchId::Riscv64 => starts_with_ci(mnem, "sc.w") || starts_with_ci(mnem, "sc.d"),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+fn early_exit_cbranch_target(
+    decoded: &gndli_sleigh::DecodedInst,
+    const_space: AddressSpaceId,
+) -> Option<u64> {
+    if decoded.delay_slot_bytes != 0 || !decoded.context_commits.is_empty() {
+        return None;
+    }
+    let op_count = decoded.ops.len();
+    let inst_next = decoded.fallthrough_addr().offset;
+    let mut ext_target: Option<u64> = None;
+    for (idx, op) in decoded.ops.iter().enumerate() {
+        match op.op {
+            PcodeOp::Load
+            | PcodeOp::Store
+            | PcodeOp::CallOther
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::BranchInd
+            | PcodeOp::Return => return None,
+            PcodeOp::Branch => {
+                let target = op.inputs.first()?;
+                let intra = target.space == const_space
+                    || (idx + 1 < op_count
+                        && target.space == decoded.addr.space
+                        && target.offset == inst_next);
+                if !intra {
+                    return None;
+                }
+            }
+            PcodeOp::CBranch => {
+                let target = op.inputs.first()?;
+                let intra = target.space == const_space
+                    || (idx + 1 < op_count
+                        && target.space == decoded.addr.space
+                        && target.offset == inst_next);
+                if !intra {
+                    if idx + 1 != op_count
+                        || target.space != decoded.addr.space
+                        || target.offset == decoded.addr.offset
+                        || ext_target.is_some()
+                    {
+                        return None;
+                    }
+                    ext_target = Some(target.offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    ext_target
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]

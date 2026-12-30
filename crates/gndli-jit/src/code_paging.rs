@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
 use gndli_core::AddressSpaceId;
-use gndli_core::{FastSet, MmuMode, NB_MMU_MODES};
+use gndli_core::{FastSet, MmuMode, NB_MMU_MODES, new_fast_set};
 use gndli_emu::Emulator;
 
 use crate::abi::{CompactBlockKey, JitStats};
@@ -51,6 +51,7 @@ pub(crate) struct TrackedVaPage {
 pub(crate) struct CodePageTracker {
     by_mode: [BTreeMap<u64, u64>; NB_MMU_MODES],
     by_phys: BTreeMap<u64, Vec<TrackedVaPage>>,
+    dirty_va_pages: [FastSet<u64>; NB_MMU_MODES],
     unverified_modes: u16,
     last_paging_enabled: Option<bool>,
 }
@@ -67,6 +68,7 @@ impl CodePageTracker {
         Self {
             by_mode: core::array::from_fn(|_| BTreeMap::new()),
             by_phys: BTreeMap::new(),
+            dirty_va_pages: core::array::from_fn(|_| new_fast_set()),
             unverified_modes: 0,
             last_paging_enabled: None,
         }
@@ -78,6 +80,9 @@ impl CodePageTracker {
             map.clear();
         }
         self.by_phys.clear();
+        for dirty in &mut self.dirty_va_pages {
+            dirty.clear();
+        }
         self.unverified_modes = 0;
         self.last_paging_enabled = None;
     }
@@ -88,6 +93,9 @@ impl CodePageTracker {
             map.clear();
         }
         self.by_phys.clear();
+        for dirty in &mut self.dirty_va_pages {
+            dirty.clear();
+        }
         self.unverified_modes = 0;
     }
 
@@ -162,6 +170,7 @@ impl CodePageTracker {
     pub(crate) fn remove_page_in_mode(&mut self, mode_raw: u8, va_pfn: u64) {
         let idx = mode_raw as usize;
         self.remove_mapping(idx, va_pfn);
+        self.dirty_va_pages[idx].remove(&va_pfn);
         if self.by_mode[idx].is_empty() {
             self.unverified_modes &= !(1u16 << idx);
         }
@@ -192,21 +201,23 @@ impl CodePageTracker {
         }
     }
 
-    /// Resolves `(va_pfn, phys_pfn)` for every `4 KiB` page covered by `primary` and `extra`.
+    /// Resolves `(va_pfn, phys_pfn)` into `out` (reusing its allocation) for every `4 KiB` page
+    /// covered by `primary` and `extra`.
     ///
     /// Returns `Err(JitError::UnsupportedBlock)` if any page cannot be resolved for execution so
     /// an untracked block is never inserted into the cache.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
-    pub(crate) fn resolve_ranges(
+    pub(crate) fn resolve_ranges_into(
         emu: &Emulator,
         space: AddressSpaceId,
         entry_pc: u64,
         primary: (u64, u64),
         extra: &[(u64, u64)],
-    ) -> Result<Vec<(u64, u64)>, JitError> {
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), JitError> {
         let mmu = emu.mmu();
         let require_exec = emu.config().check_exec_perm;
-        let mut out: Vec<(u64, u64)> = Vec::new();
+        out.clear();
         let mut push_span = |start: u64, len: u64| -> Result<(), JitError> {
             let span = len.max(1);
             let first = start >> 12;
@@ -235,7 +246,7 @@ impl CodePageTracker {
         for &(s, l) in extra {
             push_span(s, l)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Records previously resolved `(va_pfn, phys_pfn)` pairs for `mode`.
@@ -260,6 +271,18 @@ impl CodePageTracker {
         }
         let first = start >> 12;
         let last = start.saturating_add(len).saturating_sub(1) >> 12;
+        // Unpaged SMC (`!paging_enabled()`) invalidates identity-mapped blocks in `[first, last]`
+        // directly; mark any cached non-identity VA page in another `MmuMode` backed by those
+        // physical PFNs as dirty so `verify_one_mode` invalidates it before that mode resumes.
+        for (&pa_pfn, entries) in self.by_phys.range(first..=last) {
+            for &entry in entries {
+                if entry.va_pfn != pa_pfn {
+                    let m = entry.mmu_mode as usize;
+                    self.dirty_va_pages[m].insert(entry.va_pfn);
+                    self.unverified_modes |= 1u16 << m;
+                }
+            }
+        }
         for idx in 0..NB_MMU_MODES {
             if self.by_mode[idx].is_empty() {
                 continue;
@@ -271,6 +294,7 @@ impl CodePageTracker {
                 .collect();
             for pfn in to_remove {
                 self.remove_mapping(idx, pfn);
+                self.dirty_va_pages[idx].remove(&pfn);
             }
             if self.by_mode[idx].is_empty() {
                 self.unverified_modes &= !(1u16 << idx);
@@ -338,20 +362,14 @@ impl CodePageTracker {
             return Ok(0);
         }
         self.mark_all_populated_unverified();
-        if !cur_paging {
-            let mut total = 0usize;
-            for idx in 0..NB_MMU_MODES {
-                if (self.unverified_modes & (1u16 << idx)) != 0 {
-                    total += self.verify_one_mode(emu, MmuMode(idx as u8), false, vctx)?;
-                }
-            }
-            return Ok(total);
-        }
+        // Verify only the active `MmuMode` eagerly (even when `!cur_paging`, e.g. EL2 running
+        // physical addresses while EL1 high-VA blocks live in another `MmuMode`); sibling modes
+        // stay marked unverified and are revalidated lazily upon their next dispatch.
         let cur_mode = emu.mmu().current_mmu_mode();
         if (self.unverified_modes & (1u16 << cur_mode.raw())) == 0 {
             return Ok(0);
         }
-        self.verify_one_mode(emu, cur_mode, true, vctx)
+        self.verify_one_mode(emu, cur_mode, cur_paging, vctx)
     }
 
     fn verify_one_mode(
@@ -364,6 +382,7 @@ impl CodePageTracker {
         let mode_raw = mode.raw();
         let mode_idx = mode_raw as usize;
         self.unverified_modes &= !(1u16 << mode_raw);
+        let dirty = core::mem::take(&mut self.dirty_va_pages[mode_idx]);
         if self.by_mode[mode_idx].is_empty() {
             return Ok(0);
         }
@@ -378,7 +397,10 @@ impl CodePageTracker {
             stale.extend(self.by_mode[mode_idx].keys().copied());
         } else if !cur_paging {
             for (&va_pfn, &old_pa_pfn) in &self.by_mode[mode_idx] {
-                if va_pfn != old_pa_pfn || !mmu.is_phys_page_exec(space, va_pfn, require_exec) {
+                if va_pfn != old_pa_pfn
+                    || dirty.contains(&va_pfn)
+                    || !mmu.is_phys_page_exec(space, va_pfn, require_exec)
+                {
                     stale.push(va_pfn);
                 }
             }
@@ -387,7 +409,9 @@ impl CodePageTracker {
             let mut span_pa_base: u64 = 0;
             let mut span_va_end: u64 = 0;
             for (&va_pfn, &old_pa_pfn) in &self.by_mode[mode_idx] {
-                let ok = if va_pfn >= span_va_base && va_pfn < span_va_end {
+                let ok = if dirty.contains(&va_pfn) {
+                    false
+                } else if va_pfn >= span_va_base && va_pfn < span_va_end {
                     let expected_pa = span_pa_base.wrapping_add(va_pfn - span_va_base);
                     expected_pa == old_pa_pfn
                         && mmu.is_phys_page_exec(space, old_pa_pfn, require_exec)

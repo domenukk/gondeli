@@ -34,11 +34,13 @@ use crate::tier2_emit::{
     RegCache, RegionFlags, compute_pin_plan_superblock_ext, emit_const_exit, emit_direct_transfer,
     emit_mem_load_u, register_region,
 };
+use crate::tier2_fp_ext::HostFpCaps;
 use crate::tier2_lazy::LazyFlags;
 use crate::tier2_lower::lower_inst;
 use crate::tier2_mem::{AddrBases, MruTlb};
 use crate::tier2_pred::try_lower_pred_run;
 use crate::tier2_shadow::{ShadowEnv, ShadowInit};
+use crate::tier2_simd_fp::{VecPinPlan, compute_vec_pin_plan};
 pub(crate) use crate::tier2_stubs::finalize_tier2_relocs;
 use crate::tier2_stubs::{EXIT_STUB_BYTES, HAS_TAIL_CHAIN, InternalReloc};
 
@@ -221,6 +223,13 @@ impl CraneliftCompiler {
             })
     }
 
+    /// Queries native host FP/SIMD instruction capabilities for the active Cranelift ISA.
+    #[inline]
+    #[must_use]
+    pub(crate) fn host_fp_caps(&self) -> HostFpCaps {
+        HostFpCaps::from_isa(&*self.isa)
+    }
+
     /// Compiles a traced multi-block [`SuperBlock`] under `cit::with_compile_stack`.
     ///
     /// - `shadow_mode == 0` (`Off`): emits zero extra instructions.
@@ -285,6 +294,7 @@ impl CraneliftCompiler {
             let base_loc = SourceLoc::new(0);
             let _base = clif_ctx.func.params.ensure_base_srcloc(base_loc);
 
+            let fp_caps = HostFpCaps::from_isa(&*isa);
             let (min_regs_bytes, stub_targets, inst_meta) = {
                 let mut builder = FunctionBuilder::new(&mut clif_ctx.func, fb_ctx);
                 let out = build_superblock_function(
@@ -296,6 +306,7 @@ impl CraneliftCompiler {
                         entry_cc,
                         helper_cc,
                         build_pc_map,
+                        fp_caps,
                     },
                     shadow_mode,
                     entry_reg_shadow,
@@ -481,6 +492,7 @@ struct BuildSbAbi {
     entry_cc: CallConv,
     helper_cc: CallConv,
     build_pc_map: bool,
+    fp_caps: HostFpCaps,
 }
 
 fn build_superblock_function(
@@ -500,11 +512,17 @@ fn build_superblock_function(
         entry_cc,
         helper_cc,
         build_pc_map,
+        fp_caps,
     } = abi;
     let shadow_inline =
         (SHADOW_MODE_BITEXACT_INLINE..=SHADOW_MODE_BITEXACT_SPECIALIZED).contains(&shadow_mode);
     let shadow_guard = shadow_mode != 0 && !shadow_inline;
-    let mut min_regs_bytes = pin_plan.min_regs_bytes;
+    let vec_pin_plan = if shadow_inline {
+        VecPinPlan::default()
+    } else {
+        compute_vec_pin_plan(sb, &pin_plan)
+    };
+    let mut min_regs_bytes = pin_plan.min_regs_bytes.max(vec_pin_plan.min_regs_bytes);
 
     let vm = register_region(b, 1, "vm_state").with_aligned(true);
     let flags = RegionFlags {
@@ -705,6 +723,17 @@ fn build_superblock_function(
         }
         pinned.insert(q, PinnedBucket { var, write_through });
     }
+    let mut vec_pinned = new_fast_map();
+    let mut vec_pinned_written = Vec::new();
+    for (off, written) in vec_pin_plan.slots {
+        let val = b.ins().load(types::I64X2, flags.regs, regs_ptr, off as i32);
+        let var = b.declare_var(types::I64X2);
+        b.def_var(var, val);
+        if written {
+            vec_pinned_written.push((off, var));
+        }
+        vec_pinned.insert(off, var);
+    }
 
     // Create one post-budget body block per superblock node (plus optional post-load-prefix block
     // for multi-predecessor nodes whose leading loads precede a flag-killing instruction).
@@ -771,6 +800,10 @@ fn build_superblock_function(
         pinned,
         pin_shift,
         pinned_written,
+        vec_pinned,
+        vec_pinned_written,
+        vec_uniques: new_fast_map(),
+        fp_caps,
         reg_cache: RegCache::default(),
         ssa_uniques: new_fast_set(),
         unique_vars: new_fast_map(),

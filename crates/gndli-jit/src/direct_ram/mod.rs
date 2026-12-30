@@ -8,7 +8,9 @@
 //! store-to-load forwarding eliminate redundant TLB lookups and allow read-modify-write ops
 //! (such as `add [rip+disp], rax` and `inc [rip+disp]`) to avoid trailing-load bailouts.
 
+pub(crate) mod fp_callother;
 pub(crate) mod pair_coalesce;
+mod rv_fp_callother;
 pub(crate) mod simd_callother;
 mod simd_callother_ext;
 pub(crate) mod span_coalesce;
@@ -17,6 +19,8 @@ mod swar_pack;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wide16;
+mod x86_fp_callother;
+mod x86_fp_lower;
 
 #[cfg(test)]
 pub(crate) use pair_coalesce::coalesce_adjacent_ram_pairs;
@@ -392,57 +396,378 @@ pub(crate) fn expand_direct_ram_ops(
     Ok(Some(out))
 }
 
-fn a64_excl_load_width(mnem: &str) -> Option<u8> {
-    if mnem.eq_ignore_ascii_case("ldxr") || mnem.eq_ignore_ascii_case("ldaxr") {
-        Some(4)
-    } else if mnem.eq_ignore_ascii_case("ldxrb") || mnem.eq_ignore_ascii_case("ldaxrb") {
-        Some(1)
-    } else if mnem.eq_ignore_ascii_case("ldxrh") || mnem.eq_ignore_ascii_case("ldaxrh") {
-        Some(2)
-    } else {
-        None
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExclKind {
+    A64Single(u8),
+    A64Pair,
+    RvSingle(u8),
+}
+
+const MAX_EXCL_GAP_INSNS: usize = 12;
+const MAX_EXCL_EARLY_EXITS: usize = 2;
+
+#[inline]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn excl_load_kind(arch: gndli_core::ArchId, mnem: &str) -> Option<ExclKind> {
+    match arch {
+        gndli_core::ArchId::Aarch64 => {
+            if mnem.eq_ignore_ascii_case("ldxr") || mnem.eq_ignore_ascii_case("ldaxr") {
+                Some(ExclKind::A64Single(4))
+            } else if mnem.eq_ignore_ascii_case("ldxrb") || mnem.eq_ignore_ascii_case("ldaxrb") {
+                Some(ExclKind::A64Single(1))
+            } else if mnem.eq_ignore_ascii_case("ldxrh") || mnem.eq_ignore_ascii_case("ldaxrh") {
+                Some(ExclKind::A64Single(2))
+            } else if mnem.eq_ignore_ascii_case("ldxp") || mnem.eq_ignore_ascii_case("ldaxp") {
+                Some(ExclKind::A64Pair)
+            } else {
+                None
+            }
+        }
+        gndli_core::ArchId::Riscv64 => {
+            if starts_with_ci(mnem, "lr.w") {
+                Some(ExclKind::RvSingle(4))
+            } else if starts_with_ci(mnem, "lr.d") {
+                Some(ExclKind::RvSingle(8))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
-fn a64_excl_store_width(mnem: &str) -> Option<u8> {
-    if mnem.eq_ignore_ascii_case("stxr") || mnem.eq_ignore_ascii_case("stlxr") {
-        Some(4)
-    } else if mnem.eq_ignore_ascii_case("stxrb") || mnem.eq_ignore_ascii_case("stlxrb") {
-        Some(1)
-    } else if mnem.eq_ignore_ascii_case("stxrh") || mnem.eq_ignore_ascii_case("stlxrh") {
-        Some(2)
-    } else {
-        None
+fn excl_store_kind(arch: gndli_core::ArchId, mnem: &str) -> Option<ExclKind> {
+    match arch {
+        gndli_core::ArchId::Aarch64 => {
+            if mnem.eq_ignore_ascii_case("stxr") || mnem.eq_ignore_ascii_case("stlxr") {
+                Some(ExclKind::A64Single(4))
+            } else if mnem.eq_ignore_ascii_case("stxrb") || mnem.eq_ignore_ascii_case("stlxrb") {
+                Some(ExclKind::A64Single(1))
+            } else if mnem.eq_ignore_ascii_case("stxrh") || mnem.eq_ignore_ascii_case("stlxrh") {
+                Some(ExclKind::A64Single(2))
+            } else if mnem.eq_ignore_ascii_case("stxp") || mnem.eq_ignore_ascii_case("stlxp") {
+                Some(ExclKind::A64Pair)
+            } else {
+                None
+            }
+        }
+        gndli_core::ArchId::Riscv64 => {
+            if starts_with_ci(mnem, "sc.w") {
+                Some(ExclKind::RvSingle(4))
+            } else if starts_with_ci(mnem, "sc.d") {
+                Some(ExclKind::RvSingle(8))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
-/// Identifies straight-line single-vCPU AArch64 `ldxr`/`ldaxr` .. pure-ALU .. `stxr`/`stlxr`
-/// pairs sharing an unmodified 8-byte base register inside `insts` (no breakpoints, branches,
-/// loads, stores, divisions, or other `CALLOTHER`s between them).
-///
-/// Returns `(paired_load_mask, paired_store_mask)` indexed by instruction position in `insts`.
-pub(crate) fn find_paired_a64_exclusives_decoded<T: AsRef<gndli_sleigh::DecodedInst>>(
-    insts: &[T],
+fn extract_excl_load_base(
+    ops: &[PcodeInst],
     isa: &IsaInfo,
-) -> Option<(Vec<bool>, Vec<bool>)> {
-    let n = insts.len();
-    if isa.arch != gndli_core::ArchId::Aarch64 || n < 2 {
+    kind: ExclKind,
+) -> Option<(Varnode, u32)> {
+    let ram = isa.default_space;
+    let reg = isa.register_space;
+    let mut reg_aliases: [(Varnode, Varnode); 4] = [(
+        Varnode {
+            space: isa.const_space,
+            offset: 0,
+            size: 0,
+        },
+        Varnode {
+            space: isa.const_space,
+            offset: 0,
+            size: 0,
+        },
+    ); 4];
+    let mut alias_len = 0usize;
+    let mut rn_opt: Option<Varnode> = None;
+    let mut elem_bytes: u32 = 0;
+    let mut load_cnt = 0usize;
+    let mut addr2_vn: Option<Varnode> = None;
+
+    for op in ops {
+        match op.op {
+            PcodeOp::Copy => {
+                if let (Some(out), Some(&inp)) = (op.output, op.inputs.first())
+                    && out.space == isa.unique_space
+                    && inp.space == reg
+                    && inp.size == 8
+                    && out.size == 8
+                    && alias_len < reg_aliases.len()
+                {
+                    reg_aliases[alias_len] = (out, inp);
+                    alias_len += 1;
+                }
+            }
+            PcodeOp::IntAdd if kind == ExclKind::A64Pair => {
+                if let (Some(out), Some(&a), Some(&b), Some(rn)) =
+                    (op.output, op.inputs.first(), op.inputs.get(1), rn_opt)
+                    && out.space == isa.unique_space
+                    && out.size == 8
+                    && elem_bytes > 0
+                {
+                    let a_is_rn = a == rn
+                        || reg_aliases[..alias_len]
+                            .iter()
+                            .any(|&(u, r)| u == a && r == rn);
+                    if a_is_rn && is_const_space(isa, b) && b.offset == u64::from(elem_bytes) {
+                        addr2_vn = Some(out);
+                    }
+                }
+            }
+            PcodeOp::Load if op.target_space == Some(ram) => {
+                let (Some(&ptr), Some(out)) = (op.inputs.get(1), op.output) else {
+                    return None;
+                };
+                if load_cnt == 0 {
+                    let base = if ptr.space == reg && ptr.size == 8 {
+                        ptr
+                    } else if let Some(&(_, r)) =
+                        reg_aliases[..alias_len].iter().find(|&&(u, _)| u == ptr)
+                    {
+                        r
+                    } else {
+                        return None;
+                    };
+                    if let ExclKind::RvSingle(w) = kind
+                        && out.size != u32::from(w)
+                    {
+                        return None;
+                    }
+                    if kind == ExclKind::A64Pair && !matches!(out.size, 4 | 8) {
+                        return None;
+                    }
+                    rn_opt = Some(base);
+                    elem_bytes = out.size;
+                    load_cnt = 1;
+                } else if kind == ExclKind::A64Pair && load_cnt == 1 {
+                    if Some(ptr) != addr2_vn || out.size != elem_bytes {
+                        return None;
+                    }
+                    load_cnt = 2;
+                } else {
+                    return None;
+                }
+            }
+            PcodeOp::Store
+            | PcodeOp::Load
+            | PcodeOp::CallOther
+            | PcodeOp::Branch
+            | PcodeOp::CBranch
+            | PcodeOp::BranchInd
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::Return => return None,
+            _ => {}
+        }
+    }
+    let expected_loads = if kind == ExclKind::A64Pair { 2 } else { 1 };
+    let rn = rn_opt?;
+    if load_cnt != expected_loads {
         return None;
     }
-    if !insts
+    if ops
         .iter()
-        .any(|item| a64_excl_load_width(&item.as_ref().mnemonic).is_some())
+        .any(|o| o.output.is_some_and(|out| varnodes_overlap(out, rn)))
     {
         return None;
     }
-    let mut loads = vec![false; n];
-    let mut stores = vec![false; n];
-    let ram = isa.default_space;
-    let reg = isa.register_space;
+    Some((rn, elem_bytes))
+}
+
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct A64ExclEarlyExit {
+    pub(crate) ld_pc: u64,
+    pub(crate) cbranch_pc: u64,
+    pub(crate) rn_offset: u64,
+    pub(crate) addr_delta: u64,
+    pub(crate) excl_size: u64,
+}
+
+fn is_valid_intervening_inst(
+    dec: &gndli_sleigh::DecodedInst,
+    isa: &IsaInfo,
+    rn: Varnode,
+    forbidden_writes: &[Varnode],
+    early_exits: &mut [(u64, u64); MAX_EXCL_EARLY_EXITS],
+    early_exit_len: &mut usize,
+) -> bool {
+    let op_count = dec.ops.len();
+    let inst_next = dec.fallthrough_addr().offset;
+    let mut has_ext_cbranch = false;
+    let mut writes_non_unique = false;
+    for (op_idx, o) in dec.ops.iter().enumerate() {
+        match o.op {
+            PcodeOp::Load
+            | PcodeOp::Store
+            | PcodeOp::CallOther
+            | PcodeOp::BranchInd
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::Return
+            | PcodeOp::IntDiv
+            | PcodeOp::IntSDiv
+            | PcodeOp::IntRem
+            | PcodeOp::IntSRem => return false,
+            PcodeOp::Branch => {
+                let Some(&target) = o.inputs.first() else {
+                    return false;
+                };
+                let intra = (is_const_space(isa, target)
+                    && resolve_rel_target(op_idx, op_count, target).is_ok())
+                    || (op_idx + 1 < op_count
+                        && target.space == dec.addr.space
+                        && target.offset == inst_next);
+                if !intra {
+                    return false;
+                }
+            }
+            PcodeOp::CBranch => {
+                let Some(&target) = o.inputs.first() else {
+                    return false;
+                };
+                let Some(&cond) = o.inputs.get(1) else {
+                    return false;
+                };
+                if !matches!(cond.size, 1 | 2 | 4 | 8) {
+                    return false;
+                }
+                let intra = (is_const_space(isa, target)
+                    && resolve_rel_target(op_idx, op_count, target).is_ok())
+                    || (op_idx + 1 < op_count
+                        && target.space == dec.addr.space
+                        && target.offset == inst_next);
+                if !intra {
+                    if op_idx + 1 != op_count
+                        || target.space != dec.addr.space
+                        || *early_exit_len >= MAX_EXCL_EARLY_EXITS
+                    {
+                        return false;
+                    }
+                    has_ext_cbranch = true;
+                    early_exits[*early_exit_len] = (dec.addr.offset, target.offset);
+                    *early_exit_len += 1;
+                }
+            }
+            _ => {
+                if let Some(out) = o.output {
+                    if !matches!(out.size, 1 | 2 | 4 | 8)
+                        || varnodes_overlap(out, rn)
+                        || overlaps_any_vn(out, forbidden_writes)
+                    {
+                        return false;
+                    }
+                    if out.space != isa.unique_space {
+                        writes_non_unique = true;
+                    }
+                }
+                if !o.inputs.iter().all(|inp| matches!(inp.size, 1 | 2 | 4 | 8)) {
+                    return false;
+                }
+            }
+        }
+    }
+    !(isa.arch == gndli_core::ArchId::Aarch64 && has_ext_cbranch && writes_non_unique)
+}
+
+/// Returns `true` when `dec` is a pure AArch64 early-exit conditional branch (no memory/div/
+/// callother ops, writes only `unique` temporaries, and ends in an external `CBranch`).
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub(crate) fn is_pure_a64_early_exit_cbranch(
+    dec: &gndli_sleigh::DecodedInst,
+    isa: &IsaInfo,
+) -> bool {
+    if isa.arch != gndli_core::ArchId::Aarch64 || dec.ops.is_empty() {
+        return false;
+    }
+    let dummy_rn = Varnode {
+        space: isa.const_space,
+        offset: 0,
+        size: 0,
+    };
+    let mut exits = [(0u64, 0u64); MAX_EXCL_EARLY_EXITS];
+    let mut exit_len = 0usize;
+    is_valid_intervening_inst(dec, isa, dummy_rn, &[], &mut exits, &mut exit_len) && exit_len == 1
+}
+
+/// Extracts `(rn_offset, addr_delta, excl_size)` for a single AArch64 exclusive load instruction,
+/// matching `gndli-emu`'s `ExclusiveMonitor::reserve` semantics (`ld{a}xp` reserves at
+/// `rn + elem_bytes` of width `elem_bytes`; single `ld{a}xr*` reserves at `rn` of `load_bytes`).
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub(crate) fn a64_excl_load_info(
+    dec: &gndli_sleigh::DecodedInst,
+    isa: &IsaInfo,
+) -> Option<(u64, u64, u64)> {
+    if isa.arch != gndli_core::ArchId::Aarch64
+        || dec.delay_slot_bytes != 0
+        || !dec.context_commits.is_empty()
+    {
+        return None;
+    }
+    let kind = excl_load_kind(isa.arch, &dec.mnemonic)?;
+    let (rn, load_bytes) = extract_excl_load_base(&dec.ops, isa, kind)?;
+    let addr_delta = if kind == ExclKind::A64Pair {
+        u64::from(load_bytes)
+    } else {
+        0
+    };
+    Some((rn.offset, addr_delta, u64::from(load_bytes)))
+}
+
+fn scan_paired_exclusives_decoded<T: AsRef<gndli_sleigh::DecodedInst>, F>(
+    insts: &[T],
+    isa: &IsaInfo,
+    mut on_pair: F,
+) -> bool
+where
+    F: FnMut(usize, usize, ExclKind, Varnode, u32, &[(u64, u64)]),
+{
+    let n = insts.len();
+    if !matches!(
+        isa.arch,
+        gndli_core::ArchId::Aarch64 | gndli_core::ArchId::Riscv64
+    ) || n < 2
+    {
+        return false;
+    }
+    if !insts
+        .iter()
+        .any(|item| excl_load_kind(isa.arch, &item.as_ref().mnemonic).is_some())
+    {
+        return false;
+    }
+    let dummy_vn = Varnode {
+        space: isa.const_space,
+        offset: 0,
+        size: 0,
+    };
+    let mut rv_reserve = [dummy_vn; 3];
+    let mut rv_reserve_len = 0usize;
+    if isa.arch == gndli_core::ArchId::Riscv64 {
+        for name in ["RESERVE", "RESERVE_ADDRESS", "RESERVE_LENGTH"] {
+            if let Some(vn) = isa.registers.varnode_by_name(name)
+                && rv_reserve_len < rv_reserve.len()
+            {
+                rv_reserve[rv_reserve_len] = vn;
+                rv_reserve_len += 1;
+            }
+        }
+    }
+    let forbidden_writes = &rv_reserve[..rv_reserve_len];
     let mut i = 0usize;
     while i + 1 < n {
         let dec_i = insts[i].as_ref();
-        let Some(lw) = a64_excl_load_width(&dec_i.mnemonic) else {
+        let Some(kind) = excl_load_kind(isa.arch, &dec_i.mnemonic) else {
             i += 1;
             continue;
         };
@@ -450,51 +775,15 @@ pub(crate) fn find_paired_a64_exclusives_decoded<T: AsRef<gndli_sleigh::DecodedI
             i += 1;
             continue;
         }
-        let mut rn_opt: Option<(Varnode, u32)> = None;
-        let mut load_ok = true;
-        for op in &dec_i.ops {
-            match op.op {
-                PcodeOp::Load if op.target_space == Some(ram) => {
-                    let (Some(&ptr), Some(out)) = (op.inputs.get(1), op.output) else {
-                        load_ok = false;
-                        break;
-                    };
-                    if ptr.space != reg || ptr.size != 8 || rn_opt.is_some() {
-                        load_ok = false;
-                        break;
-                    }
-                    rn_opt = Some((ptr, out.size));
-                }
-                PcodeOp::Store
-                | PcodeOp::Load
-                | PcodeOp::CallOther
-                | PcodeOp::Branch
-                | PcodeOp::CBranch
-                | PcodeOp::BranchInd
-                | PcodeOp::Call
-                | PcodeOp::CallInd
-                | PcodeOp::Return => {
-                    load_ok = false;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let Some((rn, load_bytes)) = rn_opt.filter(|_| load_ok) else {
+        let Some((rn, load_bytes)) = extract_excl_load_base(&dec_i.ops, isa, kind) else {
             i += 1;
             continue;
         };
-        if dec_i
-            .ops
-            .iter()
-            .any(|o| o.output.is_some_and(|out| varnodes_overlap(out, rn)))
-        {
-            i += 1;
-            continue;
-        }
-        // Scan forward for a matching `stxr`/`stlxr` on the same unmodified `rn`.
         let mut matched: Option<usize> = None;
-        for (j, lifted_j) in insts.iter().enumerate().skip(i + 1) {
+        let mut early_exits = [(0u64, 0u64); MAX_EXCL_EARLY_EXITS];
+        let mut early_exit_len = 0usize;
+        let scan_end = (i + 1 + MAX_EXCL_GAP_INSNS).min(n);
+        for (j, lifted_j) in insts.iter().enumerate().take(scan_end).skip(i + 1) {
             let dec_j = lifted_j.as_ref();
             if dec_j.delay_slot_bytes != 0
                 || !dec_j.context_commits.is_empty()
@@ -502,45 +791,109 @@ pub(crate) fn find_paired_a64_exclusives_decoded<T: AsRef<gndli_sleigh::DecodedI
             {
                 break;
             }
-            if let Some(sw) = a64_excl_store_width(&dec_j.mnemonic) {
-                if sw == lw && is_matching_a64_stxr(&dec_j.ops, isa, rn, load_bytes) {
-                    matched = Some(j);
+            if let Some(skind) = excl_store_kind(isa.arch, &dec_j.mnemonic) {
+                let store_ok = skind == kind
+                    && match kind {
+                        ExclKind::A64Single(_) => {
+                            is_matching_a64_stxr(&dec_j.ops, isa, rn, load_bytes)
+                        }
+                        ExclKind::A64Pair => is_matching_a64_stxp(&dec_j.ops, isa, rn, load_bytes),
+                        ExclKind::RvSingle(_) => is_matching_rv_sc(&dec_j.ops, isa, rn, load_bytes),
+                    };
+                if store_ok {
+                    let pair_start = dec_i.addr.offset;
+                    let pair_end = dec_j.fallthrough_addr().offset;
+                    let exits_outside = early_exits[..early_exit_len]
+                        .iter()
+                        .all(|&(_, target_pc)| target_pc < pair_start || target_pc >= pair_end);
+                    if exits_outside {
+                        matched = Some(j);
+                    }
                 }
                 break;
             }
-            let pure_no_clobber = dec_j.ops.iter().all(|o| {
-                !matches!(
-                    o.op,
-                    PcodeOp::Load
-                        | PcodeOp::Store
-                        | PcodeOp::CallOther
-                        | PcodeOp::Branch
-                        | PcodeOp::CBranch
-                        | PcodeOp::BranchInd
-                        | PcodeOp::Call
-                        | PcodeOp::CallInd
-                        | PcodeOp::Return
-                        | PcodeOp::IntDiv
-                        | PcodeOp::IntSDiv
-                        | PcodeOp::IntRem
-                        | PcodeOp::IntSRem
-                ) && o.output.is_none_or(|out| {
-                    matches!(out.size, 1 | 2 | 4 | 8) && !varnodes_overlap(out, rn)
-                }) && o.inputs.iter().all(|inp| matches!(inp.size, 1 | 2 | 4 | 8))
-            });
-            if !pure_no_clobber {
+            if excl_load_kind(isa.arch, &dec_j.mnemonic).is_some() {
+                break;
+            }
+            if !is_valid_intervening_inst(
+                dec_j,
+                isa,
+                rn,
+                forbidden_writes,
+                &mut early_exits,
+                &mut early_exit_len,
+            ) {
                 break;
             }
         }
         if let Some(j) = matched {
-            loads[i] = true;
-            stores[j] = true;
+            on_pair(i, j, kind, rn, load_bytes, &early_exits[..early_exit_len]);
             i = j + 1;
         } else {
             i += 1;
         }
     }
+    true
+}
+
+/// Identifies single-vCPU AArch64 (`ldxr`/`ldaxr`/`ldxp`/`ldaxp` .. `stxr`/`stlxr`/`stxp`/`stlxp`)
+/// and RISC-V64 (`lr.w`/`lr.d` .. `sc.w`/`sc.d`) exclusive pairs sharing an unmodified 8-byte base
+/// register inside `insts`, permitting up to two early-exit conditional branches and intra-op
+/// predicated ALU ops (e.g. `ccmp`) between load and store with no intervening memory ops,
+/// divisions, or `CALLOTHER`s.
+///
+/// Returns `(paired_load_mask, paired_store_mask)` indexed by instruction position in `insts`.
+pub(crate) fn find_paired_a64_exclusives_decoded<T: AsRef<gndli_sleigh::DecodedInst>>(
+    insts: &[T],
+    isa: &IsaInfo,
+) -> Option<(Vec<bool>, Vec<bool>)> {
+    let n = insts.len();
+    let mut loads = vec![false; n];
+    let mut stores = vec![false; n];
+    if !scan_paired_exclusives_decoded(insts, isa, |i, j, _, _, _, _| {
+        loads[i] = true;
+        stores[j] = true;
+    }) {
+        return None;
+    }
     Some((loads, stores))
+}
+
+/// Collects every early-exit `CBranch` inside paired AArch64 `ld{a}x{r,p}..st{l}x{r,p}` sequences
+/// in `insts` so `JitEngine` can arm `cpu.exclusive` bit-exact with Tier-0 when a taken early exit
+/// bails out via `OptOp::BailIfNonZero`.
+#[cfg(all(
+    feature = "cit-runtime",
+    not(target_family = "wasm"),
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")
+))]
+pub(crate) fn collect_paired_a64_early_exits_decoded<T: AsRef<gndli_sleigh::DecodedInst>>(
+    insts: &[T],
+    isa: &IsaInfo,
+    out: &mut Vec<A64ExclEarlyExit>,
+) {
+    out.clear();
+    if isa.arch != gndli_core::ArchId::Aarch64 {
+        return;
+    }
+    let _scanned =
+        scan_paired_exclusives_decoded(insts, isa, |i, _j, kind, rn, load_bytes, exits| {
+            let ld_pc = insts[i].as_ref().addr.offset;
+            let addr_delta = if kind == ExclKind::A64Pair {
+                u64::from(load_bytes)
+            } else {
+                0
+            };
+            for &(cbranch_pc, _target_pc) in exits {
+                out.push(A64ExclEarlyExit {
+                    ld_pc,
+                    cbranch_pc,
+                    rn_offset: rn.offset,
+                    addr_delta,
+                    excl_size: u64::from(load_bytes),
+                });
+            }
+        });
 }
 
 fn is_matching_a64_stxr(ops: &[PcodeInst], isa: &IsaInfo, rn: Varnode, load_bytes: u32) -> bool {
@@ -594,43 +947,224 @@ fn is_matching_a64_stxr(ops: &[PcodeInst], isa: &IsaInfo, rn: Varnode, load_byte
     pass_cnt == 1 && status_cnt == 1 && store_cnt == 1
 }
 
-/// Replaces `ExclusiveMonitorPass` with `1` and `ExclusiveMonitorsStatus` with `0` for a
-/// verified straight-line paired AArch64 `stxr`/`stlxr`.
-pub(crate) fn rewrite_paired_a64_stxr(ops: &[PcodeInst], isa: &IsaInfo) -> Vec<PcodeInst> {
-    ops.iter()
-        .map(|op| {
-            if op.op == PcodeOp::CallOther
-                && let Some(out) = op.output
-            {
+fn is_matching_a64_stxp(ops: &[PcodeInst], isa: &IsaInfo, rn: Varnode, elem_bytes: u32) -> bool {
+    let mut pass_cnt = 0usize;
+    let mut status_cnt = 0usize;
+    let mut store_cnt = 0usize;
+    let mut rn_aliases: [Varnode; 4] = [rn; 4];
+    let mut alias_len = 1usize;
+    let mut addr2_vn: Option<Varnode> = None;
+    for op in ops {
+        match op.op {
+            PcodeOp::Copy => {
+                if let (Some(out), Some(&inp)) = (op.output, op.inputs.first())
+                    && out.space == isa.unique_space
+                    && rn_aliases[..alias_len].contains(&inp)
+                    && alias_len < rn_aliases.len()
+                {
+                    rn_aliases[alias_len] = out;
+                    alias_len += 1;
+                }
+            }
+            PcodeOp::IntAdd => {
+                if let (Some(out), Some(&a), Some(&b)) =
+                    (op.output, op.inputs.first(), op.inputs.get(1))
+                    && out.space == isa.unique_space
+                    && out.size == 8
+                    && rn_aliases[..alias_len].contains(&a)
+                    && is_const_space(isa, b)
+                    && b.offset == u64::from(elem_bytes)
+                {
+                    addr2_vn = Some(out);
+                }
+            }
+            PcodeOp::CallOther => {
                 let uid = op.user_op.or_else(|| {
                     op.inputs
                         .first()
                         .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
                 });
-                if let Some(name) = uid.and_then(|u| isa.user_op_name(u)) {
-                    let val = if name == "ExclusiveMonitorPass" {
-                        Some(1u64)
-                    } else if name == "ExclusiveMonitorsStatus" {
-                        Some(0u64)
-                    } else {
-                        None
-                    };
-                    if let Some(v) = val {
-                        return PcodeInst {
-                            op: PcodeOp::Copy,
-                            output: Some(out),
-                            inputs: vec![Varnode {
-                                space: isa.const_space,
-                                offset: v,
-                                size: out.size,
-                            }],
-                            target_space: None,
-                            user_op: None,
+                match uid.and_then(|u| isa.user_op_name(u)) {
+                    Some("ExclusiveMonitorPass") => {
+                        let Some(&arg) = op.inputs.get(1) else {
+                            return false;
                         };
+                        if !rn_aliases[..alias_len].contains(&arg) || op.output.is_none() {
+                            return false;
+                        }
+                        pass_cnt += 1;
                     }
+                    Some("ExclusiveMonitorsStatus") => {
+                        if op.output.is_none() || store_cnt != 2 {
+                            return false;
+                        }
+                        status_cnt += 1;
+                    }
+                    _ => return false,
                 }
             }
-            op.clone()
-        })
-        .collect()
+            PcodeOp::Store => {
+                let Some(&ptr) = op.inputs.get(1) else {
+                    return false;
+                };
+                if op.target_space != Some(isa.default_space)
+                    || op.inputs.get(2).is_none_or(|v| v.size != elem_bytes)
+                    || pass_cnt != 1
+                {
+                    return false;
+                }
+                if store_cnt == 0 {
+                    if !rn_aliases[..alias_len].contains(&ptr) {
+                        return false;
+                    }
+                    store_cnt = 1;
+                } else if store_cnt == 1 {
+                    if Some(ptr) != addr2_vn {
+                        return false;
+                    }
+                    store_cnt = 2;
+                } else {
+                    return false;
+                }
+            }
+            PcodeOp::Load
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::BranchInd
+            | PcodeOp::Return => return false,
+            _ => {}
+        }
+    }
+    pass_cnt == 1 && status_cnt == 1 && store_cnt == 2
+}
+
+fn is_matching_rv_sc(ops: &[PcodeInst], isa: &IsaInfo, rn: Varnode, load_bytes: u32) -> bool {
+    let mut rn_aliases: [Varnode; 4] = [rn; 4];
+    let mut alias_len = 1usize;
+    let mut store_cnt = 0usize;
+    let mut cbranch_cnt = 0usize;
+    for op in ops {
+        match op.op {
+            PcodeOp::Copy => {
+                if let (Some(out), Some(&inp)) = (op.output, op.inputs.first())
+                    && out.space == isa.unique_space
+                    && rn_aliases[..alias_len].contains(&inp)
+                    && alias_len < rn_aliases.len()
+                {
+                    rn_aliases[alias_len] = out;
+                    alias_len += 1;
+                }
+            }
+            PcodeOp::Store => {
+                let Some(&ptr) = op.inputs.get(1) else {
+                    return false;
+                };
+                if op.target_space != Some(isa.default_space)
+                    || !rn_aliases[..alias_len].contains(&ptr)
+                    || op.inputs.get(2).is_none_or(|v| v.size != load_bytes)
+                {
+                    return false;
+                }
+                store_cnt += 1;
+            }
+            PcodeOp::CBranch => {
+                cbranch_cnt += 1;
+            }
+            PcodeOp::Load
+            | PcodeOp::CallOther
+            | PcodeOp::Branch
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::BranchInd
+            | PcodeOp::Return => return false,
+            _ => {}
+        }
+    }
+    store_cnt == 1 && cbranch_cnt <= 1
+}
+
+/// Replaces `ExclusiveMonitorPass` with `1`, `ExclusiveMonitorsStatus` with `0`, and eliminates
+/// the single always-not-taken failure skip branch for a verified paired AArch64
+/// `stxr`/`stlxr`/`stxp`/`stlxp` (leaving RISC-V `sc.{w,d}` P-Code intact so architectural
+/// `RESERVE*` registers stay bit-exact).
+pub(crate) fn rewrite_paired_a64_stxr(ops: &[PcodeInst], isa: &IsaInfo) -> Vec<PcodeInst> {
+    if isa.arch != gndli_core::ArchId::Aarch64 {
+        return ops.to_vec();
+    }
+    let mut check_vn: Option<Varnode> = None;
+    let mut not_check_vn: Option<Varnode> = None;
+    let mut branch_cnt = 0usize;
+    for op in ops {
+        if matches!(op.op, PcodeOp::Branch | PcodeOp::CBranch) {
+            branch_cnt += 1;
+        }
+        if op.op == PcodeOp::CallOther
+            && let Some(out) = op.output
+        {
+            let uid = op.user_op.or_else(|| {
+                op.inputs
+                    .first()
+                    .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
+            });
+            if uid.and_then(|u| isa.user_op_name(u)) == Some("ExclusiveMonitorPass") {
+                check_vn = Some(out);
+            }
+        } else if op.op == PcodeOp::BoolNegate
+            && let (Some(out), Some(&inp), Some(chk)) = (op.output, op.inputs.first(), check_vn)
+            && inp == chk
+        {
+            not_check_vn = Some(out);
+        } else if op.op == PcodeOp::IntEqual
+            && let (Some(out), Some(&a), Some(&b), Some(chk)) =
+                (op.output, op.inputs.first(), op.inputs.get(1), check_vn)
+            && ((a == chk && is_const_space(isa, b) && b.offset == 0)
+                || (b == chk && is_const_space(isa, a) && a.offset == 0))
+        {
+            not_check_vn = Some(out);
+        }
+    }
+    let drop_dead_cbranch = branch_cnt == 1 && not_check_vn.is_some();
+    let mut out_ops = Vec::with_capacity(ops.len());
+    for op in ops {
+        if drop_dead_cbranch
+            && op.op == PcodeOp::CBranch
+            && op.inputs.get(1).copied() == not_check_vn
+        {
+            continue;
+        }
+        if op.op == PcodeOp::CallOther
+            && let Some(out) = op.output
+        {
+            let uid = op.user_op.or_else(|| {
+                op.inputs
+                    .first()
+                    .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
+            });
+            if let Some(name) = uid.and_then(|u| isa.user_op_name(u)) {
+                let val = if name == "ExclusiveMonitorPass" {
+                    Some(1u64)
+                } else if name == "ExclusiveMonitorsStatus" {
+                    Some(0u64)
+                } else {
+                    None
+                };
+                if let Some(v) = val {
+                    out_ops.push(PcodeInst {
+                        op: PcodeOp::Copy,
+                        output: Some(out),
+                        inputs: vec![Varnode {
+                            space: isa.const_space,
+                            offset: v,
+                            size: out.size,
+                        }],
+                        target_space: None,
+                        user_op: None,
+                    });
+                    continue;
+                }
+            }
+        }
+        out_ops.push(op.clone());
+    }
+    out_ops
 }

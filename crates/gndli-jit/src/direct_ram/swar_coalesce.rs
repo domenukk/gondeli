@@ -64,6 +64,13 @@ fn op_reads_unique(op: OptOp, off: u32, size: u8) -> bool {
         OptOp::Alu { lhs, rhs, .. } | OptOp::Float { lhs, rhs, .. } => {
             chk(lhs) || rhs.is_some_and(chk)
         }
+        OptOp::FloatExt { a, b, c, .. } => chk(a) || b.is_some_and(chk) || c.is_some_and(chk),
+        OptOp::VecFloat { kind, a, b, c, .. } => {
+            let chk_v = |loc: crate::pcode_opt::VecLoc| matches!(loc, crate::pcode_opt::VecLoc::Unique(uo) if !ranges_disjoint(uo, 16, off, u32::from(size)));
+            (kind != crate::pcode_opt::VecFloatKind::Zero && chk_v(a))
+                || b.is_some_and(chk_v)
+                || c.is_some_and(chk_v)
+        }
         OptOp::SubPiece { src, .. } => chk(src),
         OptOp::LoadRam { addr, .. }
         | OptOp::LoadSpace { addr, .. }

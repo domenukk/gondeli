@@ -750,7 +750,18 @@ fn finalize_superblock_inner(
                                 needs_unique_ptr = true;
                             }
                         }
-                        OptOp::Float { .. } => has_float = true,
+                        OptOp::Float { .. } | OptOp::FloatExt { .. } => has_float = true,
+                        OptOp::VecFloat {
+                            kind, dst, a, b, c, ..
+                        } => {
+                            if !kind.is_pure_move() {
+                                has_float = true;
+                            }
+                            let is_u = |loc| matches!(loc, crate::pcode_opt::VecLoc::Unique(_));
+                            if is_u(dst) || is_u(a) || b.is_some_and(is_u) || c.is_some_and(is_u) {
+                                needs_unique_ptr = true;
+                            }
+                        }
                         _ => {}
                     }
                 }

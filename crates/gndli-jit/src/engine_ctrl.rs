@@ -210,6 +210,8 @@ impl JitEngine {
                 allow_wide_store: true,
                 allow_tier2_ext: true,
                 allow_float: self.last_fp_fast,
+                allow_fp_ext: self.last_fp_fast,
+                allow_fma: self.last_fp_fast,
                 strict_fp: self.last_fp_strict,
             };
             let span = u64::from(dec.len);

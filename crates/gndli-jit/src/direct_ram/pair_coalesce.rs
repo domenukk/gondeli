@@ -384,7 +384,45 @@ fn forward_same_inst_ram_ops(ops: &mut [OptOp]) -> bool {
             OptOp::Alu { dst, .. }
             | OptOp::SubPiece { dst, .. }
             | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. } => invalidate(&mut known, &mut read_addrs, dst),
+            | OptOp::Float { dst, .. }
+            | OptOp::FloatExt { dst, .. } => invalidate(&mut known, &mut read_addrs, dst),
+            OptOp::VecFloat { dst, .. } => {
+                if let crate::pcode_opt::VecLoc::Reg(off) = dst {
+                    invalidate(
+                        &mut known,
+                        &mut read_addrs,
+                        OptDest::Reg {
+                            offset: off,
+                            size: 8,
+                        },
+                    );
+                    invalidate(
+                        &mut known,
+                        &mut read_addrs,
+                        OptDest::Reg {
+                            offset: off + 8,
+                            size: 8,
+                        },
+                    );
+                } else if let crate::pcode_opt::VecLoc::Unique(off) = dst {
+                    invalidate(
+                        &mut known,
+                        &mut read_addrs,
+                        OptDest::Unique {
+                            offset: off,
+                            size: 8,
+                        },
+                    );
+                    invalidate(
+                        &mut known,
+                        &mut read_addrs,
+                        OptDest::Unique {
+                            offset: off + 8,
+                            size: 8,
+                        },
+                    );
+                }
+            }
             OptOp::LoadRamPair { dst_lo, dst_hi, .. } => {
                 invalidate(&mut known, &mut read_addrs, dst_lo);
                 invalidate(&mut known, &mut read_addrs, dst_hi);
@@ -700,6 +738,8 @@ pub(crate) fn coalesce_adjacent_ram_pairs_ext(
             | OptOp::BailIfNonZero { .. }
             | OptOp::UMulHi { .. }
             | OptOp::Float { .. }
+            | OptOp::FloatExt { .. }
+            | OptOp::VecFloat { .. }
             | OptOp::Branch { .. }
             | OptOp::CBranch { .. }
             | OptOp::BranchInd { .. }

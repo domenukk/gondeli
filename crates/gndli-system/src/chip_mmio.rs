@@ -561,7 +561,7 @@ fn set_mmio_watchpoint(
 }
 
 /// Fast synchronous MMIO hook bypassing full JIT exit / watchpoint toggling for simple
-/// single-scalar reads and writes on non-VirtIO, non-PPB peripherals.
+/// single-scalar reads and writes on non-VirtIO, non-PPB, non-IRQ-controller peripherals.
 #[cfg(any(feature = "jit", feature = "wasm-jit"))]
 pub(crate) struct ChipFastMmio<'a> {
     pub(crate) allow_fast_mmio: bool,
@@ -570,17 +570,34 @@ pub(crate) struct ChipFastMmio<'a> {
     pub(crate) security: crate::SecurityState,
     pub(crate) priv_lvl: u8,
     pub(crate) is_cortex_m: bool,
-    pub(crate) has_virtio: bool,
+    pub(crate) excluded_ranges: [(u64, u64); 16],
+    pub(crate) excluded_len: usize,
     pub(crate) sanitizer: Option<&'a Arc<Mutex<crate::kmemleak::SysSanitizerSuite>>>,
+}
+
+#[cfg(any(feature = "jit", feature = "wasm-jit"))]
+impl ChipFastMmio<'_> {
+    #[inline]
+    fn is_excluded(&self, addr: u64, size: u32) -> bool {
+        let Some(end) = addr.checked_add(u64::from(size)) else {
+            return true;
+        };
+        for &(base, exc_end) in &self.excluded_ranges[..self.excluded_len] {
+            if addr < exc_end && base < end {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(any(feature = "jit", feature = "wasm-jit"))]
 impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
     fn try_read(&mut self, addr: u64, size: u32) -> Option<u64> {
         if !self.allow_fast_mmio
-            || self.has_virtio
             || (self.is_cortex_m && addr >= 0xE000_0000)
             || !matches!(size, 1 | 2 | 4 | 8)
+            || self.is_excluded(addr, size)
         {
             return None;
         }
@@ -602,9 +619,9 @@ impl gndli_jit::JitMmioHook for ChipFastMmio<'_> {
 
     fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool {
         if !self.allow_fast_mmio
-            || self.has_virtio
             || (self.is_cortex_m && addr >= 0xE000_0000)
             || !matches!(size, 1 | 2 | 4 | 8)
+            || self.is_excluded(addr, size)
         {
             return false;
         }
@@ -664,10 +681,12 @@ impl Chip {
         }
     }
 
-    /// Execute one JIT slice on `self`, enabling the direct single-scalar MMIO hook when paging,
-    /// user watchpoints, user code injectors, stub overrides, VirtIO, and guarded extensions are
-    /// inactive, and attaching the active [`crate::kmemleak::SysSanitizerSuite`] RAM observer when
-    /// per-access sanitizer hooks (`KASAN`/`KMSAN`/`KTSAN`) are enabled.
+    /// Execute one JIT slice on `self`, enabling the direct single-scalar MMIO hook (for both
+    /// unpaged and paged in-page MMIO accesses) when user watchpoints, user code injectors, stub
+    /// overrides, and guarded extensions are inactive (excluding VirtIO and IRQ controllers that
+    /// require immediate post-MMIO DMA/IRQ servicing), and attaching the active
+    /// [`crate::kmemleak::SysSanitizerSuite`] RAM observer when per-access sanitizer hooks
+    /// (`KASAN`/`KMSAN`/`KTSAN`) are enabled.
     pub(crate) fn run_jit_slice(&mut self, max_insns: u64) -> Result<EmuExit, SysError> {
         let san_active = self.sync_sanitizer_jit()?;
         #[cfg(any(feature = "jit", feature = "wasm-jit"))]
@@ -684,12 +703,30 @@ impl Chip {
                 let _unused_jit = jit;
                 return Ok(self.emu.run(max_insns));
             }
-            let allow_fast_mmio = !self.has_user_code_injector
-                && !self.has_virtio_device
+            let mut allow_fast_mmio = !self.has_user_code_injector
                 && self.user_watchpoints.is_empty()
                 && self.guarded_ext.is_none()
-                && self.bus.stub_overrides().is_empty()
-                && !self.emu.mmu().paging_enabled();
+                && self.bus.stub_overrides().is_empty();
+            let mut excluded_ranges = [(0u64, 0u64); 16];
+            let mut excluded_len = 0usize;
+            if allow_fast_mmio {
+                self.bus.for_each_device(|base, dev| {
+                    let any = dev.as_any();
+                    let exclude = any.is::<VirtioMmio>()
+                        || any.is::<crate::periph::GicV3>()
+                        || any.is::<crate::periph::GicV3Redist>()
+                        || any.is::<crate::periph::RiscvPlic>()
+                        || any.is::<crate::periph::RiscvClint>();
+                    if exclude {
+                        if excluded_len < excluded_ranges.len() {
+                            excluded_ranges[excluded_len] = (base, base.saturating_add(dev.size()));
+                            excluded_len += 1;
+                        } else {
+                            allow_fast_mmio = false;
+                        }
+                    }
+                });
+            }
             let sanitizer = if san_active {
                 self.sanitizer_suite.as_ref()
             } else {
@@ -699,11 +736,12 @@ impl Chip {
                 let mut hook = ChipFastMmio {
                     allow_fast_mmio,
                     chip_id: self.id,
-                    has_virtio: self.has_virtio_device,
                     bus: &mut self.bus,
                     security: self.security,
                     priv_lvl,
                     is_cortex_m: self.cortex_m_rt.is_some(),
+                    excluded_ranges,
+                    excluded_len,
                     sanitizer,
                 };
                 return jit
@@ -956,5 +994,165 @@ mod tests {
 
         bridge.inner = Some(Box::new(DefaultActiveInjector));
         assert!(bridge.is_active());
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn paged_fast_mmio_hits_pl011_and_respects_watchpoint_and_firewall() {
+        use std::path::Path;
+
+        use gndli_core::AddressSpaceId;
+        use gndli_emu::{
+            MemFaultKind, PagePerm, PhysReadCallback, PhysWriteCallback, VaAccess, VaTranslation,
+            VaTranslator,
+        };
+        use gndli_sleigh::LanguageRegistry;
+
+        use crate::chip::ChipConfig;
+        use crate::periph::Pl011Uart;
+        use crate::trust::{AccessPerms, BusFirewall, FirewallAction, FirewallRule};
+
+        const CODE_PA: u64 = 0x0010_0000;
+        const UART_PA: u64 = 0x0900_0000;
+        const UART_VA: u64 = 0xFFFF_0000_0900_0000;
+
+        struct FixedMmioTranslator;
+        impl VaTranslator for FixedMmioTranslator {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn translate(
+                &self,
+                _space: AddressSpaceId,
+                va: u64,
+                _access: VaAccess,
+                _phys_read: PhysReadCallback<'_>,
+                _phys_write: PhysWriteCallback<'_>,
+            ) -> Result<VaTranslation, MemFaultKind> {
+                let paddr = if (va & !0xFFF) == UART_VA {
+                    UART_PA | (va & 0xFFF)
+                } else {
+                    va
+                };
+                Ok(VaTranslation {
+                    paddr,
+                    page_size: 4_096,
+                    writable: true,
+                    executable: true,
+                })
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gndli-specs/data");
+        let mut reg = LanguageRegistry::new();
+        assert!(reg.scan_processors_dir(&dir).expect("scan specs") > 0);
+        let isa = Arc::new(
+            reg.load_language("AARCH64:LE:64:v8A", Some("default"))
+                .expect("load a64"),
+        );
+        let sp = isa.info().default_space;
+
+        let mut chip = Chip::new(ChipConfig::new(ChipId(0), "uart_test"), isa).expect("chip");
+        chip.set_use_jit_with_config(gndli_jit::JitConfig {
+            enable_t1: true,
+            enable_t2: false,
+            policy: gndli_jit::TierPolicy::Deterministic {
+                t1_threshold: 1,
+                t2_threshold: u64::MAX,
+            },
+            single_vcpu: true,
+            deterministic: true,
+            ..gndli_jit::JitConfig::default()
+        })
+        .expect("enable jit");
+
+        let rwx = PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC | PagePerm::INIT;
+        chip.emu_mut()
+            .mmu_mut()
+            .map_range(Address::new(sp, CODE_PA), 0x1000, rwx)
+            .expect("map code");
+        chip.map_peripheral(UART_PA, Box::new(Pl011Uart::new("uart0", None)))
+            .expect("map pl011");
+
+        // Program:
+        //   str w1, [x0, #0]    (write 'H' to UARTDR via high VA)
+        //   ldr w2, [x0, #0x18] (read UARTFR via high VA)
+        //   str w3, [x0, #0]    (write 'I' to UARTDR via high VA)
+        //   b .
+        let code: [u32; 4] = [0xB900_0001, 0xB940_1802, 0xB900_0003, 0x1400_0000];
+        let mut bytes = Vec::new();
+        for w in code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        chip.emu_mut()
+            .mmu_mut()
+            .write_bytes(Address::new(sp, CODE_PA), &bytes)
+            .expect("write code");
+        chip.emu_mut()
+            .mmu_mut()
+            .set_translator(Some(Arc::new(FixedMmioTranslator)));
+        chip.emu_mut().mmu_mut().set_paging_enabled(true);
+        chip.emu_mut()
+            .set_reg("x0", u128::from(UART_VA))
+            .expect("x0");
+        chip.emu_mut().set_reg("x1", u128::from(b'H')).expect("x1");
+        chip.emu_mut().set_reg("x3", u128::from(b'I')).expect("x3");
+        chip.emu_mut().set_pc(Address::new(sp, CODE_PA));
+
+        let exit = chip.run_instructions(12).expect("paged fast mmio run");
+        assert_eq!(exit, SysExit::QuantumLimit);
+        let tx = chip
+            .bus_mut()
+            .device_as_mut::<Pl011Uart>(UART_PA)
+            .expect("uart")
+            .take_tx();
+        assert_eq!(tx, b"HI");
+        let stats = *chip.jit_mut().expect("jit").stats();
+        assert_eq!(
+            stats.tier0_insns, 0,
+            "paged PL011 MMIO must execute via fast JitMmioHook with zero Tier-0 fallback"
+        );
+
+        // Firewall must still block paged MMIO even with fast MMIO enabled!
+        let mut fw = BusFirewall::default();
+        fw.add_rule(FirewallRule::new(
+            "deny_uart",
+            UART_PA,
+            0x1000,
+            AccessPerms::all(),
+            FirewallAction::Deny,
+        ));
+        chip.bus_mut().set_firewall(Some(fw));
+        chip.emu_mut().set_pc(Address::new(sp, CODE_PA));
+        let fw_exit = chip.run_instructions(4).expect("fw run");
+        assert!(
+            matches!(fw_exit, SysExit::TrustViolation { addr, .. } if addr == UART_PA),
+            "expected firewall TrustViolation at UART_PA, got {fw_exit:?}"
+        );
+
+        // Bare-metal (`auto_sync_paging == false`, paging OFF) IRQ controllers (`GicV3`) MUST
+        // still bypass `ChipFastMmio` so `Chip` services post-MMIO IRQ delivery unconditionally.
+        const GIC_PA: u64 = 0x0800_0000;
+        chip.bus_mut().set_firewall(None);
+        chip.map_peripheral(GIC_PA, Box::new(crate::periph::GicV3::new("gic0")))
+            .expect("map gic");
+        chip.emu_mut().mmu_mut().set_paging_enabled(false);
+        chip.emu_mut()
+            .set_reg("x0", u128::from(GIC_PA))
+            .expect("x0");
+        chip.emu_mut().set_reg("x1", 3).expect("x1");
+        chip.emu_mut().set_pc(Address::new(sp, CODE_PA));
+        let t1_before = chip.jit_mut().expect("jit").stats().tier1_insns;
+        let icount_before = chip.emu().icount();
+        let gic_exit = chip.run_instructions(4).expect("gic mmio run");
+        assert_eq!(gic_exit, SysExit::QuantumLimit);
+        let t1_delta = chip.jit_mut().expect("jit").stats().tier1_insns - t1_before;
+        let icount_delta = chip.emu().icount() - icount_before;
+        assert_eq!(icount_delta, 4);
+        assert!(
+            t1_delta < icount_delta,
+            "bare-metal GicV3 MMIO must bypass ChipFastMmio (t1_delta={t1_delta}, icount_delta={icount_delta})"
+        );
     }
 }

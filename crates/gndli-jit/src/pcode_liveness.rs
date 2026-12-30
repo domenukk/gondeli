@@ -99,6 +99,37 @@ pub(crate) fn compute_local_dead_in(insts: &[OptInst]) -> FastSet<u32> {
                         mark_operand_live(r, &mut dead_regs, &mut scratch_u);
                     }
                 }
+                OptOp::FloatExt { a, b, c, .. } => {
+                    dead_regs.clear();
+                    mark_operand_live(a, &mut dead_regs, &mut scratch_u);
+                    if let Some(bv) = b {
+                        mark_operand_live(bv, &mut dead_regs, &mut scratch_u);
+                    }
+                    if let Some(cv) = c {
+                        mark_operand_live(cv, &mut dead_regs, &mut scratch_u);
+                    }
+                }
+                OptOp::VecFloat {
+                    kind, dst, a, b, c, ..
+                } => {
+                    let is_pure = kind.is_pure_move();
+                    if !is_pure {
+                        dead_regs.clear();
+                    }
+                    let d_dead = is_pure && is_vec_dead(dst, &dead_regs, &scratch_u);
+                    if !d_dead {
+                        mark_vec_killed(dst, &mut dead_regs, &mut scratch_u);
+                        if kind != crate::pcode_opt::VecFloatKind::Zero {
+                            mark_vec_live(a, &mut dead_regs, &mut scratch_u);
+                        }
+                        if let Some(bl) = b {
+                            mark_vec_live(bl, &mut dead_regs, &mut scratch_u);
+                        }
+                        if let Some(cl) = c {
+                            mark_vec_live(cl, &mut dead_regs, &mut scratch_u);
+                        }
+                    }
+                }
                 OptOp::CBranch { cond, .. } => {
                     dead_regs.clear();
                     mark_operand_live(cond, &mut dead_regs, &mut scratch_u);
@@ -270,6 +301,19 @@ pub(crate) fn compute_deferrable_ops(
                     mark_hot_u(r, &mut hot_uniques);
                 }
             }
+            OptOp::FloatExt { dst, a, b, c, .. } => {
+                if let OptDest::Unique { offset, size } = dst {
+                    hot_uniques.remove(&(offset, size));
+                }
+                mark_hot_u(a, &mut hot_uniques);
+                if let Some(bv) = b {
+                    mark_hot_u(bv, &mut hot_uniques);
+                }
+                if let Some(cv) = c {
+                    mark_hot_u(cv, &mut hot_uniques);
+                }
+            }
+            OptOp::VecFloat { .. } => {}
             OptOp::CBranch { cond, .. } => {
                 // Allow a deferred `CBranch` condition (`BoolXor`/`IntEqual`/etc. on flags) to
                 // fold algebraically in `LazyFlags` before `read_operand` evaluates it.
@@ -460,6 +504,41 @@ pub(crate) fn eliminate_dead_stores(
                         mark_operand_live_inline(r, &mut dead_regs, &mut live_unique);
                     }
                 }
+                OptOp::FloatExt { dst, a, b, c, .. } => {
+                    mark_dest_killed_inline(dst, &mut dead_regs, &mut live_unique);
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                    mark_operand_live_inline(a, &mut dead_regs, &mut live_unique);
+                    if let Some(bv) = b {
+                        mark_operand_live_inline(bv, &mut dead_regs, &mut live_unique);
+                    }
+                    if let Some(cv) = c {
+                        mark_operand_live_inline(cv, &mut dead_regs, &mut live_unique);
+                    }
+                }
+                OptOp::VecFloat {
+                    kind, dst, a, b, c, ..
+                } => {
+                    if kind.is_pure_move() && is_vec_dead_inline(dst, &dead_regs, &live_unique) {
+                        keep[idx] = false;
+                        any_dropped = true;
+                    } else {
+                        mark_vec_killed_inline(dst, &mut dead_regs, &mut live_unique);
+                        if !kind.is_pure_move() {
+                            dead_regs.reset_from(scratch_reg_bytes);
+                            had_fault_or_exit = true;
+                        }
+                        if kind != crate::pcode_opt::VecFloatKind::Zero {
+                            mark_vec_live_inline(a, &mut dead_regs, &mut live_unique);
+                        }
+                        if let Some(bl) = b {
+                            mark_vec_live_inline(bl, &mut dead_regs, &mut live_unique);
+                        }
+                        if let Some(cl) = c {
+                            mark_vec_live_inline(cl, &mut dead_regs, &mut live_unique);
+                        }
+                    }
+                }
                 OptOp::UMulHi { dst, lhs, rhs } => {
                     if is_dest_dead_inline(dst, &dead_regs, &live_unique) {
                         keep[idx] = false;
@@ -576,6 +655,135 @@ fn mark_operand_live(
         OptOperand::Unique { offset, size } => {
             for b in 0..u32::from(size) {
                 if let Some(byte) = offset.checked_add(b) {
+                    live_unique.insert(byte);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn is_vec_dead(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &FastSet<u32>,
+    live_unique: &FastSet<u32>,
+) -> bool {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => (0..16u32).all(|b| {
+            off.checked_add(b)
+                .is_some_and(|byte| dead_regs.contains(&byte))
+        }),
+        crate::pcode_opt::VecLoc::Unique(off) => (0..16u32).all(|b| {
+            off.checked_add(b)
+                .is_some_and(|byte| !live_unique.contains(&byte))
+        }),
+    }
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn mark_vec_killed(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &mut FastSet<u32>,
+    live_unique: &mut FastSet<u32>,
+) {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    dead_regs.insert(byte);
+                }
+            }
+        }
+        crate::pcode_opt::VecLoc::Unique(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    live_unique.remove(&byte);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn mark_vec_live(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &mut FastSet<u32>,
+    live_unique: &mut FastSet<u32>,
+) {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    dead_regs.remove(&byte);
+                }
+            }
+        }
+        crate::pcode_opt::VecLoc::Unique(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    live_unique.insert(byte);
+                }
+            }
+        }
+    }
+}
+
+fn is_vec_dead_inline(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &InlineByteSet,
+    live_unique: &InlineByteSet,
+) -> bool {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => (0..16u32).all(|b| {
+            off.checked_add(b)
+                .is_some_and(|byte| dead_regs.contains(byte))
+        }),
+        crate::pcode_opt::VecLoc::Unique(off) => (0..16u32).all(|b| {
+            off.checked_add(b)
+                .is_some_and(|byte| !live_unique.contains(byte))
+        }),
+    }
+}
+
+fn mark_vec_killed_inline(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &mut InlineByteSet,
+    live_unique: &mut InlineByteSet,
+) {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    dead_regs.insert(byte);
+                }
+            }
+        }
+        crate::pcode_opt::VecLoc::Unique(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    live_unique.remove(byte);
+                }
+            }
+        }
+    }
+}
+
+fn mark_vec_live_inline(
+    loc: crate::pcode_opt::VecLoc,
+    dead_regs: &mut InlineByteSet,
+    live_unique: &mut InlineByteSet,
+) {
+    match loc {
+        crate::pcode_opt::VecLoc::Reg(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
+                    dead_regs.remove(byte);
+                }
+            }
+        }
+        crate::pcode_opt::VecLoc::Unique(off) => {
+            for b in 0..16u32 {
+                if let Some(byte) = off.checked_add(b) {
                     live_unique.insert(byte);
                 }
             }

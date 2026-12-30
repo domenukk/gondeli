@@ -7,7 +7,7 @@
 //! `extern "C" fn(*mut JitContext) -> u32` (`x0` = `ctx`, return value in `w0`).
 //! Callee-saved registers `x19..=x22`, `x29` (`FP`), and `x30` (`LR`) are preserved in the
 //! prologue and restored in the epilogue and before every patchable direct-chain `B imm26`
-//! tail-jump (`cit::emit_patchable_aarch64_b`, `±128 MiB`).
+//! tail-jump (`cit::emit_patchable_aarch64_b`, `±128 MiB`) and inline IBTC `BR` tail-jump.
 //!
 //! Compiles on all non-Wasm host architectures (including `x86_64`) so CI can assemble,
 //! decode via `gndli-sleigh`, and execute via `gndli-emu` without needing native ARM64 silicon.
@@ -22,7 +22,7 @@ use gndli_lift::BasicBlock;
 #[cfg(not(target_arch = "aarch64"))]
 use gndli_sleigh::IsaInfo;
 #[cfg(target_arch = "aarch64")]
-use gndli_sleigh::{ContextState, DecodedInst, IsaInfo};
+use gndli_sleigh::{ContextState, IsaInfo};
 
 use crate::a64_asm::{
     A64_INSN_BYTES, A64Asm, Cond, Label, MAX_SIMM9, MIN_SIMM9, MemWidth, Reg64, fits_imm12,
@@ -37,9 +37,12 @@ use crate::pcode_opt::{
     OptOperand, OptOptions, UndoSlot, optimize_block_with_policy, width_mask,
 };
 use crate::tier1_a64_ext::{
-    DynExitCtx, emit_alu, emit_arm_branch_ind, emit_branch_ind, emit_div_rem, emit_load_ram,
-    emit_store_ram,
+    DynExitCtx, emit_alu, emit_arm_branch_ind, emit_branch_ind, emit_div_rem, emit_div128,
+    emit_load_ram, emit_load_ram_pair, emit_store_ram, emit_store_ram_pair, emit_store_ram_quad,
+    emit_store_ram_span, emit_zero_cache_line,
 };
+#[cfg(target_arch = "aarch64")]
+use crate::tier1_cache::{Tier1CompiledMeta, Tier1Scratch};
 
 /// Callee-saved host register holding `*mut JitContext`.
 pub(crate) const REG_CTX: Reg64 = Reg64::X19;
@@ -158,25 +161,26 @@ pub fn encode_bp_trampoline(hook_addr: u64) -> Result<Vec<u8>, JitError> {
         .map_err(|reason| JitError::Arena(reason.to_string()))
 }
 
-/// Finalizes all pending patchable AArch64 `B imm26` exit jumps inside a `cit` staging slice.
+/// Finalizes all pending patchable AArch64 `B imm26` exit jumps from borrowed code/exit slices.
 ///
 /// # Errors
 /// Returns [`JitError::Reloc`] if a placeholder lies outside `dst`, or [`JitError::Chain`] if
 /// `rx_ptr` is misaligned or a fallback offset exceeds the `±128 MiB` `B imm26` reach.
-pub fn finalize_tier1_relocs(
+pub(crate) fn finalize_tier1_relocs_slice(
     dst: &mut [u8],
     rx_ptr: *const u8,
-    artifact: &Tier1Artifact,
+    code: &[u8],
+    pending_exits: &[ChainExitPatch],
 ) -> Result<Vec<ResolvedChainExit>, JitError> {
-    if dst.len() < artifact.code.len() {
+    if dst.len() < code.len() {
         return Err(JitError::Reloc(
             "tier1 aarch64 staging buffer shorter than artifact code".to_string(),
         ));
     }
-    dst[..artifact.code.len()].copy_from_slice(&artifact.code);
+    dst[..code.len()].copy_from_slice(code);
     let rx_base = rx_ptr.addr();
-    let mut resolved = Vec::with_capacity(artifact.pending_exits.len());
-    for exit in &artifact.pending_exits {
+    let mut resolved = Vec::with_capacity(pending_exits.len());
+    for exit in pending_exits {
         let end = exit
             .placeholder_off
             .checked_add(PATCHABLE_AARCH64_B_BYTES)
@@ -203,6 +207,20 @@ pub fn finalize_tier1_relocs(
     Ok(resolved)
 }
 
+/// Finalizes all pending patchable AArch64 `B imm26` exit jumps inside a `cit` staging slice.
+///
+/// # Errors
+/// Returns [`JitError::Reloc`] if a placeholder lies outside `dst`, or [`JitError::Chain`] if
+/// `rx_ptr` is misaligned or a fallback offset exceeds the `±128 MiB` `B imm26` reach.
+// PUBLIC-SDK: Cross-host AArch64 Tier-1 relocation entrypoint for tests and external tools.
+pub fn finalize_tier1_relocs(
+    dst: &mut [u8],
+    rx_ptr: *const u8,
+    artifact: &Tier1Artifact,
+) -> Result<Vec<ResolvedChainExit>, JitError> {
+    finalize_tier1_relocs_slice(dst, rx_ptr, &artifact.code, &artifact.pending_exits)
+}
+
 /// Compiles a lifted [`BasicBlock`] to AArch64 Tier-1 baseline machine code.
 ///
 /// # Errors
@@ -215,7 +233,8 @@ pub fn compile_tier1_block_a64(
 ) -> Result<Tier1Artifact, JitError> {
     let entry_pc = block.insts.first().map_or(0, |i| i.decoded.addr.offset);
     let policy = LowerPolicy {
-        allow_wide_store: false,
+        allow_wide_store: true,
+        allow_tier2_ext: true,
         ..LowerPolicy::default()
     };
     let opt = optimize_block_with_policy(block, isa, OptOptions::default(), policy).ok_or(
@@ -233,31 +252,27 @@ pub fn compile_tier1_block_a64(
     compile_tier1_a64(opt)
 }
 
-/// Optimizes and compiles decoded guest instructions to AArch64 Tier-1 baseline machine code.
+/// Optimizes `scratch.insts` and compiles directly into `scratch` with zero `Vec<u8>` code copies.
 ///
-/// # Errors
-/// Returns [`JitError::UnsupportedBlock`] if no leading instruction can be lowered, or
-/// [`JitError::CompileFailed`] on an internal encoding error.
+/// Elides entry `REGS_LEN`/`UNIQUE_LEN` bounds checks because `JitEngine` statically sizes both
+/// buffers to at least `JitCodeCache::max_{regs,unique}_bytes()` before every invocation.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn compile_tier1_decoded_with_policy<T: AsRef<DecodedInst>>(
-    insts: &[T],
+pub(crate) fn compile_tier1_scratch_insts(
+    scratch: &mut Tier1Scratch,
     entry_ctx: ContextState,
     byte_len: u64,
     isa: &IsaInfo,
     policy: LowerPolicy,
-) -> Result<Tier1Artifact, JitError> {
-    let entry_pc = insts.first().map_or(0, |i| i.as_ref().addr.offset);
-    let a64_policy = LowerPolicy {
-        allow_wide_store: false,
-        ..policy
-    };
+    need_trap_sites: bool,
+) -> Result<Tier1CompiledMeta, JitError> {
+    let entry_pc = scratch.insts.first().map_or(0, |i| i.addr.offset);
     let opt = optimize_decoded_with_policy(
-        insts,
+        &scratch.insts,
         entry_ctx,
         byte_len,
         isa,
         OptOptions::default(),
-        a64_policy,
+        policy,
     )
     .ok_or(JitError::UnsupportedBlock {
         pc: entry_pc,
@@ -269,36 +284,102 @@ pub(crate) fn compile_tier1_decoded_with_policy<T: AsRef<DecodedInst>>(
             reason: "leading instruction requires tier0 fallback",
         });
     }
-    compile_tier1_a64(opt)
+    let mut sc = A64EmitScratch {
+        asm: &mut scratch.asm,
+        op_labels: &mut scratch.op_labels,
+        cold_direct: &mut scratch.cold_direct,
+        cold_bailouts: &mut scratch.cold_bailouts,
+        pending_exits: &mut scratch.pending_exits,
+        trap_sites: &mut scratch.trap_sites,
+    };
+    let hook_site = compile_tier1_a64_into(&opt, &mut sc, false, need_trap_sites)?;
+    Ok(Tier1CompiledMeta {
+        insn_count: opt.insts.len() as u16,
+        opt_op_count: opt.opt_op_count,
+        min_regs_bytes: opt.min_regs_bytes,
+        min_unique_bytes: opt.min_unique_bytes,
+        hook_site,
+    })
 }
 
-struct ColdDirectExit {
+pub(crate) struct ColdDirectExit {
     label: Label,
     target_pc: u64,
     ctx_w0: u32,
     retired: u32,
 }
 
-struct ColdBailoutExit {
+pub(crate) struct ColdBailoutExit {
     label: Label,
     inst_pc: u64,
     ctx_w0: u32,
     retired: u32,
 }
 
-struct EmitState<'a> {
+struct A64EmitScratch<'a> {
+    asm: &'a mut A64Asm,
+    op_labels: &'a mut Vec<Label>,
     cold_direct: &'a mut Vec<ColdDirectExit>,
     cold_bailouts: &'a mut Vec<ColdBailoutExit>,
+    pending_exits: &'a mut Vec<ChainExitPatch>,
+    trap_sites: &'a mut Vec<TrapSiteRecord>,
+}
+
+struct EmitState<'a> {
+    op_labels: &'a mut Vec<Label>,
+    cold_direct: &'a mut Vec<ColdDirectExit>,
+    cold_bailouts: &'a mut Vec<ColdBailoutExit>,
+    frame_bytes: i32,
     epilogue_lbl: Label,
     smc_exit_lbl: Label,
 }
 
-/// Compiles a pre-optimized [`OptBlock`] to AArch64 Tier-1 baseline machine code.
+/// Compiles a pre-optimized [`OptBlock`] to AArch64 Tier-1 baseline machine code (with entry
+/// bounds checks enabled for standalone callers).
 ///
 /// # Errors
 /// Returns [`JitError::InvalidBlock`] if any instruction exceeds [`MAX_UNDO_SLOTS`] or uses an
 /// unsupported scalar width, or [`JitError::CompileFailed`] if a branch fixup overflows range.
 pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
+    let cap = opt
+        .opt_op_count
+        .saturating_mul(EST_BYTES_PER_OP)
+        .saturating_add(EST_BASE_BYTES);
+    let mut asm = A64Asm::with_capacity(cap);
+    let mut op_labels = Vec::new();
+    let mut cold_direct = Vec::new();
+    let mut cold_bailouts = Vec::new();
+    let mut pending_exits = Vec::new();
+    let mut trap_sites = Vec::with_capacity(opt.insts.len());
+    let mut sc = A64EmitScratch {
+        asm: &mut asm,
+        op_labels: &mut op_labels,
+        cold_direct: &mut cold_direct,
+        cold_bailouts: &mut cold_bailouts,
+        pending_exits: &mut pending_exits,
+        trap_sites: &mut trap_sites,
+    };
+    let hook_site = compile_tier1_a64_into(&opt, &mut sc, true, true)?;
+    let code = asm.finish().map_err(|reason| JitError::CompileFailed {
+        tier: "tier1",
+        pc: opt.entry_pc,
+        detail: reason.to_string(),
+    })?;
+    Ok(Tier1Artifact {
+        code,
+        opt,
+        hook_site,
+        pending_exits,
+        trap_sites,
+    })
+}
+
+fn compile_tier1_a64_into(
+    opt: &OptBlock,
+    sc: &mut A64EmitScratch<'_>,
+    check_bounds: bool,
+    need_trap_sites: bool,
+) -> Result<PatchableHookSite, JitError> {
     let mut max_undo = 0usize;
     let mut block_has_store = false;
     for inst in &opt.insts {
@@ -327,16 +408,15 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
     let undo_aligned = ((undo_raw + STACK_ALIGN - 1) / STACK_ALIGN) * STACK_ALIGN;
     let frame_bytes = SAVED_PAIRS_BYTES + undo_aligned;
 
-    let cap = opt
-        .opt_op_count
-        .saturating_mul(EST_BYTES_PER_OP)
-        .saturating_add(EST_BASE_BYTES);
-    let mut asm = A64Asm::with_capacity(cap);
-    let mut pending_exits: Vec<ChainExitPatch> = Vec::new();
-    let mut trap_sites: Vec<TrapSiteRecord> = Vec::with_capacity(opt.insts.len());
+    sc.asm.reset();
+    sc.cold_direct.clear();
+    sc.cold_bailouts.clear();
+    sc.pending_exits.clear();
+    sc.trap_sites.clear();
+    let asm = &mut *sc.asm;
 
     let budget_exit_lbl = asm.new_label();
-    let bounds_bail_lbl = asm.new_label();
+    let bounds_bail_lbl = check_bounds.then(|| asm.new_label());
     let epilogue_lbl = asm.new_label();
     let smc_exit_lbl = asm.new_label();
 
@@ -359,26 +439,26 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
         asm.movz(REG_SMC, 0, 0);
     }
 
-    // Bounds check regs_len & unique_len at entry (guards chained tail-calls from smaller blocks).
-    if opt.min_regs_bytes > 0 {
-        asm.ldr_u(SCR_A, REG_CTX, ctx_off::REGS_LEN as u32, MemWidth::B8);
-        emit_cmp_u64(&mut asm, SCR_A, opt.min_regs_bytes as u64, SCR_B);
-        asm.b_cond(Cond::Cc, bounds_bail_lbl);
-    }
-    if opt.min_unique_bytes > 0 {
-        asm.ldr_u(SCR_A, REG_CTX, ctx_off::UNIQUE_LEN as u32, MemWidth::B8);
-        emit_cmp_u64(&mut asm, SCR_A, opt.min_unique_bytes as u64, SCR_B);
-        asm.b_cond(Cond::Cc, bounds_bail_lbl);
+    // Optional entry buffer-bounds check (elided when `JitEngine` pre-sizes `regs`/`unique`).
+    if let Some(bail_lbl) = bounds_bail_lbl {
+        if opt.min_regs_bytes > 0 {
+            asm.ldr_u(SCR_A, REG_CTX, ctx_off::REGS_LEN as u32, MemWidth::B8);
+            emit_cmp_u64(asm, SCR_A, opt.min_regs_bytes as u64, SCR_B);
+            asm.b_cond(Cond::Cc, bail_lbl);
+        }
+        if opt.min_unique_bytes > 0 {
+            asm.ldr_u(SCR_A, REG_CTX, ctx_off::UNIQUE_LEN as u32, MemWidth::B8);
+            emit_cmp_u64(asm, SCR_A, opt.min_unique_bytes as u64, SCR_B);
+            asm.b_cond(Cond::Cc, bail_lbl);
+        }
     }
 
     // Budget check before executing any instruction in this block.
     asm.ldr_u(SCR_A, REG_CTX, ctx_off::ICOUNT_BUDGET as u32, MemWidth::B8);
-    emit_cmp_u64(&mut asm, SCR_A, opt.insts.len() as u64, SCR_B);
+    emit_cmp_u64(asm, SCR_A, opt.insts.len() as u64, SCR_B);
     asm.b_cond(Cond::Cc, budget_exit_lbl);
 
     // Zero-overhead patchable breakpoint hook site (`NOP <-> BL bp_trampoline`).
-    // Because AArch64 reuses `x0` for arg 0 and return value, we communicate the hook status via
-    // `ctx.exit_reason` (cleared before `NOP`, populated by the hook trampoline when armed).
     asm.str_u(
         Reg64::Xzr,
         REG_CTX,
@@ -402,37 +482,34 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
     asm.cbz_w(Reg64::X0.as_w(), hook_ok);
     asm.mov_imm64(SCR_A, opt.entry_pc);
     asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
-    emit_store_ctx_u32(
-        &mut asm,
-        ctx_off::NEXT_CTX_W0 as u32,
-        opt.entry_ctx.words[0],
-    );
+    emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, opt.entry_ctx.words[0]);
     asm.b(epilogue_lbl);
     asm.bind(hook_ok);
 
-    let mut cold_direct: Vec<ColdDirectExit> = Vec::new();
-    let mut cold_bailouts: Vec<ColdBailoutExit> = Vec::new();
     let mut last_trap_end = 0u32;
-
     let mut emit_state = EmitState {
-        cold_direct: &mut cold_direct,
-        cold_bailouts: &mut cold_bailouts,
+        op_labels: sc.op_labels,
+        cold_direct: sc.cold_direct,
+        cold_bailouts: sc.cold_bailouts,
+        frame_bytes,
         epilogue_lbl,
         smc_exit_lbl,
     };
 
     for inst in &opt.insts {
-        emit_inst(&mut asm, inst, &opt, &mut emit_state)?;
-        let cur_end = asm.offset() as u32;
-        if cur_end > last_trap_end {
-            trap_sites.push(TrapSiteRecord {
-                native_end_off: cur_end,
-                guest_pc: inst.pc,
-                pcode_sub_idx: 0,
-                insns_retired_in_passage: inst.insn_index,
-                live_reg_flush_id: 0,
-            });
-            last_trap_end = cur_end;
+        emit_inst(asm, inst, opt, &mut emit_state)?;
+        if need_trap_sites {
+            let cur_end = asm.offset() as u32;
+            if cur_end > last_trap_end {
+                sc.trap_sites.push(TrapSiteRecord {
+                    native_end_off: cur_end,
+                    guest_pc: inst.pc,
+                    pcode_sub_idx: 0,
+                    insns_retired_in_passage: inst.insn_index,
+                    live_reg_flush_id: 0,
+                });
+                last_trap_end = cur_end;
+            }
         }
     }
 
@@ -442,7 +519,7 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
     {
         let ft_lbl = asm.new_label();
         asm.b(ft_lbl);
-        cold_direct.push(ColdDirectExit {
+        sc.cold_direct.push(ColdDirectExit {
             label: ft_lbl,
             target_pc: opt.fallthrough_pc,
             ctx_w0: opt.fallthrough_ctx_w0,
@@ -451,12 +528,12 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
     }
 
     // --- Cold direct-chainable exit stubs ---
-    for exit in cold_direct {
+    for exit in sc.cold_direct.iter() {
         asm.bind(exit.label);
-        emit_commit_counts(&mut asm, exit.retired);
+        emit_commit_counts(asm, exit.retired);
         asm.mov_imm64(SCR_A, exit.target_pc);
         asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
-        emit_store_ctx_u32(&mut asm, ctx_off::NEXT_CTX_W0 as u32, exit.ctx_w0);
+        emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, exit.ctx_w0);
         if block_has_store {
             asm.cbnz_w(REG_SMC.as_w(), smc_exit_lbl);
         }
@@ -466,7 +543,7 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
 
         // Restore uniform AAPCS64 frame with `x0 = ctx` and execute patchable `B imm26` tail-jump.
         asm.mov(Reg64::X0, REG_CTX);
-        emit_restore_frame(&mut asm, frame_bytes);
+        emit_restore_frame(asm, frame_bytes);
         let placeholder_off = asm.nop();
         let fallback_off = asm.offset();
         asm.str_u(
@@ -477,7 +554,7 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
         );
         asm.movz_w(Reg64::X0.as_w(), JitExitReason::NextBlock as u16, 0);
         asm.ret();
-        pending_exits.push(ChainExitPatch {
+        sc.pending_exits.push(ChainExitPatch {
             target_pc: exit.target_pc,
             target_ctx_w0_xor: exit.ctx_w0 ^ opt.entry_ctx.words[0],
             placeholder_off,
@@ -485,66 +562,56 @@ pub fn compile_tier1_a64(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
         });
 
         asm.bind(chain_budget_zero);
-        emit_exit_reason_and_branch(&mut asm, JitExitReason::BudgetExhausted, epilogue_lbl);
+        emit_exit_reason_and_branch(asm, JitExitReason::BudgetExhausted, epilogue_lbl);
     }
 
     // --- Cold bailout stubs ---
-    for bail in cold_bailouts {
+    for bail in sc.cold_bailouts.iter() {
         asm.bind(bail.label);
-        emit_commit_counts(&mut asm, bail.retired);
+        emit_commit_counts(asm, bail.retired);
         asm.mov_imm64(SCR_A, bail.inst_pc);
         asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
-        emit_store_ctx_u32(&mut asm, ctx_off::NEXT_CTX_W0 as u32, bail.ctx_w0);
-        emit_exit_reason_and_branch(&mut asm, JitExitReason::BailoutToInterp, epilogue_lbl);
+        emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, bail.ctx_w0);
+        emit_exit_reason_and_branch(asm, JitExitReason::BailoutToInterp, epilogue_lbl);
     }
 
     // --- Shared budget-exhausted exit ---
     asm.bind(budget_exit_lbl);
     asm.mov_imm64(SCR_A, opt.entry_pc);
     asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
-    emit_store_ctx_u32(
-        &mut asm,
-        ctx_off::NEXT_CTX_W0 as u32,
-        opt.entry_ctx.words[0],
-    );
-    emit_exit_reason_and_branch(&mut asm, JitExitReason::BudgetExhausted, epilogue_lbl);
+    emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, opt.entry_ctx.words[0]);
+    emit_exit_reason_and_branch(asm, JitExitReason::BudgetExhausted, epilogue_lbl);
 
-    // --- Shared buffer-bounds bailout ---
-    asm.bind(bounds_bail_lbl);
-    asm.mov_imm64(SCR_A, opt.entry_pc);
-    asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
-    emit_store_ctx_u32(
-        &mut asm,
-        ctx_off::NEXT_CTX_W0 as u32,
-        opt.entry_ctx.words[0],
-    );
-    emit_exit_reason_and_branch(&mut asm, JitExitReason::BailoutToInterp, epilogue_lbl);
+    // --- Optional buffer-bounds bailout ---
+    if let Some(bail_lbl) = bounds_bail_lbl {
+        asm.bind(bail_lbl);
+        asm.mov_imm64(SCR_A, opt.entry_pc);
+        asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
+        emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, opt.entry_ctx.words[0]);
+        emit_exit_reason_and_branch(asm, JitExitReason::BailoutToInterp, epilogue_lbl);
+    }
 
     // --- Shared SMC exit (next_pc, next_ctx_w0, and counts already committed) ---
     asm.bind(smc_exit_lbl);
-    emit_exit_reason_and_branch(&mut asm, JitExitReason::Smc, epilogue_lbl);
+    emit_exit_reason_and_branch(asm, JitExitReason::Smc, epilogue_lbl);
 
     // --- Common epilogue (returns `w0`) ---
     asm.bind(epilogue_lbl);
-    emit_restore_frame(&mut asm, frame_bytes);
+    emit_restore_frame(asm, frame_bytes);
     asm.ret();
 
-    let code = asm.finish().map_err(|reason| JitError::CompileFailed {
-        tier: "tier1",
-        pc: opt.entry_pc,
-        detail: reason.to_string(),
-    })?;
+    let _code = asm
+        .finish_in_place()
+        .map_err(|reason| JitError::CompileFailed {
+            tier: "tier1",
+            pc: opt.entry_pc,
+            detail: reason.to_string(),
+        })?;
 
-    Ok(Tier1Artifact {
-        code,
-        opt,
-        hook_site,
-        pending_exits,
-        trap_sites,
-    })
+    Ok(hook_site)
 }
 
-fn emit_restore_frame(asm: &mut A64Asm, frame_bytes: i32) {
+pub(crate) fn emit_restore_frame(asm: &mut A64Asm, frame_bytes: i32) {
     asm.ldp(REG_UNIQUE, REG_SMC, Reg64::Sp, PAIR_OFF_X21_X22);
     asm.ldp(REG_CTX, REG_REGS, Reg64::Sp, PAIR_OFF_X19_X20);
     asm.ldp_post(Reg64::X29, Reg64::X30, Reg64::Sp, frame_bytes);
@@ -595,14 +662,34 @@ fn emit_inst(
         asm.str_u(SCR_A, Reg64::Sp, stack_off, MemWidth::B8);
     }
 
-    let op_labels: Vec<Label> = (0..=ops.len()).map(|_| asm.new_label()).collect();
+    let has_intra_branch = ops.iter().any(|op| {
+        matches!(
+            op,
+            OptOp::Branch {
+                target: BranchTarget::IntraOp(_)
+            } | OptOp::CBranch {
+                target: BranchTarget::IntraOp(_),
+                ..
+            }
+        )
+    });
+    if has_intra_branch {
+        state.op_labels.clear();
+        state.op_labels.reserve(ops.len() + 1);
+        for _ in 0..=ops.len() {
+            state.op_labels.push(asm.new_label());
+        }
+    }
+
     let fault_rollback_lbl = asm.new_label();
     let bail_rollback_lbl = asm.new_label();
     let mut used_fault_rollback = false;
     let mut used_bail_rollback = false;
 
     for (op_idx, &op) in ops.iter().enumerate() {
-        asm.bind(op_labels[op_idx]);
+        if has_intra_branch {
+            asm.bind(state.op_labels[op_idx]);
+        }
         match op {
             OptOp::Alu {
                 op: opcode,
@@ -652,6 +739,68 @@ fn emit_inst(
                 used_fault_rollback = true;
                 emit_store_ram(asm, addr, val, fault_rollback_lbl, inst.pc)?;
             }
+            OptOp::LoadRamPair {
+                addr,
+                dst_lo,
+                dst_hi,
+            } => {
+                used_fault_rollback = true;
+                emit_load_ram_pair(asm, (dst_lo, dst_hi), addr, fault_rollback_lbl, inst.pc)?;
+            }
+            OptOp::StoreRamPair { addr, lo, hi } => {
+                used_fault_rollback = true;
+                emit_store_ram_pair(asm, addr, (lo, hi), fault_rollback_lbl, inst.pc)?;
+            }
+            OptOp::StoreRamQuad { addr, words } => {
+                used_fault_rollback = true;
+                emit_store_ram_quad(asm, addr, words, fault_rollback_lbl, inst.pc)?;
+            }
+            OptOp::StoreRamSpan {
+                addr,
+                src_unique,
+                byte_len,
+            } => {
+                used_fault_rollback = true;
+                emit_store_ram_span(asm, addr, src_unique, byte_len, fault_rollback_lbl, inst.pc)?;
+            }
+            OptOp::ZeroCacheLine { addr } => {
+                used_fault_rollback = true;
+                emit_zero_cache_line(asm, addr, fault_rollback_lbl, inst.pc)?;
+            }
+            OptOp::UDiv128 {
+                dst_q,
+                dst_r,
+                lo,
+                hi,
+                div,
+            } => {
+                used_fault_rollback = true;
+                emit_div128(
+                    asm,
+                    false,
+                    (dst_q, dst_r),
+                    (lo, hi, div),
+                    fault_rollback_lbl,
+                    inst.pc,
+                )?;
+            }
+            OptOp::SDiv128 {
+                dst_q,
+                dst_r,
+                lo,
+                hi,
+                div,
+            } => {
+                used_fault_rollback = true;
+                emit_div128(
+                    asm,
+                    true,
+                    (dst_q, dst_r),
+                    (lo, hi, div),
+                    fault_rollback_lbl,
+                    inst.pc,
+                )?;
+            }
             OptOp::LoadSpace { dst, space, addr } => {
                 used_fault_rollback = true;
                 let dst_w = require_width(dst.size(), inst.pc)?;
@@ -688,10 +837,14 @@ fn emit_inst(
             }
             OptOp::Branch { target } => match target {
                 BranchTarget::IntraOp(t) => {
-                    let target_lbl = *op_labels.get(t).ok_or_else(|| JitError::InvalidBlock {
-                        pc: inst.pc,
-                        detail: format!("intra-op branch index {t} out of bounds"),
-                    })?;
+                    let target_lbl =
+                        *state
+                            .op_labels
+                            .get(t)
+                            .ok_or_else(|| JitError::InvalidBlock {
+                                pc: inst.pc,
+                                detail: format!("intra-op branch index {t} out of bounds"),
+                            })?;
                     asm.b(target_lbl);
                 }
                 BranchTarget::ExternalPc(pc) => {
@@ -710,10 +863,13 @@ fn emit_inst(
                 match target {
                     BranchTarget::IntraOp(t) => {
                         let target_lbl =
-                            *op_labels.get(t).ok_or_else(|| JitError::InvalidBlock {
-                                pc: inst.pc,
-                                detail: format!("intra-op cbranch index {t} out of bounds"),
-                            })?;
+                            *state
+                                .op_labels
+                                .get(t)
+                                .ok_or_else(|| JitError::InvalidBlock {
+                                    pc: inst.pc,
+                                    detail: format!("intra-op cbranch index {t} out of bounds"),
+                                })?;
                         asm.cbnz(SCR_A, target_lbl);
                     }
                     BranchTarget::ExternalPc(pc) => {
@@ -734,9 +890,9 @@ fn emit_inst(
                     target,
                     DynExitCtx {
                         addr_mask: opt.addr_mask,
-                        entry_ctx_w0: opt.entry_ctx.words[0],
                         next_ctx_w0: inst.next_ctx_w0,
                         retired_after,
+                        frame_bytes: state.frame_bytes,
                         smc_exit_lbl: state.smc_exit_lbl,
                         epilogue_lbl: state.epilogue_lbl,
                         check_smc: *has_store,
@@ -756,9 +912,9 @@ fn emit_inst(
                     tmode_bit,
                     DynExitCtx {
                         addr_mask: opt.addr_mask,
-                        entry_ctx_w0: opt.entry_ctx.words[0],
                         next_ctx_w0: inst.next_ctx_w0,
                         retired_after,
+                        frame_bytes: state.frame_bytes,
                         smc_exit_lbl: state.smc_exit_lbl,
                         epilogue_lbl: state.epilogue_lbl,
                         check_smc: *has_store,
@@ -766,21 +922,16 @@ fn emit_inst(
                     inst.pc,
                 )?;
             }
-            OptOp::LoadRamPair { .. }
-            | OptOp::StoreRamPair { .. }
-            | OptOp::StoreRamQuad { .. }
-            | OptOp::StoreRamSpan { .. }
-            | OptOp::ZeroCacheLine { .. }
-            | OptOp::UDiv128 { .. }
-            | OptOp::SDiv128 { .. }
-            | OptOp::Float { .. } => {
+            OptOp::Float { .. } | OptOp::FloatExt { .. } | OptOp::VecFloat { .. } => {
                 used_bail_rollback = true;
                 asm.b(bail_rollback_lbl);
             }
         }
     }
 
-    asm.bind(op_labels[ops.len()]);
+    if has_intra_branch {
+        asm.bind(state.op_labels[ops.len()]);
+    }
 
     if *has_store {
         let no_smc = asm.new_label();

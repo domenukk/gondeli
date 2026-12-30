@@ -350,6 +350,29 @@ fn visit_op_regs(op: OptOp, record: &mut impl FnMut(u32, u8, bool)) {
                 record(offset, size, true);
             }
         }
+        OptOp::FloatExt { dst, a, b, c, .. } => {
+            for op in [Some(a), b, c].into_iter().flatten() {
+                if let OptOperand::Reg { offset, size } = op {
+                    record(offset, size, false);
+                }
+            }
+            if let OptDest::Reg { offset, size } = dst {
+                record(offset, size, true);
+            }
+        }
+        OptOp::VecFloat {
+            kind, dst, a, b, c, ..
+        } => {
+            if let crate::pcode_opt::VecLoc::Reg(off) = dst {
+                record(off, 16, true);
+            }
+            let a_opt = (kind != crate::pcode_opt::VecFloatKind::Zero).then_some(a);
+            for loc in [a_opt, b, c].into_iter().flatten() {
+                if let crate::pcode_opt::VecLoc::Reg(off) = loc {
+                    record(off, 16, false);
+                }
+            }
+        }
         OptOp::CBranch { cond, .. } => {
             if let OptOperand::Reg { offset, size } = cond {
                 record(offset, size, false);
@@ -545,6 +568,10 @@ pub(crate) struct LowerEnv {
     pub(crate) pin_shift: u8,
     /// Sorted list of statically-written pinned buckets flushed on external exits.
     pub(crate) pinned_written: Vec<(u32, Variable)>,
+    pub(crate) vec_pinned: FastMap<u32, Variable>,
+    pub(crate) vec_pinned_written: Vec<(u32, Variable)>,
+    pub(crate) vec_uniques: FastMap<u32, Value>,
+    pub(crate) fp_caps: crate::tier2_fp_ext::HostFpCaps,
     pub(crate) reg_cache: RegCache,
     pub(crate) ssa_uniques: FastSet<(u32, u8)>,
     pub(crate) unique_vars: FastMap<(u32, u8), Variable>,
@@ -587,9 +614,9 @@ impl LowerEnv {
             sh.flush_all_ignoring_deferred(b, self.ctx_ptr);
         }
     }
-    /// Flushes all statically-written pinned 8-byte register buckets back to `regs_ptr`.
+    /// Flushes all statically-written pinned scalar and vector register buckets back to `regs_ptr`.
     pub(crate) fn flush_pinned(&self, b: &mut FunctionBuilder<'_>) {
-        if self.pinned_written.is_empty() {
+        if self.pinned_written.is_empty() && self.vec_pinned_written.is_empty() {
             return;
         }
         let regs_ptr = self.load_regs_ptr(b);
@@ -605,6 +632,10 @@ impl LowerEnv {
                 val,
                 pin_bytes,
             );
+        }
+        for &(off, var) in &self.vec_pinned_written {
+            let val = b.use_var(var);
+            let _st = b.ins().store(self.flags.regs, val, regs_ptr, off as i32);
         }
     }
 

@@ -423,15 +423,19 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
                 addr: wp_addr,
                 is_write: false,
             }) if in_page
-                && !host.mmu.paging_enabled()
                 && wp_addr.space == host.default_space
-                && wp_addr.offset == addr
+                && (if host.mmu.paging_enabled() {
+                    (wp_addr.offset & 0xFFF) == page_off
+                } else {
+                    wp_addr.offset == addr
+                })
                 && host.mmio.is_some() =>
             {
+                let mmio_pa = wp_addr.offset;
                 let mmio_val = host
                     .mmio
                     .as_deref_mut()
-                    .and_then(|hook| hook.try_read(addr, size));
+                    .and_then(|hook| hook.try_read(mmio_pa, size));
                 if let Some(val) = mmio_val {
                     val
                 } else {
@@ -535,15 +539,19 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
                 addr: wp_addr,
                 is_write: true,
             }) if in_page
-                && !host.mmu.paging_enabled()
                 && wp_addr.space == host.default_space
-                && wp_addr.offset == addr
+                && (if host.mmu.paging_enabled() {
+                    (wp_addr.offset & 0xFFF) == (addr & 0xFFF)
+                } else {
+                    wp_addr.offset == addr
+                })
                 && host.mmio.is_some() =>
             {
+                let mmio_pa = wp_addr.offset;
                 let handled = host.with_shared_released(|h| {
                     h.mmio
                         .as_deref_mut()
-                        .is_some_and(|hook| hook.try_write(addr, value, size))
+                        .is_some_and(|hook| hook.try_write(mmio_pa, value, size))
                 });
                 if handled {
                     STORE_STATUS_OK

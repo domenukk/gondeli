@@ -21,14 +21,18 @@ pub(crate) enum Reg {
     Rax = 0,
     Rcx = 1,
     Rdx = 2,
+    Rbx = 3,
     Rsp = 4,
     Rsi = 6,
     Rdi = 7,
     R8 = 8,
     R9 = 9,
+    R10 = 10,
+    R11 = 11,
     R12 = 12,
     R13 = 13,
     R14 = 14,
+    R15 = 15,
 }
 
 impl Reg {
@@ -82,9 +86,40 @@ impl X64Asm {
         }
     }
 
+    /// Clears the code buffer, labels, and fixups while retaining allocated capacities for reuse.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.buf.clear();
+        self.labels.clear();
+        self.fixups.clear();
+    }
+
+    /// Resolves all recorded `rel32` label fixups in place and returns a slice of the encoded bytes.
+    pub(crate) fn finish_in_place(&mut self) -> Result<&[u8], &'static str> {
+        for &fixup in &self.fixups {
+            let Some(target) = self.labels[fixup.label.0] else {
+                return Err("unbound x86_64 label");
+            };
+            let next_ip = fixup.disp_off + 4;
+            let delta = (target as i128) - (next_ip as i128);
+            let disp = match i32::try_from(delta) {
+                Ok(v) => v,
+                Err(_err) => return Err("x86_64 rel32 branch out of range"),
+            };
+            self.buf[fixup.disp_off..fixup.disp_off + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+        self.fixups.clear();
+        Ok(&self.buf)
+    }
+
     #[inline]
     pub(crate) fn offset(&self) -> usize {
         self.buf.len()
+    }
+
+    #[inline]
+    pub(crate) fn code(&self) -> &[u8] {
+        &self.buf
     }
 
     #[inline]
@@ -104,18 +139,7 @@ impl X64Asm {
 
     /// Resolves all recorded `rel32` label fixups and returns the encoded byte buffer.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, &'static str> {
-        for fixup in self.fixups {
-            let Some(target) = self.labels[fixup.label.0] else {
-                return Err("unbound x86_64 label");
-            };
-            let next_ip = fixup.disp_off + 4;
-            let delta = (target as i128) - (next_ip as i128);
-            let disp = match i32::try_from(delta) {
-                Ok(v) => v,
-                Err(_err) => return Err("x86_64 rel32 branch out of range"),
-            };
-            self.buf[fixup.disp_off..fixup.disp_off + 4].copy_from_slice(&disp.to_le_bytes());
-        }
+        let _slice = self.finish_in_place()?;
         Ok(self.buf)
     }
 
@@ -634,6 +658,13 @@ impl X64Asm {
     /// `cqo` (sign-extend `rax` into `rdx:rax`).
     pub(crate) fn cqo(&mut self) {
         self.emit_bytes(&[0x48, 0x99]);
+    }
+
+    /// `mul r64` (unsigned multiply `rdx:rax = rax * src`).
+    pub(crate) fn mul_r(&mut self, src: Reg) {
+        self.rex(true, 0, src.raw(), false);
+        self.emit_u8(0xF7);
+        self.modrm_rr(4, src);
     }
 
     /// `div r64` (unsigned divide `rdx:rax` by `src`).

@@ -45,6 +45,8 @@ mod superblock;
 pub mod tier1_a64;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod tier1_a64_ext;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod tier1_cache;
 #[cfg(all(
     feature = "cit-runtime",
     target_arch = "x86_64",
@@ -64,6 +66,8 @@ pub(crate) mod tier2_cranelift;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_emit;
 mod tier2_float;
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+mod tier2_fp_ext;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod tier2_ibtc;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -86,6 +90,8 @@ mod tier2_shadow;
 mod tier2_shadow_mem;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_shadow_plan;
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+mod tier2_simd_fp;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_stubs;
 pub mod tiering;

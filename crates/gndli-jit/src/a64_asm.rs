@@ -102,6 +102,11 @@ const OP_ORR_REG_64: u32 = 0xAA00_0000;
 const OP_ORN_REG_64: u32 = 0xAA20_0000;
 const OP_EOR_REG_64: u32 = 0xCA00_0000;
 const OP_ANDS_REG_64: u32 = 0xEA00_0000;
+const OP_AND_IMM_64: u32 = 0x9200_0000;
+const OP_ORR_IMM_64: u32 = 0xB200_0000;
+const OP_EOR_IMM_64: u32 = 0xD200_0000;
+const OP_ANDS_IMM_64: u32 = 0xF200_0000;
+const SHIFT_LOG_N: u32 = 22;
 
 const OP_LSLV_64: u32 = 0x9AC0_2000;
 const OP_LSRV_64: u32 = 0x9AC0_2400;
@@ -434,32 +439,20 @@ impl A64Asm {
         }
     }
 
-    /// Returns the current byte offset into the instruction buffer (always a multiple of 4).
+    /// Clears the buffer, labels, and fixups while keeping allocated capacities for reuse.
     #[inline]
-    #[must_use]
-    pub fn offset(&self) -> usize {
-        self.buf.len()
+    pub(crate) fn reset(&mut self) {
+        self.buf.clear();
+        self.labels.clear();
+        self.fixups.clear();
     }
 
-    /// Allocates a new unbound branch target [`Label`].
-    pub fn new_label(&mut self) -> Label {
-        let id = self.labels.len();
-        self.labels.push(None);
-        Label(id)
-    }
-
-    /// Binds `label` to the current instruction offset.
-    pub fn bind(&mut self, label: Label) {
-        assert!(self.labels[label.0].is_none(), "aarch64 label bound twice");
-        self.labels[label.0] = Some(self.buf.len());
-    }
-
-    /// Resolves every recorded branch fixup and returns the assembled little-endian bytes.
+    /// Resolves every recorded branch fixup in place and returns a slice of the assembled bytes.
     ///
     /// # Errors
     /// Returns a static diagnostic string if any label is unbound, misaligned, or out of range.
-    pub fn finish(mut self) -> Result<Vec<u8>, &'static str> {
-        for fixup in self.fixups {
+    pub(crate) fn finish_in_place(&mut self) -> Result<&[u8], &'static str> {
+        for &fixup in &self.fixups {
             let Some(target) = self.labels[fixup.label.0] else {
                 return Err("unbound aarch64 label");
             };
@@ -493,6 +486,44 @@ impl A64Asm {
             };
             self.buf[fixup.insn_off..end].copy_from_slice(&patched.to_le_bytes());
         }
+        self.fixups.clear();
+        Ok(&self.buf)
+    }
+
+    /// Returns the current byte offset into the instruction buffer (always a multiple of 4).
+    #[inline]
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns the assembled machine-code byte slice after [`Self::finish_in_place`].
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn code(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Allocates a new unbound branch target [`Label`].
+    pub fn new_label(&mut self) -> Label {
+        let id = self.labels.len();
+        self.labels.push(None);
+        Label(id)
+    }
+
+    /// Binds `label` to the current instruction offset.
+    pub fn bind(&mut self, label: Label) {
+        assert!(self.labels[label.0].is_none(), "aarch64 label bound twice");
+        self.labels[label.0] = Some(self.buf.len());
+    }
+
+    /// Resolves every recorded branch fixup and returns the assembled little-endian bytes.
+    ///
+    /// # Errors
+    /// Returns a static diagnostic string if any label is unbound, misaligned, or out of range.
+    pub fn finish(mut self) -> Result<Vec<u8>, &'static str> {
+        let _slice = self.finish_in_place()?;
         Ok(self.buf)
     }
 
@@ -763,6 +794,49 @@ impl A64Asm {
     pub fn tst(&mut self, rn: Reg64, rm: Reg64) {
         self.emit_rrr(OP_ANDS_REG_64, REG_CODE_31, rn.gp_code(), rm.gp_code());
     }
+    #[inline]
+    fn emit_logical_imm(&mut self, base: u32, rd_code: u32, rn: Reg64, enc: (u8, u8, u8)) {
+        let (n, immr, imms) = enc;
+        self.emit(
+            base | (u32::from(n) << SHIFT_LOG_N)
+                | (u32::from(immr) << SHIFT_IMMR)
+                | (u32::from(imms) << SHIFT_IMMS)
+                | (rn.gp_code() << SHIFT_RN)
+                | rd_code,
+        );
+    }
+    /// Emits `AND Xd|SP, Xn, #imm` when `imm` is a valid 64-bit AArch64 bitmask immediate.
+    pub fn try_and_imm(&mut self, rd: Reg64, rn: Reg64, imm: u64) -> bool {
+        let Some(enc) = encode_logical_imm64(imm) else {
+            return false;
+        };
+        self.emit_logical_imm(OP_AND_IMM_64, rd.sp_code(), rn, enc);
+        true
+    }
+    /// Emits `ORR Xd|SP, Xn, #imm` when `imm` is a valid 64-bit AArch64 bitmask immediate.
+    pub fn try_orr_imm(&mut self, rd: Reg64, rn: Reg64, imm: u64) -> bool {
+        let Some(enc) = encode_logical_imm64(imm) else {
+            return false;
+        };
+        self.emit_logical_imm(OP_ORR_IMM_64, rd.sp_code(), rn, enc);
+        true
+    }
+    /// Emits `EOR Xd|SP, Xn, #imm` when `imm` is a valid 64-bit AArch64 bitmask immediate.
+    pub fn try_eor_imm(&mut self, rd: Reg64, rn: Reg64, imm: u64) -> bool {
+        let Some(enc) = encode_logical_imm64(imm) else {
+            return false;
+        };
+        self.emit_logical_imm(OP_EOR_IMM_64, rd.sp_code(), rn, enc);
+        true
+    }
+    /// Emits `TST Xn, #imm` (`ANDS XZR, Xn, #imm`) when `imm` is a valid 64-bit bitmask immediate.
+    pub fn try_tst_imm(&mut self, rn: Reg64, imm: u64) -> bool {
+        let Some(enc) = encode_logical_imm64(imm) else {
+            return false;
+        };
+        self.emit_logical_imm(OP_ANDS_IMM_64, REG_CODE_31, rn, enc);
+        true
+    }
 
     // --- Shifts, bitfield, multiply, divide & conditional select ---
 
@@ -995,4 +1069,55 @@ pub const fn fits_uoff(byte_off: u32, width: MemWidth) -> bool {
 #[must_use]
 pub const fn fits_imm12(val: u64) -> bool {
     val <= MASK_IMM12 as u64
+}
+
+/// Encodes `val` as a 64-bit ARMv8-A bitmask immediate `(N, immr, imms)` if representable.
+#[must_use]
+pub const fn encode_logical_imm64(val: u64) -> Option<(u8, u8, u8)> {
+    if val == 0 || val == u64::MAX {
+        return None;
+    }
+    let mut size: u32 = 64;
+    while size > 2 {
+        let half = size / 2;
+        if val == val.rotate_right(half) {
+            size = half;
+        } else {
+            break;
+        }
+    }
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
+    let elem = val & mask;
+    let ones = elem.count_ones();
+    if ones == 0 || ones >= size {
+        return None;
+    }
+    let immr = if (elem & 1) == 0 {
+        let tz = elem.trailing_zeros();
+        let expected = (1u64 << ones) - 1;
+        if (elem >> tz) != expected {
+            return None;
+        }
+        (size - tz) as u8
+    } else {
+        let inv = (!elem) & mask;
+        let tz0 = inv.trailing_zeros();
+        let zeros = size - ones;
+        let expected = (1u64 << zeros) - 1;
+        if (inv >> tz0) != expected {
+            return None;
+        }
+        (ones - tz0) as u8
+    };
+    let (n, imms) = if size == 64 {
+        (1u8, (ones - 1) as u8)
+    } else {
+        let prefix = ((!(size * 2 - 1)) & 0x3F) as u8;
+        (0u8, prefix | ((ones - 1) as u8))
+    };
+    Some((n, immr, imms))
 }

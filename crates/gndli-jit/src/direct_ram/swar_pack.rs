@@ -464,6 +464,17 @@ pub(crate) fn forward_unique_subslices(
                     chk_r(r);
                 }
             }
+            OptOp::FloatExt { dst, a, b, c, .. } => {
+                chk_d(dst);
+                chk_r(a);
+                if let Some(bv) = b {
+                    chk_r(bv);
+                }
+                if let Some(cv) = c {
+                    chk_r(cv);
+                }
+            }
+            OptOp::VecFloat { .. } => {}
             OptOp::SubPiece { dst, src, .. } => {
                 chk_d(dst);
                 chk_r(src);
@@ -615,6 +626,16 @@ pub(crate) fn forward_unique_subslices(
                         rewrite_in(r, &active, &mut prefix, uniq_end);
                     }
                 }
+                OptOp::FloatExt { a, b, c, .. } => {
+                    rewrite_in(a, &active, &mut prefix, uniq_end);
+                    if let Some(bv) = b.as_mut() {
+                        rewrite_in(bv, &active, &mut prefix, uniq_end);
+                    }
+                    if let Some(cv) = c.as_mut() {
+                        rewrite_in(cv, &active, &mut prefix, uniq_end);
+                    }
+                }
+                OptOp::VecFloat { .. } => {}
                 OptOp::SubPiece { src, .. } => rewrite_in(src, &active, &mut prefix, uniq_end),
                 OptOp::LoadRam { addr, .. }
                 | OptOp::LoadSpace { addr, .. }
@@ -665,7 +686,27 @@ pub(crate) fn forward_unique_subslices(
             | OptOp::LoadSpace { dst, .. }
             | OptOp::DivRem { dst, .. }
             | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. } => record_write(&mut active, dst),
+            | OptOp::Float { dst, .. }
+            | OptOp::FloatExt { dst, .. } => record_write(&mut active, dst),
+            OptOp::VecFloat {
+                dst: crate::pcode_opt::VecLoc::Unique(off),
+                ..
+            } => {
+                record_write(
+                    &mut active,
+                    OptDest::Unique {
+                        offset: off,
+                        size: 8,
+                    },
+                );
+                record_write(
+                    &mut active,
+                    OptDest::Unique {
+                        offset: off + 8,
+                        size: 8,
+                    },
+                );
+            }
             OptOp::LoadRamPair { dst_lo, dst_hi, .. } => {
                 record_write(&mut active, dst_lo);
                 record_write(&mut active, dst_hi);

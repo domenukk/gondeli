@@ -327,6 +327,8 @@ fn compile_traced_unit(
             allow_wide_store: emit_opts.enable_tlb,
             allow_tier2_ext: true,
             allow_float: fp_allowed,
+            allow_fp_ext: false,
+            allow_fma: false,
             strict_fp,
         }
     } else {

@@ -41,6 +41,8 @@ use crate::l1::{
 };
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::runtime::JitCodeCache;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+use crate::tier1_cache::Tier1Scratch;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use crate::tier2_cranelift::CraneliftCompiler;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -122,6 +124,8 @@ pub struct JitEngine {
     cached_space_wordsizes: SpaceWordsizes,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     cached_isa: Option<([u8; 32], IsaInfo)>,
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    t1_scratch: Tier1Scratch,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     cranelift: Option<CraneliftCompiler>,
     #[cfg(feature = "cit-runtime")]
@@ -217,6 +221,8 @@ impl JitEngine {
             cached_space_wordsizes: SpaceWordsizes::default(),
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             cached_isa: None,
+            #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+            t1_scratch: Tier1Scratch::default(),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             cranelift,
             #[cfg(feature = "cit-runtime")]
@@ -378,6 +384,7 @@ impl JitEngine {
         let mmu_id = emu.mmu().instance_id();
         if self.last_mmu_id != Some(mmu_id) || self.pending_epoch_wrap_flush {
             self.reset_for_new_mmu(emu, mmu_id)?;
+            self.t1_scratch.a64_excl_exits.clear();
         } else if emu.mmu().has_shared_ram() || self.last_shared_epochs.is_some() {
             self.sync_shared_ram_epochs(emu)?;
         }
@@ -717,7 +724,9 @@ impl JitEngine {
                     callother_epoch: self.callother_epoch,
                     spec_digest,
                 };
-                let use_t1_ibtc = t1_avail && self.config.enable_t1 && cfg!(target_arch = "x86_64");
+                let use_t1_ibtc = t1_avail
+                    && self.config.enable_t1
+                    && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
                 let is_arm_it = matches!(
                     emu.isa_info().arch,
                     gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb
@@ -745,7 +754,10 @@ impl JitEngine {
                     let can_cache_pc = !cache.has_breakpoint(pc_addr.offset);
                     let t1_ptr = if use_t1_ibtc {
                         self.t1_ibtc.sync_domain(domain);
-                        if can_cache_pc {
+                        if can_cache_pc
+                            && (tier == ExecTier::Tier1
+                                || crate::runtime_inv::ALLOW_MIXED_TIER_CHAIN)
+                        {
                             self.t1_ibtc.insert(pc_addr.offset, entry_addr);
                         }
                         self.t1_ibtc.as_ptr().cast::<c_void>()
@@ -1021,6 +1033,20 @@ impl JitEngine {
                             self.shadow_spec.disable(next_pc);
                         }
                     }
+                    if retired > 0
+                        && self.config.single_vcpu
+                        && !self.t1_scratch.a64_excl_exits.is_empty()
+                        && let Some((_, isa)) = &self.cached_isa
+                    {
+                        let _armed = self.t1_scratch.try_arm_a64_excl_early_exit(
+                            emu,
+                            isa,
+                            self.mmu_mode.raw(),
+                            default_space,
+                            next_pc,
+                            updated_ctx,
+                        );
+                    }
                     self.stats.bailouts = self.stats.bailouts.saturating_add(1);
                     if remaining > 0 {
                         shared_direct.release();
@@ -1131,6 +1157,7 @@ impl JitEngine {
             t1_ibtc: &mut self.t1_ibtc,
             code_pages: &mut self.code_pages,
             unsupported: &mut self.unsupported_keys,
+            t1_scratch: &mut self.t1_scratch,
             #[cfg(feature = "cranelift")]
             shadow_spec: &self.shadow_spec,
             #[cfg(feature = "cranelift")]

@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Helper emitters for `tier1_a64`: scalar ALU lowering, SWAR `PopCount`, guarded `DivRem`,
-//! inline TLB-accelerated `LoadRam`/`StoreRam`, and indirect branch exits (`BranchInd` /
+//! Helper emitters for `tier1_a64`: scalar ALU lowering (including AArch64 logical bitmask
+//! immediates), SWAR `PopCount`, guarded `DivRem`/`Div128`, inline TLB-accelerated scalar and
+//! wide memory ops (`LoadRam`, `StoreRam`, `LoadRamPair`, `StoreRamPair`, `StoreRamQuad`,
+//! `StoreRamSpan`, `ZeroCacheLine`), and 2-way inline IBTC indirect branches (`BranchInd` /
 //! `ArmBranchInd`).
 
 #![forbid(unsafe_code)]
+
+use core::mem::{offset_of, size_of};
 
 use gndli_sleigh::PcodeOp;
 
 use crate::a64_asm::{A64Asm, Cond, Label, MemWidth, Reg64, fits_imm12};
 use crate::abi::{
-    GUEST_PAGE_SIZE, GUEST_PAGE_TAG_MASK, JitExitReason, ctx_off, helper_off, tlb_off,
+    GUEST_PAGE_SIZE, GUEST_PAGE_TAG_MASK, JitExitReason, ShadowJitFrame, ctx_off, helper_off,
+    tlb_off,
 };
 use crate::error::JitError;
 use crate::pcode_opt::{OptDest, OptOperand, width_mask};
 use crate::tier1_a64::{
-    REG_CTX, REG_SMC, SCR_A, SCR_B, SCR_C, SCR_D, SCR_E, emit_call_helper, emit_check_store_status,
-    emit_commit_counts, emit_store_ctx_pc, emit_store_ctx_u32, load_operand, require_width,
-    store_dest,
+    REG_CTX, REG_SMC, REG_UNIQUE, SCR_A, SCR_B, SCR_C, SCR_D, SCR_E, emit_call_helper,
+    emit_check_store_status, emit_cmp_u64, emit_commit_counts, emit_load_off, emit_restore_frame,
+    emit_store_ctx_pc, emit_store_ctx_u32, emit_store_off, load_operand, require_width, store_dest,
 };
+use crate::tier2_ibtc::{IBTC_HASH_SHIFT, IBTC_MASK, IBTC_WAYS, IbtcEntry};
 
 const BITS_PER_BYTE: u32 = 8;
 const BITS_U64: u32 = 64;
@@ -27,6 +33,19 @@ const GUEST_PAGE_OFF_IMMS: u8 = 11;
 const TLB_ENTRY_SHIFT: u8 = 4;
 const BYTE_WIDTH_4: u8 = 4;
 const BYTE_WIDTH_8: u8 = 8;
+
+const FRAME_STORE_PAIR_OFF: u32 = offset_of!(ShadowJitFrame, store_pair) as u32;
+const FRAME_ZERO_CACHE_LINE_OFF: u32 = offset_of!(ShadowJitFrame, zero_cache_line) as u32;
+const FRAME_LOAD_PAIR_OFF: u32 = offset_of!(ShadowJitFrame, load_pair) as u32;
+const FRAME_STORE_QUAD_OFF: u32 = offset_of!(ShadowJitFrame, store_quad) as u32;
+const FRAME_STORE_SPAN_OFF: u32 = offset_of!(ShadowJitFrame, store_span) as u32;
+const FRAME_UDIV128_OFF: u32 = offset_of!(ShadowJitFrame, udiv128) as u32;
+const FRAME_SDIV128_OFF: u32 = offset_of!(ShadowJitFrame, sdiv128) as u32;
+const FRAME_PAIR_HI_OFF: u32 = offset_of!(ShadowJitFrame, pair_hi) as u32;
+const FRAME_T1_IBTC_PTR_OFF: u32 = offset_of!(ShadowJitFrame, t1_ibtc_ptr) as u32;
+const FRAME_IBTC_CTX_W0_OFF: u32 = offset_of!(ShadowJitFrame, ibtc_ctx_w0) as u32;
+const IBTC_SET_SHIFT: u8 = (size_of::<IbtcEntry>() * IBTC_WAYS).trailing_zeros() as u8;
+const IBTC_WAY1_BYTE_OFF: i32 = size_of::<IbtcEntry>() as i32;
 
 // 64-bit pure-integer SWAR popcount constants (avoids touching FP/NEON registers).
 const SWAR_M1: u64 = 0x5555_5555_5555_5555;
@@ -41,35 +60,56 @@ const SWAR_SHIFT_FINAL: u8 = 56;
 /// Context parameters shared by [`emit_branch_ind`] and [`emit_arm_branch_ind`].
 pub(crate) struct DynExitCtx {
     pub(crate) addr_mask: u64,
-    pub(crate) entry_ctx_w0: u32,
     pub(crate) next_ctx_w0: u32,
     pub(crate) retired_after: u32,
+    pub(crate) frame_bytes: i32,
     pub(crate) smc_exit_lbl: Label,
     pub(crate) epilogue_lbl: Label,
     pub(crate) check_smc: bool,
 }
 
-/// Emits a guarded indirect branch (`BranchInd`) returning `NextBlock` cleanly to the dispatcher.
+#[inline]
+fn emit_and_const(asm: &mut A64Asm, dst: Reg64, src: Reg64, mask: u64, scratch: Reg64) {
+    if !asm.try_and_imm(dst, src, mask) {
+        asm.mov_imm64(scratch, mask);
+        asm.and(dst, src, scratch);
+    }
+}
+
+#[inline]
+fn emit_call_frame_helper(asm: &mut A64Asm, frame_byte_off: u32) {
+    asm.ldr_u(SCR_A, REG_CTX, frame_byte_off, MemWidth::B8);
+    asm.blr(SCR_A);
+}
+
+/// Emits a guarded indirect branch (`BranchInd`) with inline 2-way IBTC tail-jump.
 pub(crate) fn emit_branch_ind(
     asm: &mut A64Asm,
     target: OptOperand,
     ctx: DynExitCtx,
     pc: u64,
 ) -> Result<(), JitError> {
-    load_operand(asm, SCR_A, target, pc)?;
+    load_operand(asm, Reg64::X1, target, pc)?;
     if ctx.addr_mask != u64::MAX {
-        asm.mov_imm64(SCR_B, ctx.addr_mask);
-        asm.and(SCR_A, SCR_A, SCR_B);
+        emit_and_const(asm, Reg64::X1, Reg64::X1, ctx.addr_mask, SCR_B);
     }
-    asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
+    asm.str_u(Reg64::X1, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
     emit_commit_counts(asm, ctx.retired_after);
     emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, ctx.next_ctx_w0);
-    emit_finish_indirect_exit(asm, ctx.check_smc, ctx.smc_exit_lbl, ctx.epilogue_lbl);
+    emit_ibtc_or_exit(
+        asm,
+        Reg64::X1,
+        Some(ctx.next_ctx_w0),
+        ctx.frame_bytes,
+        ctx.check_smc,
+        (ctx.smc_exit_lbl, ctx.epilogue_lbl),
+    );
     Ok(())
 }
 
-/// Emits ARM/Thumb interworking `ArmBranchInd`, clearing bit 0 of `target` and updating `TMode`
-/// from `tmode != 0`.
+/// Emits ARM/Thumb interworking `ArmBranchInd`, clearing bit 0 of `target` and any transient
+/// `IT` state (via `ctx.next_ctx_w0`), updating `TMode` from `tmode != 0`, and tail-jumping via
+/// inline 2-way IBTC when staying in `ctx.next_ctx_w0`.
 pub(crate) fn emit_arm_branch_ind(
     asm: &mut A64Asm,
     target: OptOperand,
@@ -78,32 +118,108 @@ pub(crate) fn emit_arm_branch_ind(
     ctx: DynExitCtx,
     pc: u64,
 ) -> Result<(), JitError> {
-    load_operand(asm, SCR_A, target, pc)?;
-    asm.mov_imm64(SCR_B, ctx.addr_mask & !1u64);
-    asm.and(SCR_A, SCR_A, SCR_B);
-    asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
+    let flip_lbl = asm.new_label();
+    load_operand(asm, Reg64::X1, target, pc)?;
+    emit_and_const(asm, Reg64::X1, Reg64::X1, ctx.addr_mask & !1u64, SCR_B);
+    asm.str_u(Reg64::X1, REG_CTX, ctx_off::NEXT_PC as u32, MemWidth::B8);
     load_operand(asm, SCR_C, tmode, pc)?;
     emit_commit_counts(asm, ctx.retired_after);
 
-    let cleared = ctx.entry_ctx_w0 & !tmode_bit;
-    let set = ctx.entry_ctx_w0 | tmode_bit;
-    asm.mov_imm32(SCR_A.as_w(), cleared);
-    asm.mov_imm32(SCR_B.as_w(), set);
-    asm.cmp_imm(SCR_C, 0);
-    asm.csel(SCR_A, SCR_B, SCR_A, Cond::Ne);
-    asm.str_u(SCR_A, REG_CTX, ctx_off::NEXT_CTX_W0 as u32, MemWidth::B4);
-    emit_finish_indirect_exit(asm, ctx.check_smc, ctx.smc_exit_lbl, ctx.epilogue_lbl);
+    let base_thumb = (ctx.next_ctx_w0 & tmode_bit) != 0;
+    if base_thumb {
+        asm.cbz(SCR_C, flip_lbl);
+    } else {
+        asm.cbnz(SCR_C, flip_lbl);
+    }
+    emit_store_ctx_u32(asm, ctx_off::NEXT_CTX_W0 as u32, ctx.next_ctx_w0);
+    emit_ibtc_or_exit(
+        asm,
+        Reg64::X1,
+        Some(ctx.next_ctx_w0),
+        ctx.frame_bytes,
+        ctx.check_smc,
+        (ctx.smc_exit_lbl, ctx.epilogue_lbl),
+    );
+
+    asm.bind(flip_lbl);
+    emit_store_ctx_u32(
+        asm,
+        ctx_off::NEXT_CTX_W0 as u32,
+        ctx.next_ctx_w0 ^ tmode_bit,
+    );
+    emit_ibtc_or_exit(
+        asm,
+        Reg64::X1,
+        None,
+        ctx.frame_bytes,
+        ctx.check_smc,
+        (ctx.smc_exit_lbl, ctx.epilogue_lbl),
+    );
     Ok(())
 }
 
-fn emit_finish_indirect_exit(
+/// Emits 2-way inline IBTC lookup + tail-jump (`BR SCR_E`) or `NextBlock` / `BudgetExhausted` exit.
+///
+/// Expects `pc_reg` (distinct from `SCR_B..=SCR_E` and `X0`) to hold the masked destination PC.
+fn emit_ibtc_or_exit(
     asm: &mut A64Asm,
+    pc_reg: Reg64,
+    ibtc_ctx_w0: Option<u32>,
+    frame_bytes: i32,
     check_smc: bool,
-    smc_exit_lbl: Label,
-    epilogue_lbl: Label,
+    exits: (Label, Label),
 ) {
+    let (smc_exit_lbl, epilogue_lbl) = exits;
     if check_smc {
         asm.cbnz_w(REG_SMC.as_w(), smc_exit_lbl);
+    }
+    if let Some(want_ctx_w0) = ibtc_ctx_w0 {
+        let miss_lbl = asm.new_label();
+        let hit_lbl = asm.new_label();
+        let budget_zero_lbl = asm.new_label();
+
+        asm.ldr_u(SCR_B, REG_CTX, ctx_off::ICOUNT_BUDGET as u32, MemWidth::B8);
+        asm.cbz(SCR_B, budget_zero_lbl);
+        asm.ldr_u(SCR_B, REG_CTX, FRAME_IBTC_CTX_W0_OFF, MemWidth::B4);
+        emit_cmp_u64(asm, SCR_B, u64::from(want_ctx_w0), SCR_C);
+        asm.b_cond(Cond::Ne, miss_lbl);
+        asm.ldr_u(SCR_C, REG_CTX, FRAME_T1_IBTC_PTR_OFF, MemWidth::B8);
+        asm.cbz(SCR_C, miss_lbl);
+
+        // set_off = (((pc >> IBTC_HASH_SHIFT) ^ pc) & IBTC_MASK) << IBTC_SET_SHIFT
+        asm.lsr_imm(SCR_B, pc_reg, IBTC_HASH_SHIFT);
+        asm.eor(SCR_B, SCR_B, pc_reg);
+        emit_and_const(asm, SCR_B, SCR_B, IBTC_MASK, SCR_D);
+        asm.lsl_imm(SCR_B, SCR_B, IBTC_SET_SHIFT);
+        asm.add(SCR_C, SCR_C, SCR_B);
+
+        // Way 0
+        asm.ldp(SCR_D, SCR_E, SCR_C, 0);
+        asm.cmp(SCR_D, pc_reg);
+        asm.b_cond(Cond::Eq, hit_lbl);
+
+        // Way 1
+        asm.ldp(SCR_D, SCR_E, SCR_C, IBTC_WAY1_BYTE_OFF);
+        asm.cmp(SCR_D, pc_reg);
+        asm.b_cond(Cond::Ne, miss_lbl);
+
+        asm.bind(hit_lbl);
+        asm.cbz(SCR_E, miss_lbl);
+        asm.mov(Reg64::X0, REG_CTX);
+        emit_restore_frame(asm, frame_bytes);
+        asm.br(SCR_E);
+
+        asm.bind(budget_zero_lbl);
+        asm.movz_w(Reg64::X0.as_w(), JitExitReason::BudgetExhausted as u16, 0);
+        asm.str_u(
+            Reg64::X0,
+            REG_CTX,
+            ctx_off::EXIT_REASON as u32,
+            MemWidth::B4,
+        );
+        asm.b(epilogue_lbl);
+
+        asm.bind(miss_lbl);
     }
     asm.str_u(
         Reg64::Xzr,
@@ -139,8 +255,7 @@ fn emit_probe_tlb(
     asm.and(SCR_D, SCR_D, SCR_E);
     asm.lsl_imm(SCR_D, SCR_D, TLB_ENTRY_SHIFT);
     asm.add(SCR_C, SCR_C, SCR_D);
-    asm.mov_imm64(SCR_E, GUEST_PAGE_TAG_MASK);
-    asm.and(SCR_D, addr_reg, SCR_E);
+    emit_and_const(asm, SCR_D, addr_reg, GUEST_PAGE_TAG_MASK, SCR_E);
     asm.ldr_u(SCR_E, SCR_C, tlb_off::TAG as u32, MemWidth::B8);
     asm.cmp(SCR_E, SCR_D);
     asm.b_cond(Cond::Ne, slow_lbl);
@@ -209,6 +324,215 @@ pub(crate) fn emit_store_ram(
 
     asm.bind(done_lbl);
     Ok(())
+}
+
+/// Emits an atomic 16-byte ascending RAM load (`ldp`) with `ShadowJitFrame::load_pair` fallback.
+pub(crate) fn emit_load_ram_pair(
+    asm: &mut A64Asm,
+    dests: (OptDest, OptDest),
+    addr: OptOperand,
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let (dst_lo, dst_hi) = dests;
+    let w_lo = require_width(dst_lo.size(), pc)?;
+    let w_hi = require_width(dst_hi.size(), pc)?;
+    let slow_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    load_operand(asm, Reg64::X1, addr, pc)?;
+    emit_probe_tlb(asm, Reg64::X1, ctx_off::TLB_READ as u32, 16, slow_lbl);
+    asm.ldp(SCR_A, SCR_B, SCR_C, 0);
+    asm.b(done_lbl);
+
+    asm.bind(slow_lbl);
+    asm.mov(Reg64::X0, REG_CTX);
+    emit_store_ctx_pc(asm, pc);
+    emit_call_frame_helper(asm, FRAME_LOAD_PAIR_OFF);
+    asm.ldr_u(SCR_C, REG_CTX, ctx_off::EXIT_REASON as u32, MemWidth::B4);
+    asm.cbnz_w(SCR_C.as_w(), fault_lbl);
+    asm.mov(SCR_A, Reg64::X0);
+    asm.ldr_u(SCR_B, REG_CTX, FRAME_PAIR_HI_OFF, MemWidth::B8);
+
+    asm.bind(done_lbl);
+    asm.zext(SCR_A, SCR_A, w_lo);
+    asm.zext(SCR_B, SCR_B, w_hi);
+    store_dest(asm, dst_lo, SCR_A, pc)?;
+    store_dest(asm, dst_hi, SCR_B, pc)
+}
+
+/// Emits an atomic 16-byte ascending RAM store (`stp`) with `ShadowJitFrame::store_pair` fallback.
+pub(crate) fn emit_store_ram_pair(
+    asm: &mut A64Asm,
+    addr: OptOperand,
+    vals: (OptOperand, OptOperand),
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let (lo, hi) = vals;
+    let slow_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    load_operand(asm, Reg64::X1, addr, pc)?;
+    load_operand(asm, Reg64::X2, lo, pc)?;
+    load_operand(asm, Reg64::X3, hi, pc)?;
+    emit_probe_tlb(asm, Reg64::X1, ctx_off::TLB_WRITE as u32, 16, slow_lbl);
+    asm.stp(Reg64::X2, Reg64::X3, SCR_C, 0);
+    asm.b(done_lbl);
+
+    asm.bind(slow_lbl);
+    asm.mov(Reg64::X0, REG_CTX);
+    emit_store_ctx_pc(asm, pc);
+    emit_call_frame_helper(asm, FRAME_STORE_PAIR_OFF);
+    emit_check_store_status(asm, fault_lbl);
+
+    asm.bind(done_lbl);
+    Ok(())
+}
+
+/// Emits an atomic 32-byte ascending RAM store (`2x stp`) with `ShadowJitFrame::store_quad`.
+pub(crate) fn emit_store_ram_quad(
+    asm: &mut A64Asm,
+    addr: OptOperand,
+    words: [OptOperand; 4],
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let slow_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    load_operand(asm, Reg64::X1, addr, pc)?;
+    load_operand(asm, Reg64::X2, words[0], pc)?;
+    load_operand(asm, Reg64::X3, words[1], pc)?;
+    load_operand(asm, Reg64::X4, words[2], pc)?;
+    load_operand(asm, Reg64::X5, words[3], pc)?;
+    emit_probe_tlb(asm, Reg64::X1, ctx_off::TLB_WRITE as u32, 32, slow_lbl);
+    asm.stp(Reg64::X2, Reg64::X3, SCR_C, 0);
+    asm.stp(Reg64::X4, Reg64::X5, SCR_C, 16);
+    asm.b(done_lbl);
+
+    asm.bind(slow_lbl);
+    asm.mov(Reg64::X0, REG_CTX);
+    emit_store_ctx_pc(asm, pc);
+    emit_call_frame_helper(asm, FRAME_STORE_QUAD_OFF);
+    emit_check_store_status(asm, fault_lbl);
+
+    asm.bind(done_lbl);
+    Ok(())
+}
+
+/// Emits an atomic contiguous `1..=64`-byte store from `unique[src_unique..src_unique+byte_len]`.
+pub(crate) fn emit_store_ram_span(
+    asm: &mut A64Asm,
+    addr: OptOperand,
+    src_unique: u32,
+    byte_len: u8,
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let slow_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    load_operand(asm, Reg64::X1, addr, pc)?;
+    emit_probe_tlb(
+        asm,
+        Reg64::X1,
+        ctx_off::TLB_WRITE as u32,
+        byte_len,
+        slow_lbl,
+    );
+    let mut cursor = 0u32;
+    let total = u32::from(byte_len);
+    while cursor < total {
+        let rem = total - cursor;
+        let width = if rem >= 8 {
+            MemWidth::B8
+        } else if rem >= 4 {
+            MemWidth::B4
+        } else if rem >= 2 {
+            MemWidth::B2
+        } else {
+            MemWidth::B1
+        };
+        emit_load_off(asm, SCR_A, REG_UNIQUE, src_unique + cursor, width);
+        emit_store_off(asm, SCR_A, SCR_C, cursor, width);
+        cursor += width.bytes();
+    }
+    asm.b(done_lbl);
+
+    asm.bind(slow_lbl);
+    asm.mov(Reg64::X0, REG_CTX);
+    asm.mov_imm32(Reg64::X2.as_w(), src_unique);
+    asm.mov_imm32(Reg64::X3.as_w(), u32::from(byte_len));
+    emit_store_ctx_pc(asm, pc);
+    emit_call_frame_helper(asm, FRAME_STORE_SPAN_OFF);
+    emit_check_store_status(asm, fault_lbl);
+
+    asm.bind(done_lbl);
+    Ok(())
+}
+
+/// Emits an atomic 64-byte-aligned zero fill (`4x stp xzr, xzr`) for `DC_ZVA`.
+pub(crate) fn emit_zero_cache_line(
+    asm: &mut A64Asm,
+    addr: OptOperand,
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let slow_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    load_operand(asm, Reg64::X1, addr, pc)?;
+    emit_and_const(asm, Reg64::X1, Reg64::X1, !63u64, SCR_B);
+    // 64-byte-aligned address never crosses a 4 KiB page boundary; skip page-offset check.
+    emit_probe_tlb(asm, Reg64::X1, ctx_off::TLB_WRITE as u32, 1, slow_lbl);
+    for off in [0, 16, 32, 48] {
+        asm.stp(Reg64::Xzr, Reg64::Xzr, SCR_C, off);
+    }
+    asm.b(done_lbl);
+
+    asm.bind(slow_lbl);
+    asm.mov(Reg64::X0, REG_CTX);
+    emit_store_ctx_pc(asm, pc);
+    emit_call_frame_helper(asm, FRAME_ZERO_CACHE_LINE_OFF);
+    emit_check_store_status(asm, fault_lbl);
+
+    asm.bind(done_lbl);
+    Ok(())
+}
+
+/// Emits guarded 128-by-64 division (`UDiv128` / `SDiv128`) via `ShadowJitFrame::{u,s}div128`.
+pub(crate) fn emit_div128(
+    asm: &mut A64Asm,
+    signed: bool,
+    dests: (OptDest, OptDest),
+    args: (OptOperand, OptOperand, OptOperand),
+    fault_lbl: Label,
+    pc: u64,
+) -> Result<(), JitError> {
+    let (dst_q, dst_r) = dests;
+    let (lo, hi, div) = args;
+    let w_q = require_width(dst_q.size(), pc)?;
+    let w_r = require_width(dst_r.size(), pc)?;
+
+    load_operand(asm, Reg64::X1, lo, pc)?;
+    load_operand(asm, Reg64::X2, hi, pc)?;
+    load_operand(asm, Reg64::X3, div, pc)?;
+    asm.mov(Reg64::X0, REG_CTX);
+    emit_store_ctx_pc(asm, pc);
+    let helper_off = if signed {
+        FRAME_SDIV128_OFF
+    } else {
+        FRAME_UDIV128_OFF
+    };
+    emit_call_frame_helper(asm, helper_off);
+    asm.ldr_u(SCR_C, REG_CTX, ctx_off::EXIT_REASON as u32, MemWidth::B4);
+    asm.cbnz_w(SCR_C.as_w(), fault_lbl);
+    asm.zext(SCR_A, Reg64::X0, w_q);
+    asm.ldr_u(SCR_B, REG_CTX, FRAME_PAIR_HI_OFF, MemWidth::B8);
+    asm.zext(SCR_B, SCR_B, w_r);
+    store_dest(asm, dst_q, SCR_A, pc)?;
+    store_dest(asm, dst_r, SCR_B, pc)
 }
 
 /// Emits guarded integer division or remainder (`IntDiv`, `IntSDiv`, `IntRem`, `IntSRem`),
@@ -340,20 +664,17 @@ pub(crate) fn emit_alu(
 
 fn emit_popcount_swar(asm: &mut A64Asm) {
     asm.lsr_imm(SCR_B, SCR_A, SWAR_SHIFT_1);
-    asm.mov_imm64(SCR_C, SWAR_M1);
-    asm.and(SCR_B, SCR_B, SCR_C);
+    emit_and_const(asm, SCR_B, SCR_B, SWAR_M1, SCR_C);
     asm.sub(SCR_A, SCR_A, SCR_B);
 
-    asm.mov_imm64(SCR_C, SWAR_M2);
-    asm.and(SCR_B, SCR_A, SCR_C);
+    emit_and_const(asm, SCR_B, SCR_A, SWAR_M2, SCR_C);
     asm.lsr_imm(SCR_A, SCR_A, SWAR_SHIFT_2);
-    asm.and(SCR_A, SCR_A, SCR_C);
+    emit_and_const(asm, SCR_A, SCR_A, SWAR_M2, SCR_C);
     asm.add(SCR_A, SCR_B, SCR_A);
 
     asm.lsr_imm(SCR_B, SCR_A, SWAR_SHIFT_4);
     asm.add(SCR_A, SCR_A, SCR_B);
-    asm.mov_imm64(SCR_C, SWAR_M4);
-    asm.and(SCR_A, SCR_A, SCR_C);
+    emit_and_const(asm, SCR_A, SCR_A, SWAR_M4, SCR_C);
 
     asm.mov_imm64(SCR_C, SWAR_H01);
     asm.mul(SCR_A, SCR_A, SCR_C);
@@ -415,6 +736,33 @@ fn try_emit_alu_const_rhs(
             }
             asm.zext(SCR_A, SCR_A, dst_w);
             true
+        }
+        PcodeOp::IntAnd => {
+            if k == 0 {
+                asm.movz(SCR_A, 0, 0);
+                true
+            } else if k == u64::MAX || asm.try_and_imm(SCR_A, SCR_A, k) {
+                asm.zext(SCR_A, SCR_A, dst_w);
+                true
+            } else {
+                false
+            }
+        }
+        PcodeOp::IntOr => {
+            if k == 0 || asm.try_orr_imm(SCR_A, SCR_A, k) {
+                asm.zext(SCR_A, SCR_A, dst_w);
+                true
+            } else {
+                false
+            }
+        }
+        PcodeOp::IntXor => {
+            if k == 0 || asm.try_eor_imm(SCR_A, SCR_A, k) {
+                asm.zext(SCR_A, SCR_A, dst_w);
+                true
+            } else {
+                false
+            }
         }
         PcodeOp::IntEqual | PcodeOp::IntNotEqual | PcodeOp::IntLess | PcodeOp::IntLessEqual
             if fits_imm12(k) =>
@@ -523,8 +871,11 @@ fn emit_alu_rr(
             asm.eor(SCR_A, SCR_A, SCR_C);
             asm.eor(SCR_B, SCR_B, SCR_C);
             asm.and(SCR_A, SCR_A, SCR_B);
-            asm.mov_imm64(SCR_D, 1u64 << (lbits - 1));
-            asm.tst(SCR_A, SCR_D);
+            let sign_bit = 1u64 << (lbits - 1);
+            if !asm.try_tst_imm(SCR_A, sign_bit) {
+                asm.mov_imm64(SCR_D, sign_bit);
+                asm.tst(SCR_A, SCR_D);
+            }
             asm.cset(SCR_A, Cond::Ne);
         }
         PcodeOp::IntSBorrow if lsize == BYTE_WIDTH_8 => {
@@ -540,8 +891,11 @@ fn emit_alu_rr(
             asm.eor(SCR_B, SCR_A, SCR_B);
             asm.eor(SCR_A, SCR_A, SCR_C);
             asm.and(SCR_A, SCR_A, SCR_B);
-            asm.mov_imm64(SCR_D, 1u64 << (lbits - 1));
-            asm.tst(SCR_A, SCR_D);
+            let sign_bit = 1u64 << (lbits - 1);
+            if !asm.try_tst_imm(SCR_A, sign_bit) {
+                asm.mov_imm64(SCR_D, sign_bit);
+                asm.tst(SCR_A, SCR_D);
+            }
             asm.cset(SCR_A, Cond::Ne);
         }
         PcodeOp::IntLeft => {

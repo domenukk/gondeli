@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::mem::{offset_of, size_of};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -16,15 +17,16 @@ use gndli_core::{Address, AddressSpaceId};
 use gndli_emu::{EmuExit, Emulator, PagePerm};
 use gndli_sleigh::{CompiledIsa, ContextState, LanguageRegistry, PcodeOp};
 
-use crate::a64_asm::{A64_INSN_BYTES, A64Asm, Cond, MemWidth, OP_NOP, Reg64};
+use crate::a64_asm::{A64_INSN_BYTES, A64Asm, Cond, MemWidth, OP_NOP, Reg64, encode_logical_imm64};
 use crate::abi::{
-    JitExitReason, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC, TLB_INVALID_TAG, ctx_off,
-    helper_off, tlb_off,
+    JitExitReason, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC, ShadowJitFrame,
+    TLB_INVALID_TAG, ctx_off, helper_off, tlb_off,
 };
 use crate::tier1_a64::{
     ResolvedChainExit, Tier1Artifact, compile_tier1_a64, encode_bp_trampoline,
     finalize_tier1_relocs,
 };
+use crate::tier2_ibtc::{IBTC_ENTRIES, IBTC_HASH_SHIFT, IBTC_MASK, IBTC_WAYS, IbtcEntry};
 use crate::{BranchTarget, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand, UndoSlot};
 
 const A64_LANG_ID: &str = "AARCH64:LE:64:v8A";
@@ -584,4 +586,290 @@ fn tier1_a64_chaining_bailout_budget_and_breakpoint_hook() {
     h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
     assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
     assert_eq!(h.reg(R1), 60);
+}
+
+#[test]
+fn a64_logical_imm_encoding_and_alu_const_rhs() {
+    use PcodeOp as P;
+    assert_eq!(encode_logical_imm64(0), None);
+    assert_eq!(encode_logical_imm64(u64::MAX), None);
+    assert_eq!(encode_logical_imm64(0x1234), None);
+    assert_eq!(encode_logical_imm64(0x5555_5555_5555_5554), None);
+
+    let masks: &[u64] = &[
+        0x5555_5555_5555_5555,
+        0x3333_3333_3333_3333,
+        0x0F0F_0F0F_0F0F_0F0F,
+        !0xFFFu64,
+        !63u64,
+        !1u64,
+        0xFFFF_FFFF,
+        0x8000_0000_0000_0001,
+        0xF000_0000_0000_000F,
+        1u64 << 7,
+        1u64 << 15,
+        1u64 << 63,
+        0x3FF,
+    ];
+    for &m in masks {
+        assert!(
+            encode_logical_imm64(m).is_some(),
+            "expected encodable {m:#x}"
+        );
+    }
+
+    let ops = vec![
+        op2(
+            P::IntAnd,
+            dr(R1, 8),
+            ro(R0, 8),
+            im(0x0F0F_0F0F_0F0F_0F0F, 8),
+        ),
+        op2(P::IntOr, dr(R2, 8), ro(R0, 8), im(0xF000_0000_0000_000F, 8)),
+        op2(
+            P::IntXor,
+            dr(R3, 8),
+            ro(R0, 8),
+            im(0x5555_5555_5555_5555, 8),
+        ),
+        op2(P::IntAnd, dr(R4, 8), ro(R0, 8), im(0, 8)),
+        op2(P::IntAnd, dr(R5, 8), ro(R0, 8), im(u64::MAX, 8)),
+        op2(P::IntXor, dr(R6, 8), ro(R0, 8), im(0x1234, 8)),
+    ];
+    let mut h = A64Harness::new(10, false);
+    let seed = 0x1234_5678_9ABC_DEF0u64;
+    h.set_r(R0, seed);
+    let rc = run(&mut h, blk(0x1800, 0x1804, vec![ins(0x1800, 0, ops, None)]));
+    assert_eq!(rc, JitExitReason::NextBlock);
+    assert_eq!(h.reg(R1), seed & 0x0F0F_0F0F_0F0F_0F0F);
+    assert_eq!(h.reg(R2), seed | 0xF000_0000_0000_000F);
+    assert_eq!(h.reg(R3), seed ^ 0x5555_5555_5555_5555);
+    assert_eq!(h.reg(R4), 0);
+    assert_eq!(h.reg(R5), seed);
+    assert_eq!(h.reg(R6), seed ^ 0x1234);
+}
+
+#[test]
+fn tier1_a64_wide_mem_ops_tlb_fast_and_slowpath() {
+    let va_pair = GUEST_RAM_VA + 0x40;
+    let va_quad = GUEST_RAM_VA + 0x80;
+    let va_span = GUEST_RAM_VA + 0x103;
+    let va_zva = GUEST_RAM_VA + 0x227;
+    let ops = vec![
+        OptOp::StoreRamPair {
+            addr: im(va_pair, 8),
+            lo: im(0x1111_2222_3333_4444, 8),
+            hi: im(0x5555_6666_7777_8888, 8),
+        },
+        OptOp::LoadRamPair {
+            addr: im(va_pair, 8),
+            dst_lo: dr(R0, 8),
+            dst_hi: dr(R1, 8),
+        },
+        OptOp::StoreRamQuad {
+            addr: im(va_quad, 8),
+            words: [
+                im(0xAAAA_0000_0000_0001, 8),
+                im(0xBBBB_0000_0000_0002, 8),
+                im(0xCCCC_0000_0000_0003, 8),
+                im(0xDDDD_0000_0000_0004, 8),
+            ],
+        },
+        OptOp::StoreRamSpan {
+            addr: im(va_span, 8),
+            src_unique: 0,
+            byte_len: 19,
+        },
+        OptOp::ZeroCacheLine {
+            addr: im(va_zva, 8),
+        },
+    ];
+    let mut wide_inst = ins(0x2800, 0, ops, None);
+    if let OptInstKind::Ops {
+        has_store,
+        may_fault,
+        ..
+    } = &mut wide_inst.kind
+    {
+        *has_store = true;
+        *may_fault = true;
+    }
+
+    // Fast path: inline TLB hits with zero slow helper calls.
+    let mut h = A64Harness::new(10, true);
+    let span_src: [u8; 19] = core::array::from_fn(|i| 0xA0 + (i as u8));
+    h.wr(UNIQUE_BASE, &span_src);
+    h.wr(GUEST_RAM_HOST + 0x200, &[0xCC; 64]);
+    let rc = run(&mut h, blk(0x2800, 0x2804, vec![wide_inst]));
+    assert_eq!(rc, JitExitReason::NextBlock);
+    assert_eq!(h.reg(R0), 0x1111_2222_3333_4444);
+    assert_eq!(h.reg(R1), 0x5555_6666_7777_8888);
+    assert_eq!(h.r64(GUEST_RAM_HOST + 0x80), 0xAAAA_0000_0000_0001);
+    assert_eq!(h.r64(GUEST_RAM_HOST + 0x88), 0xBBBB_0000_0000_0002);
+    assert_eq!(h.r64(GUEST_RAM_HOST + 0x90), 0xCCCC_0000_0000_0003);
+    assert_eq!(h.r64(GUEST_RAM_HOST + 0x98), 0xDDDD_0000_0000_0004);
+    assert_eq!(h.rd::<19>(GUEST_RAM_HOST + 0x103), span_src);
+    assert_eq!(h.rd::<64>(GUEST_RAM_HOST + 0x200), [0u8; 64]);
+    assert_eq!(h.r64(LOG_BASE + 8), 0);
+
+    // Slow path: TLB disabled -> calls `ShadowJitFrame::{load_pair, store_quad}` stubs.
+    let mut lp_stub = A64Asm::with_capacity(64);
+    lp_stub.mov_imm64(Reg64::X9, GUEST_RAM_HOST.wrapping_sub(GUEST_RAM_VA));
+    lp_stub.add(Reg64::X9, Reg64::X1, Reg64::X9);
+    lp_stub.ldp(Reg64::X10, Reg64::X11, Reg64::X9, 0);
+    lp_stub.str_u(
+        Reg64::X11,
+        Reg64::X0,
+        offset_of!(ShadowJitFrame, pair_hi) as u32,
+        MemWidth::B8,
+    );
+    lp_stub.mov(Reg64::X0, Reg64::X10);
+    lp_stub.ret();
+    let mut sq_stub = A64Asm::with_capacity(64);
+    sq_stub.mov_imm64(Reg64::X9, GUEST_RAM_HOST.wrapping_sub(GUEST_RAM_VA));
+    sq_stub.add(Reg64::X9, Reg64::X1, Reg64::X9);
+    sq_stub.stp(Reg64::X2, Reg64::X3, Reg64::X9, 0);
+    sq_stub.stp(Reg64::X4, Reg64::X5, Reg64::X9, 16);
+    sq_stub.movz_w(Reg64::X0.as_w(), STORE_STATUS_OK as u16, 0);
+    sq_stub.ret();
+
+    let slow_ops = vec![
+        OptOp::StoreRamQuad {
+            addr: im(va_quad, 8),
+            words: [im(11, 8), im(22, 8), im(33, 8), im(44, 8)],
+        },
+        OptOp::LoadRamPair {
+            addr: im(va_quad + 16, 8),
+            dst_lo: dr(R2, 8),
+            dst_hi: dr(R3, 8),
+        },
+    ];
+    let mut hs = A64Harness::new(10, false);
+    hs.put_code(STUB_BASE + 0x500, &lp_stub.finish().expect("lp stub"));
+    hs.put_code(STUB_BASE + 0x600, &sq_stub.finish().expect("sq stub"));
+    hs.w64(
+        CTX_BASE + offset_of!(ShadowJitFrame, load_pair) as u64,
+        STUB_BASE + 0x500,
+    );
+    hs.w64(
+        CTX_BASE + offset_of!(ShadowJitFrame, store_quad) as u64,
+        STUB_BASE + 0x600,
+    );
+    let rc_s = run(
+        &mut hs,
+        blk(0x2900, 0x2904, vec![ins(0x2900, 0, slow_ops, None)]),
+    );
+    assert_eq!(rc_s, JitExitReason::NextBlock);
+    assert_eq!(hs.reg(R2), 33);
+    assert_eq!(hs.reg(R3), 44);
+}
+
+#[test]
+fn tier1_a64_inline_ibtc_two_way_hit_miss_and_budget() {
+    const IBTC_BASE: u64 = 0x0070_0000;
+    const BLOCK3_BASE: u64 = BLOCK2_BASE + 0x2000;
+    let ibtc_bytes = (IBTC_ENTRIES * size_of::<IbtcEntry>()) as u64;
+
+    // Two distinct guest PCs hashing to the exact same IBTC set (`(pc ^ (pc >> 11)) & IBTC_MASK`).
+    let pc_a = 0x8000u64;
+    let pc_b = pc_a ^ ((1u64 << 11) | 1u64);
+    let set_a = ((pc_a ^ (pc_a >> IBTC_HASH_SHIFT)) & IBTC_MASK) as usize;
+    let set_b = ((pc_b ^ (pc_b >> IBTC_HASH_SHIFT)) & IBTC_MASK) as usize;
+    assert_eq!(set_a, set_b);
+
+    let b_ind = blk(
+        0x7000,
+        0x7004,
+        vec![ins(
+            0x7000,
+            0,
+            vec![OptOp::BranchInd { target: ro(R0, 8) }],
+            None,
+        )],
+    );
+    let b_a = blk(
+        pc_a,
+        pc_a + 4,
+        vec![ins(pc_a, 0, vec![cp(R1, 0xAAA1)], None)],
+    );
+    let b_b = blk(
+        pc_b,
+        pc_b + 4,
+        vec![ins(pc_b, 0, vec![cp(R1, 0xBBB2)], None)],
+    );
+    let art_ind = compile_tier1_a64(b_ind).expect("ind");
+    let art_a = compile_tier1_a64(b_a).expect("a");
+    let art_b = compile_tier1_a64(b_b).expect("b");
+
+    let mut h = A64Harness::new(10, false);
+    let rw = PagePerm::READ | PagePerm::WRITE | PagePerm::INIT;
+    h.map(IBTC_BASE, ibtc_bytes.div_ceil(PAGE) * PAGE, rw);
+    let _e0 = h.install(CODE_BASE, &art_ind);
+    let _e1 = h.install(BLOCK2_BASE, &art_a);
+    let _e2 = h.install(BLOCK3_BASE, &art_b);
+
+    // Initialize every IBTC slot to EMPTY (`pc = u64::MAX, entry = 0`).
+    for i in 0..IBTC_ENTRIES {
+        let off = IBTC_BASE + (i * size_of::<IbtcEntry>()) as u64;
+        h.w64(off, u64::MAX);
+        h.w64(off + 8, 0);
+    }
+    let set_off = IBTC_BASE + (set_a * IBTC_WAYS * size_of::<IbtcEntry>()) as u64;
+    h.w64(set_off, pc_a);
+    h.w64(set_off + 8, BLOCK2_BASE);
+    h.w64(set_off + 16, pc_b);
+    h.w64(set_off + 24, BLOCK3_BASE);
+
+    let t1_ptr_off = offset_of!(ShadowJitFrame, t1_ibtc_ptr) as u64;
+    let ctx_w0_off = offset_of!(ShadowJitFrame, ibtc_ctx_w0) as u64;
+    h.w64(CTX_BASE + t1_ptr_off, IBTC_BASE);
+    h.w32(CTX_BASE + ctx_w0_off, 0);
+
+    // Way 0 hit -> tail-jumps directly into `BLOCK2_BASE`.
+    h.set_r(R0, pc_a);
+    h.set_r(R1, 0);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
+    assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0xAAA1, 2]);
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), pc_a + 4);
+
+    // Way 1 hit -> tail-jumps directly into `BLOCK3_BASE`.
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    h.set_r(R0, pc_b);
+    h.set_r(R1, 0);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
+    assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0xBBB2, 2]);
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), pc_b + 4);
+
+    // Miss on unmapped PC -> returns `NextBlock` cleanly after 1 instruction.
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    h.set_r(R0, 0x9990);
+    h.set_r(R1, 0);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
+    assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0, 1]);
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), 0x9990);
+
+    // Empty sentinel (`target = u64::MAX`, `entry = 0`) -> must reject and return `NextBlock`.
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    h.set_r(R0, u64::MAX);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
+    assert_eq!(h.ctx64(ctx_off::INSNS_EXECUTED), 1);
+
+    // Wrong `ibtc_ctx_w0` -> must miss IBTC and return `NextBlock`.
+    h.w32(CTX_BASE + ctx_w0_off, 1);
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    h.set_r(R0, pc_a);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::NextBlock);
+    assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0, 1]);
+
+    // Budget hits 0 right before IBTC -> must return `BudgetExhausted`.
+    h.w32(CTX_BASE + ctx_w0_off, 0);
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 1);
+    h.set_r(R0, pc_a);
+    assert_eq!(h.run_at(CODE_BASE), JitExitReason::BudgetExhausted);
+    assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0, 1]);
 }

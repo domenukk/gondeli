@@ -182,15 +182,26 @@ pub(crate) fn lower_one_op(
         }
         PcodeOp::Branch => {
             let target_vn = *pinst.inputs.first().ok_or("Branch missing target")?;
-            let target = resolve_branch_target(ctx, op_idx, target_vn)?;
+            let target = resolve_branch_target(ctx, op_idx, target_vn, false)?;
             Ok(OptOp::Branch { target })
         }
         PcodeOp::CBranch => {
             if pinst.inputs.len() < 2 {
                 return Err("CBranch missing condition");
             }
-            let target = resolve_branch_target(ctx, op_idx, pinst.inputs[0])?;
+            let target = resolve_branch_target(ctx, op_idx, pinst.inputs[0], true)?;
             let cond = map_operand(pinst.inputs[1], ctx.isa, ctx.comps, min_regs)?;
+            // On AArch64, a mid-block terminal external `CBranch` only appears inside a paired
+            // `ld{a}x{r,p}..st{l}x{r,p}` block whose load omitted arming `cpu.exclusive`. Bail to
+            // Tier-0 when taken so `JitEngine` arms `cpu.exclusive` before stepping the branch
+            // (preserving exact ARMv8 monitor semantics on diamonds and arbitrary targets).
+            if ctx.isa.arch == gndli_core::ArchId::Aarch64
+                && !ctx.is_last
+                && op_idx + 1 == ctx.op_count
+                && matches!(target, BranchTarget::ExternalPc(_))
+            {
+                return Ok(OptOp::BailIfNonZero { cond });
+            }
             Ok(OptOp::CBranch { target, cond })
         }
         PcodeOp::Call => {
@@ -229,6 +240,7 @@ fn resolve_branch_target(
     ctx: &InstLowerCtx<'_>,
     op_idx: usize,
     target_vn: Varnode,
+    is_cbranch: bool,
 ) -> Result<BranchTarget, &'static str> {
     let is_const = ctx
         .isa
@@ -260,7 +272,8 @@ fn resolve_branch_target(
     if op_idx + 1 < ctx.op_count && pc == ctx.inst_pc {
         return Err("intra-instruction loop to inst_start");
     }
-    if !ctx.is_last {
+    // Permit terminal conditional early-exit branches inside multi-instruction paired LL/SC blocks.
+    if !ctx.is_last && !(is_cbranch && op_idx + 1 == ctx.op_count) {
         return Err("mid-block external branch");
     }
     Ok(BranchTarget::ExternalPc(pc))
@@ -548,6 +561,23 @@ pub(crate) fn fold_unique_constants(ops: &mut [OptOp], has_intra_branch: bool) {
                     kill_unique(offset, size, &mut consts);
                 }
             }
+            OptOp::FloatExt { dst, a, b, c, .. } => {
+                *a = subst(*a, &consts);
+                if let Some(bv) = b {
+                    *bv = subst(*bv, &consts);
+                }
+                if let Some(cv) = c {
+                    *cv = subst(*cv, &consts);
+                }
+                if let OptDest::Unique { offset, size } = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::VecFloat { dst, .. } => {
+                if let crate::pcode_opt::VecLoc::Unique(off) = *dst {
+                    kill_unique(off, 16, &mut consts);
+                }
+            }
             OptOp::Branch { .. } => {}
         }
     }
@@ -577,6 +607,8 @@ pub(crate) fn collect_undo_slots(
                 | OptOp::SDiv128 { .. }
                 | OptOp::BailIfNonZero { .. }
         ) || matches!(*op, OptOp::Float { op: fop, .. } if crate::tier2_float::float_may_bail(fop))
+            || matches!(*op, OptOp::FloatExt { kind, .. } if kind.may_bail(true))
+            || matches!(*op, OptOp::VecFloat { kind, flavor, .. } if kind.may_bail(flavor, true))
     });
     let Some(limit) = last_fault else {
         return Ok(Vec::new());
@@ -591,7 +623,21 @@ pub(crate) fn collect_undo_slots(
             | OptOp::LoadSpace { dst, .. }
             | OptOp::DivRem { dst, .. }
             | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. } => [Some(dst), None],
+            | OptOp::Float { dst, .. }
+            | OptOp::FloatExt { dst, .. } => [Some(dst), None],
+            OptOp::VecFloat {
+                dst: crate::pcode_opt::VecLoc::Reg(off),
+                ..
+            } => [
+                Some(OptDest::Reg {
+                    offset: off,
+                    size: 8,
+                }),
+                Some(OptDest::Reg {
+                    offset: off + 8,
+                    size: 8,
+                }),
+            ],
             OptOp::LoadRamPair { dst_lo, dst_hi, .. } => [Some(dst_lo), Some(dst_hi)],
             OptOp::UDiv128 { dst_q, dst_r, .. } | OptOp::SDiv128 { dst_q, dst_r, .. } => {
                 [Some(dst_q), Some(dst_r)]
@@ -971,3 +1017,94 @@ pub(crate) fn is_inst_intra_branch(ops: &[OptOp]) -> bool {
 pub(crate) use crate::pcode_liveness::eliminate_dead_stores;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub(crate) use crate::pcode_liveness::{compute_deferrable_ops, compute_local_dead_in};
+
+pub(crate) fn redirect_dest(op: &mut OptOp, discard_off: u32) {
+    match op {
+        OptOp::Alu { dst, .. }
+        | OptOp::SubPiece { dst, .. }
+        | OptOp::LoadRam { dst, .. }
+        | OptOp::LoadSpace { dst, .. }
+        | OptOp::DivRem { dst, .. }
+        | OptOp::UMulHi { dst, .. }
+        | OptOp::Float { dst, .. }
+        | OptOp::FloatExt { dst, .. } => {
+            *dst = OptDest::Unique {
+                offset: discard_off,
+                size: dst.size(),
+            };
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn rescan_coalesced_ops(ops: &[OptOp], strict_fp: bool) -> (usize, bool, bool) {
+    let mut store_count = 0usize;
+    let mut has_mem_after_store = false;
+    let mut may_fault_any = false;
+    for &op in ops {
+        match op {
+            OptOp::StoreRam { .. }
+            | OptOp::StoreSpace { .. }
+            | OptOp::StoreRamPair { .. }
+            | OptOp::StoreRamQuad { .. }
+            | OptOp::StoreRamSpan { .. }
+            | OptOp::ZeroCacheLine { .. } => {
+                store_count += 1;
+                may_fault_any = true;
+            }
+            OptOp::LoadRam { .. }
+            | OptOp::LoadRamPair { .. }
+            | OptOp::LoadSpace { .. }
+            | OptOp::DivRem { .. }
+            | OptOp::UDiv128 { .. }
+            | OptOp::SDiv128 { .. }
+            | OptOp::BailIfNonZero { .. } => {
+                has_mem_after_store |= store_count > 0;
+                may_fault_any = true;
+            }
+            OptOp::Float { op: fop, .. }
+                if crate::tier2_float::float_may_bail_for(fop, strict_fp) =>
+            {
+                has_mem_after_store |= store_count > 0;
+                may_fault_any = true;
+            }
+            OptOp::FloatExt { kind, .. } if kind.may_bail(strict_fp) => {
+                has_mem_after_store |= store_count > 0;
+                may_fault_any = true;
+            }
+            OptOp::VecFloat { kind, flavor, .. } if kind.may_bail(flavor, strict_fp) => {
+                has_mem_after_store |= store_count > 0;
+                may_fault_any = true;
+            }
+            _ => {}
+        }
+    }
+    (store_count, has_mem_after_store, may_fault_any)
+}
+
+pub(crate) fn can_fallthrough_inst(ops: &[OptOp]) -> bool {
+    if ops.iter().any(|op| {
+        matches!(
+            *op,
+            OptOp::Branch {
+                target: BranchTarget::IntraOp(t),
+            } | OptOp::CBranch {
+                target: BranchTarget::IntraOp(t),
+                ..
+            } if t == ops.len()
+        )
+    }) {
+        return true;
+    }
+    match ops.last() {
+        Some(OptOp::Branch {
+            target: BranchTarget::ExternalPc(_),
+        })
+        | Some(OptOp::BranchInd { .. })
+        | Some(OptOp::ArmBranchInd { .. }) => false,
+        Some(OptOp::Branch {
+            target: BranchTarget::IntraOp(t),
+        }) => *t == ops.len(),
+        _ => true,
+    }
+}

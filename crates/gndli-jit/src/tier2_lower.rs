@@ -110,6 +110,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
     };
     let use_general_intra = has_intra && pred_guard.is_none();
     env.unique_vars.clear();
+    env.vec_uniques.clear();
     env.addr_bases.clear();
     env.lazy.clear_uniques();
     if let Some(sh) = &mut env.shadow {
@@ -215,6 +216,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
             }
             b.switch_to_block(op_blocks[op_idx]);
             env.reg_cache.entries.clear();
+            env.vec_uniques.clear();
             env.addr_bases.clear();
             if let Some(sh) = &mut env.shadow {
                 sh.clear_deferred_flags();
@@ -366,6 +368,89 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                     env.addr_bases.remove(offset, size);
                 }
                 write_dest(b, env, dst, res);
+                if may_bail {
+                    env.flush_reg_cache(b);
+                }
+            }
+            OptOp::FloatExt {
+                kind,
+                dst,
+                a,
+                b: b_op,
+                c: c_op,
+            } => {
+                let may_bail = kind.may_bail(env.strict_fp);
+                let bail_blk = if may_bail {
+                    env.flush_reg_cache(b);
+                    Some(*bail_blk_opt.get_or_insert_with(|| {
+                        let blk = b.create_block();
+                        b.set_cold_block(blk);
+                        blk
+                    }))
+                } else {
+                    None
+                };
+                let av = read_operand(b, env, a);
+                let bv = b_op.map(|r| read_operand(b, env, r));
+                let cv = c_op.map(|r| read_operand(b, env, r));
+                let res = crate::tier2_fp_ext::emit_float_ext_op(
+                    b,
+                    kind,
+                    dst.size(),
+                    crate::tier2_fp_ext::ScalarFpOps {
+                        a: av,
+                        b: bv,
+                        c: cv,
+                    },
+                    crate::tier2_fp_ext::ScalarFpCtx {
+                        bail_blk,
+                        strict_fp: env.strict_fp,
+                        caps: env.fp_caps,
+                    },
+                );
+                if let OptDest::Unique { offset, size } = dst {
+                    env.addr_bases.remove(offset, size);
+                }
+                write_dest(b, env, dst, res);
+                if may_bail {
+                    env.flush_reg_cache(b);
+                }
+            }
+            OptOp::VecFloat {
+                kind,
+                shape,
+                flavor,
+                dst,
+                a,
+                b: b_loc,
+                c: c_loc,
+            } => {
+                let may_bail = kind.may_bail(flavor, env.strict_fp)
+                    || (!kind.is_pure_move() && !env.fp_caps.has_simd128);
+                let bail_blk = if may_bail {
+                    env.flush_reg_cache(b);
+                    Some(*bail_blk_opt.get_or_insert_with(|| {
+                        let blk = b.create_block();
+                        b.set_cold_block(blk);
+                        blk
+                    }))
+                } else {
+                    None
+                };
+                crate::tier2_simd_fp::emit_vec_float_op(
+                    b,
+                    env,
+                    crate::tier2_simd_fp::VecFloatEmit {
+                        kind,
+                        shape,
+                        flavor,
+                        dst,
+                        a,
+                        b: b_loc,
+                        c: c_loc,
+                    },
+                    bail_blk,
+                );
                 if may_bail {
                     env.flush_reg_cache(b);
                 }
