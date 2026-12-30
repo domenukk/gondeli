@@ -47,7 +47,9 @@ const PAR_ATTR_DEFAULT_NORMAL_WB: u64 = 0xff;
 const MAIR_BYTE_BITS: u32 = 8;
 const MAIR_BYTE_MASK: u64 = 0xff;
 
-const KEY_CNTFRQ_EL0: u32 = 0x0003_3e00;
+/// Packed AArch64 system-register key for `CNTFRQ_EL0` (`S3_3_C14_C0_0`).
+pub const A64_KEY_CNTFRQ_EL0: u32 = 0x0003_3e00;
+const KEY_CNTFRQ_EL0: u32 = A64_KEY_CNTFRQ_EL0;
 const KEY_CNTPCT_EL0: u32 = 0x0003_3e01;
 const KEY_CNTVCT_EL0: u32 = 0x0003_3e02;
 pub(crate) const KEY_CNTVOFF_EL2: u32 = 0x0003_4e03;
@@ -581,7 +583,13 @@ fn read_a64_sysreg(
 ) -> u64 {
     let spurious = u64::from(GICV3_SPURIOUS_IRQ);
     match key {
-        KEY_CNTFRQ_EL0 => A64_DEFAULT_CNTFRQ_HZ,
+        KEY_CNTFRQ_EL0 => match extra_sysregs.lock() {
+            Ok(g) => g
+                .get(&KEY_CNTFRQ_EL0)
+                .copied()
+                .unwrap_or(A64_DEFAULT_CNTFRQ_HZ),
+            Err(_p) => A64_DEFAULT_CNTFRQ_HZ,
+        },
         KEY_CNTPCT_EL0 => ctx.cpu.icount,
         KEY_CNTVCT_EL0 => {
             if ctx.isa.arch == ArchId::Aarch64 {
@@ -948,9 +956,19 @@ fn eval_a64_at(name: &str, vaddr: u64, ctx: &UserOpContext<'_>) -> u64 {
     }
 }
 
+/// Pack AArch64 `(op0, op1, crn, crm, op2)` coordinates into the 20-bit `extra_sysregs` key.
+#[must_use]
+pub const fn encode_a64_sysreg_key(op0: u8, op1: u8, crn: u8, crm: u8, op2: u8) -> u32 {
+    (((op0 & 0xf) as u32) << 16)
+        | (((op1 & 0xf) as u32) << 12)
+        | (((crn & 0xf) as u32) << 8)
+        | (((crm & 0xf) as u32) << 4)
+        | ((op2 & 0xf) as u32)
+}
+
 fn pack_a64_sysreg_key(args: &[Value]) -> u32 {
-    let b = |i: usize| args.get(i).map_or(0, |v| (v.as_u64() as u32) & 0xf);
-    (b(0) << 16) | (b(1) << 12) | (b(2) << 8) | (b(3) << 4) | b(4)
+    let b = |i: usize| args.get(i).map_or(0, |v| (v.as_u64() as u8) & 0xf);
+    encode_a64_sysreg_key(b(0), b(1), b(2), b(3), b(4))
 }
 
 fn eval_x86_cpuid(leaf: u32, subleaf: u32) -> [u8; 16] {

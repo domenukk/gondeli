@@ -311,6 +311,20 @@ impl BusRouter {
         self.contains(addr) || self.stub_overrides.iter().any(|s| s.covers(addr, 1))
     }
 
+    /// Return `(base, size)` of the mapped peripheral or stub override covering `addr`, if any.
+    #[must_use]
+    pub(crate) fn covering_range_or_stub(&self, addr: u64) -> Option<(u64, u64)> {
+        if let Some(idx) = self.find_mapping_idx(addr, 1)
+            && let Some(mapping) = self.mappings.get(idx)
+        {
+            return Some((mapping.base, mapping.size));
+        }
+        self.stub_overrides
+            .iter()
+            .find(|s| s.covers(addr, 1))
+            .map(|s| (s.start, s.size))
+    }
+
     /// Return `true` if `[addr, addr + len)` overlaps any mapped peripheral or stub override.
     #[must_use]
     pub fn overlaps_any(&self, addr: u64, len: u64) -> bool {

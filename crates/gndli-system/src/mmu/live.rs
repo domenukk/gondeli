@@ -146,6 +146,12 @@ impl MmuExecCtx {
         }
     }
 
+    /// Return the most recent recorded AArch64 translation fault without consuming it.
+    #[must_use]
+    pub(crate) fn peek_last_a64_fault(&self) -> Option<A64FaultRecord> {
+        A64FaultRecord::unpack(self.last_a64_fault.load(Ordering::Acquire))
+    }
+
     /// Consume and return the most recent recorded AArch64 translation fault, if any.
     #[must_use]
     pub(crate) fn take_last_a64_fault(&self) -> Option<A64FaultRecord> {

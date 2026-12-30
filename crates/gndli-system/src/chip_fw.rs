@@ -15,8 +15,13 @@ use crate::error::{SysError, SysExit};
 use crate::firewall_ip::{FirewalledPhysMem, IommuPhysMem, VirtioDmaConfig};
 use crate::mmu::{Aarch64GuardedExt, Armv7LpaeMmu, ChipTranslator, GuardedLevel, SoftMmuPhys};
 use crate::periph::VirtioMmio;
+use crate::sys_userops::A64_KEY_CNTFRQ_EL0;
 use crate::trust::{AccessKind, BusTxn, FirewallRange, InitiatorId};
 use crate::world_taint::WorldTaintTracker;
+
+/// MMIO apertures strictly larger than `1 MiB` defer SoftMMU watchpoint page materialization
+/// until first guest touch so multi-gigabyte PCIe/SoC regions map in `O(1)` time and memory.
+pub const LAZY_MMIO_OVERLAY_THRESHOLD: u64 = 1024 * 1024;
 
 impl Chip {
     /// Update this chip's nominal clock frequency in Hz (clamped to `>= 1`).
@@ -37,6 +42,132 @@ impl Chip {
         self.guarded_ext
             .as_ref()
             .map_or(GuardedLevel::None, Aarch64GuardedExt::active_guarded_level)
+    }
+
+    /// Configure the AArch64 `CNTFRQ_EL0` generic-timer frequency reported to guest `MRS` reads.
+    pub fn set_a64_cntfrq_hz(&mut self, hz: u64) {
+        self.set_a64_sysreg(A64_KEY_CNTFRQ_EL0, hz);
+    }
+
+    /// Set a synthetic/IMPDEF AArch64 system register keyed by [`crate::encode_a64_sysreg_key`].
+    pub fn set_a64_sysreg(&mut self, key: u32, val: u64) {
+        if let Ok(mut guard) = self.extra_sysregs.lock() {
+            let _prev = guard.insert(key, val);
+        }
+    }
+
+    /// Read a synthetic/IMPDEF AArch64 system register keyed by [`crate::encode_a64_sysreg_key`].
+    #[must_use]
+    pub fn a64_sysreg(&self, key: u32) -> Option<u64> {
+        match self.extra_sysregs.lock() {
+            Ok(guard) => guard.get(&key).copied(),
+            Err(_poisoned) => None,
+        }
+    }
+
+    pub(crate) fn check_peripheral_no_ram_overlap(
+        &self,
+        base: u64,
+        size: u64,
+    ) -> Result<(), crate::error::SysError> {
+        let end = checked_end(base, size)?;
+        if self
+            .ram_ranges
+            .iter()
+            .any(|&(rb, rs, _)| base < rb.saturating_add(rs) && rb < end)
+        {
+            return Err(crate::error::SysError::Bus(BusError::Overlap {
+                start: base,
+                size,
+                existing: "mapped RAM/SRAM".to_string(),
+            }));
+        }
+        let space = self.default_space();
+        if self
+            .emu
+            .mmu()
+            .shared_ram_regions()
+            .iter()
+            .any(|att| att.space == space && base < att.end && att.base < end)
+        {
+            return Err(crate::error::SysError::Bus(BusError::Overlap {
+                start: base,
+                size,
+                existing: "shared RAM".to_string(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_mmio_overlay_impl(
+        &mut self,
+        base: u64,
+        size: u64,
+    ) -> Result<(), crate::error::SysError> {
+        if size > LAZY_MMIO_OVERLAY_THRESHOLD {
+            self.has_lazy_mmio_aperture = true;
+            return Ok(());
+        }
+        let space = self.default_space();
+        let perms = gndli_emu::PagePerm::RW
+            | gndli_emu::PagePerm::INIT
+            | gndli_emu::PagePerm::READ_WATCH
+            | gndli_emu::PagePerm::WRITE_WATCH;
+        self.emu
+            .mmu_mut()
+            .map_range(Address::new(space, base), size, perms)
+            .map_err(|f| crate::error::SysError::InvalidConfig(f.to_string()))
+    }
+
+    pub(crate) fn try_materialize_lazy_mmio_page(&mut self, fault_addr: Address) -> bool {
+        if !self.has_lazy_mmio_aperture || fault_addr.space != self.default_space() {
+            return false;
+        }
+        let space = self.default_space();
+        let pa = if self.emu.mmu().paging_enabled() {
+            if let Some(ChipTranslator::Aarch64(ref tr)) = self.translator
+                && tr.ctx.peek_last_a64_fault().is_some()
+            {
+                return false;
+            }
+            match self
+                .translate_captured_va(fault_addr.offset, false)
+                .or_else(|| self.translate_captured_va(fault_addr.offset, true))
+            {
+                Some(pa) => pa,
+                None => return false,
+            }
+        } else {
+            fault_addr.offset
+        };
+        let Some((map_base, map_size)) = self.bus.covering_range_or_stub(pa) else {
+            return false;
+        };
+        let mut probe = [0u8; 1];
+        if self
+            .emu
+            .mmu()
+            .read_phys_raw(Address::new(space, pa), &mut probe)
+            .is_ok()
+        {
+            return false;
+        }
+        let page_mask = (gndli_emu::PAGE_SIZE as u64) - 1;
+        let page_lo = pa & !page_mask;
+        let page_hi = page_lo.saturating_add(gndli_emu::PAGE_SIZE as u64);
+        let lo = page_lo.max(map_base);
+        let hi = page_hi.min(map_base.saturating_add(map_size));
+        if hi <= lo {
+            return false;
+        }
+        let perms = gndli_emu::PagePerm::RW
+            | gndli_emu::PagePerm::INIT
+            | gndli_emu::PagePerm::READ_WATCH
+            | gndli_emu::PagePerm::WRITE_WATCH;
+        self.emu
+            .mmu_mut()
+            .map_range(Address::new(space, lo), hi - lo, perms)
+            .is_ok()
     }
 
     /// Synchronize write watchpoints for the attached [`Aarch64GuardedExt`]'s `ro_ranges`

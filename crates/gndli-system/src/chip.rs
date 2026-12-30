@@ -161,6 +161,7 @@ pub struct Chip {
     pub(crate) cortex_m_rt: Option<Arc<crate::periph::cortex_m::CortexMRuntime>>,
     pub(crate) has_user_code_injector: bool,
     pub(crate) has_virtio_device: bool,
+    pub(crate) has_lazy_mmio_aperture: bool,
     pub(crate) sanitizer_suite: Option<Arc<Mutex<crate::kmemleak::SysSanitizerSuite>>>,
     pub(crate) sanitizer_hooks_active: bool,
 }
@@ -262,6 +263,7 @@ impl Chip {
             cortex_m_rt: None,
             has_user_code_injector: false,
             has_virtio_device: false,
+            has_lazy_mmio_aperture: false,
             sanitizer_suite: None,
             sanitizer_hooks_active: false,
         };
@@ -690,23 +692,12 @@ impl Chip {
         device: Box<dyn Peripheral>,
     ) -> Result<(), SysError> {
         let size = device.size();
-        let end = checked_end(base, size)?;
-        if self
-            .ram_ranges
-            .iter()
-            .any(|&(rb, rs, _)| base < rb.saturating_add(rs) && rb < end)
-        {
-            return Err(SysError::Bus(BusError::Overlap {
-                start: base,
-                size,
-                existing: "mapped RAM/SRAM".to_string(),
-            }));
-        }
+        self.check_peripheral_no_ram_overlap(base, size)?;
         if device.as_any().is::<crate::periph::VirtioMmio>() {
             self.has_virtio_device = true;
         }
         self.bus.map(base, device)?;
-        self.install_mmio_overlay(base, size)
+        self.install_mmio_overlay_impl(base, size)
     }
 
     /// Register an explicit [`StubOverride`] and install its SoftMMU watchpoint overlay.
@@ -721,12 +712,7 @@ impl Chip {
     }
 
     fn install_mmio_overlay(&mut self, base: u64, size: u64) -> Result<(), SysError> {
-        let space = self.default_space();
-        let perms = PagePerm::RW | PagePerm::INIT | PagePerm::READ_WATCH | PagePerm::WRITE_WATCH;
-        self.emu
-            .mmu_mut()
-            .map_range(Address::new(space, base), size, perms)
-            .map_err(|f| SysError::InvalidConfig(f.to_string()))
+        self.install_mmio_overlay_impl(base, size)
     }
 
     /// Register a debugger/user watchpoint (separate from internal MMIO overlay watchpoints).
@@ -1146,6 +1132,9 @@ impl Chip {
                         addr,
                         kind: MemFaultKind::Unmapped,
                     } => {
+                        if self.try_materialize_lazy_mmio_page(addr) {
+                            break 'dispatch;
+                        }
                         if self.sync_guest_paging_regs()?
                             || self.try_deliver_riscv_trap(addr, MemFaultKind::Unmapped)
                             || self.try_deliver_a64_abort(addr, MemFaultKind::Unmapped)

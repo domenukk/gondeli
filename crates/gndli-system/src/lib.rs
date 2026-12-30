@@ -67,6 +67,7 @@ pub mod trust;
 pub mod world;
 pub mod world_taint;
 
+pub use a64_sys_dec::Aarch64SysDecoder;
 pub use attack::{
     CtLeak, CtTrace, CtVerify, DmaToctouDetector, DmaToctouFinding, EccResult, GlitchHit,
     GlitchKind, HsiaoEcc72, MAX_ATTACK_TRACKED_ENTRIES, MAX_ROWHAMMER_ROWS, RevizorMrt,
@@ -100,6 +101,7 @@ pub use bus::{
     BusError, BusMappingInfo, BusRouter, Peripheral, StubPeripheral, UnmodeledPeripheral,
     checked_end,
 };
+pub use chip_fw::LAZY_MMIO_OVERLAY_THRESHOLD;
 pub use chip_snap::FastCoreSnapshot;
 pub use chip_traps_a64::{A64_INSN_GENTER, A64_INSN_GEXIT};
 pub use chip_ttd::ChipReplayBridge;
@@ -265,6 +267,7 @@ pub use sys_sanitizers::{
     MAX_USER_IPC_BYTES, SharedCrossChipTsan, SharedKmsan, TsanAccess, UserProcessChipNode,
     UserProcessSnapshot,
 };
+pub use sys_userops::{A64_KEY_CNTFRQ_EL0, encode_a64_sysreg_key};
 pub use time::{
     ChipId, DEFAULT_QUANTUM_PS, DeterminismMode, DeviceId, EventId, EventKind, EventQueue,
     PICOSECONDS_PER_MS, PICOSECONDS_PER_NS, PICOSECONDS_PER_SECOND, PICOSECONDS_PER_US,

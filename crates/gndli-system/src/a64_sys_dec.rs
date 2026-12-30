@@ -41,10 +41,11 @@ pub(crate) const A64_SYNC_DIRTY_USEROP_NAME: &str = "__gndli_a64_sync_dirty";
 
 /// Thin [`Decoder`] adapter intercepting AArch64 `DAIF`, `NZCV`, `CPACR_EL1`/`CPTR_EL2`, and EL3
 /// system-register access instructions.
-pub(crate) struct Aarch64SysDecoder {
+pub struct Aarch64SysDecoder {
     inner: Arc<dyn Decoder>,
     isa: IsaInfo,
     digest: [u8; 32],
+    allow_impdef_op1_6: bool,
     daif_uid: UserOpId,
     fp_ctl_uid: UserOpId,
     fp_chk_uid: UserOpId,
@@ -62,7 +63,17 @@ pub(crate) struct Aarch64SysDecoder {
 impl Aarch64SysDecoder {
     /// Wrap `inner` when its architecture is little-endian AArch64; otherwise return unchanged.
     #[must_use]
-    pub(crate) fn wrap(inner: Arc<dyn Decoder>) -> Arc<dyn Decoder> {
+    pub fn wrap(inner: Arc<dyn Decoder>) -> Arc<dyn Decoder> {
+        Self::wrap_with_impdef_op1_6(inner, false)
+    }
+
+    /// Wrap `inner` with optional passthrough for `IMPLEMENTATION DEFINED` `op1 == 6` system
+    /// registers (`CRn` in `{11, 15}`, e.g. `S3_6_C15_*`), which some SoCs allow below `EL3`.
+    #[must_use]
+    pub fn wrap_with_impdef_op1_6(
+        inner: Arc<dyn Decoder>,
+        allow_impdef_op1_6: bool,
+    ) -> Arc<dyn Decoder> {
         let base_isa = inner.isa_info();
         if base_isa.arch != ArchId::Aarch64 || base_isa.endian != Endianness::Little {
             return inner;
@@ -81,13 +92,15 @@ impl Aarch64SysDecoder {
         let cptr_vn = isa.registers.varnode_by_name("cptr_el2");
         let hcr_vn = isa.registers.varnode_by_name("hcr_el2");
         let mut h = blake3::Hasher::new();
-        h.update(b"gndli-a64-sys-dec-v5\0");
+        h.update(b"gndli-a64-sys-dec-v6\0");
+        h.update(&[u8::from(allow_impdef_op1_6)]);
         h.update(&inner.spec_digest());
         let digest = *h.finalize().as_bytes();
         Arc::new(Self {
             inner,
             isa,
             digest,
+            allow_impdef_op1_6,
             daif_uid,
             fp_ctl_uid,
             fp_chk_uid,
@@ -328,8 +341,12 @@ impl Decoder for Aarch64SysDecoder {
             );
             return Ok(d);
         }
-        // EL3-only MRS/MSR (`op0` in {2, 3}, `op1 == 6`): trap as EC=0x00 below EL3.
-        if (word & 0xffd7_0000) == 0xd516_0000 {
+        // EL3-only MRS/MSR (`op0` in {2, 3}, `op1 == 6`): trap as EC=0x00 below EL3 unless
+        // `allow_impdef_op1_6` is enabled and `op0 == 3` with IMPDEF `CRn` (`11` or `15`).
+        let is_op0_3 = ((word >> 19) & 1) == 1;
+        let crn = (word >> 12) & 0xf;
+        let skip_impdef = self.allow_impdef_op1_6 && is_op0_3 && (crn == 11 || crn == 15);
+        if (word & 0xffd7_0000) == 0xd516_0000 && !skip_impdef {
             d.ops.insert(
                 0,
                 PcodeInst {

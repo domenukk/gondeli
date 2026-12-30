@@ -129,10 +129,13 @@ pub fn read_simplefb_rgba_with_format(
     let chip = machine
         .chip(chip_id)
         .ok_or(SysError::UnknownChip(chip_id))?;
-    let in_ram = chip
-        .ram_ranges()
-        .iter()
-        .any(|&(b, s, _)| cfg.base >= b && end <= b.saturating_add(s));
+    let in_ram =
+        chip.ram_ranges()
+            .iter()
+            .any(|&(b, s, _)| cfg.base >= b && end <= b.saturating_add(s))
+            || chip.emu().mmu().shared_ram_regions().iter().any(|att| {
+                att.space == chip.default_space() && cfg.base >= att.base && end <= att.end
+            });
     if !in_ram {
         return Err(SysError::InvalidConfig(format!(
             "simple-framebuffer range {:#x}+{len:#x} falls outside {chip_id} RAM",
