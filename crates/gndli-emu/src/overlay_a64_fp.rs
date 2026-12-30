@@ -12,6 +12,11 @@ use rustc_apfloat::ieee::{Double, DoubleS, Half, HalfS, IeeeFloat, Semantics, Si
 use rustc_apfloat::{Float, FloatConvert, Round, Status};
 
 use crate::error::EmuExit;
+use crate::fp_fast::{
+    from_ap_round, merge_status, to_ap_round, try_fast_fma_bytes, try_fast_fp_bytes_to_int,
+    try_fast_ieee_minmax_bytes, try_fast_int_to_fp_bytes, try_fast_rint_bytes,
+};
+use crate::overlay_avx::{read_lane_u64, set_opt_reg};
 use crate::overlay_handlers::{UserOpContext, UserOpOutcome};
 use crate::state::{FpConfig, FpFlags, RoundingMode};
 use crate::value::Value;
@@ -26,18 +31,14 @@ const FPSR_WRITABLE_MASK: u64 = 0x0800_009f;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FpElem {
-    F16,
-    F32,
-    F64,
+    F16 = 2,
+    F32 = 4,
+    F64 = 8,
 }
 
 impl FpElem {
     const fn bytes(self) -> usize {
-        match self {
-            Self::F16 => 2,
-            Self::F32 => 4,
-            Self::F64 => 8,
-        }
+        self as usize
     }
     const fn from_ftype(ft: u32) -> Option<Self> {
         match ft {
@@ -84,62 +85,36 @@ struct FpTraits {
     frac_bits: u32,
 }
 
-const fn traits(qbit: u64, default_qnan: u64, exp_bits: u32, frac_bits: u32) -> FpTraits {
-    FpTraits {
-        qbit,
-        default_qnan,
-        exp_bits,
-        frac_bits,
-    }
-}
-
-const TRAITS_F16: FpTraits = traits(1 << 9, 0x7e00, 5, 10);
-const TRAITS_F32: FpTraits = traits(1 << 22, 0x7fc0_0000, 8, 23);
-const TRAITS_F64: FpTraits = traits(1 << 51, 0x7ff8_0000_0000_0000, 11, 52);
-
-#[derive(Clone, Copy)]
-struct RintSpec {
-    rm: Round,
-    exact: bool,
-    int_bits: Option<u32>,
-}
-
-#[derive(Clone, Copy)]
-struct CvtIntSpec {
-    rm: Round,
-    unsigned: bool,
-    width: u32,
-    fbits: u32,
-}
+const TRAITS_F16: FpTraits = FpTraits {
+    qbit: 1 << 9,
+    default_qnan: 0x7e00,
+    exp_bits: 5,
+    frac_bits: 10,
+};
+const TRAITS_F32: FpTraits = FpTraits {
+    qbit: 1 << 22,
+    default_qnan: 0x7fc0_0000,
+    exp_bits: 8,
+    frac_bits: 23,
+};
+const TRAITS_F64: FpTraits = FpTraits {
+    qbit: 1 << 51,
+    default_qnan: 0x7ff8_0000_0000_0000,
+    exp_bits: 11,
+    frac_bits: 52,
+};
 
 #[derive(Clone, Copy)]
-struct FmaSpec {
-    neg_n: bool,
-    neg_a: bool,
-}
+struct RintSpec(Round, bool, Option<u32>);
 
 #[derive(Clone, Copy)]
-struct MinMaxSpec {
-    is_max: bool,
-    is_num: bool,
-}
+struct CvtIntSpec(Round, bool, u32, u32);
 
-const fn cvt_spec(rm: Round, unsigned: bool, width: u32, fbits: u32) -> CvtIntSpec {
-    CvtIntSpec {
-        rm,
-        unsigned,
-        width,
-        fbits,
-    }
-}
+#[derive(Clone, Copy)]
+struct FmaSpec(bool, bool);
 
-const fn fma_spec(neg_n: bool, neg_a: bool) -> FmaSpec {
-    FmaSpec { neg_n, neg_a }
-}
-
-const fn mm_spec(is_max: bool, is_num: bool) -> MinMaxSpec {
-    MinMaxSpec { is_max, is_num }
-}
+#[derive(Clone, Copy)]
+struct MinMaxSpec(bool, bool);
 
 #[derive(Clone, Copy)]
 struct SigShift {
@@ -150,8 +125,8 @@ struct SigShift {
 #[derive(Clone, Copy)]
 enum MiscOp {
     Rint(RintSpec),
-    ToInt { rm: Round, unsigned: bool },
-    FromInt { unsigned: bool },
+    ToInt(Round, bool),
+    FromInt(bool),
 }
 
 macro_rules! dispatch_fp {
@@ -162,16 +137,6 @@ macro_rules! dispatch_fp {
             FpElem::F64 => $f::<DoubleS>($($arg,)+ TRAITS_F64),
         }
     };
-}
-
-const fn to_ap_round(mode: RoundingMode) -> Round {
-    match mode {
-        RoundingMode::NearestTiesToEven => Round::NearestTiesToEven,
-        RoundingMode::TowardPositive => Round::TowardPositive,
-        RoundingMode::TowardNegative => Round::TowardNegative,
-        RoundingMode::TowardZero => Round::TowardZero,
-        RoundingMode::NearestTiesToAway => Round::NearestTiesToAway,
-    }
 }
 
 fn read_fpcr(ctx: &UserOpContext<'_>) -> u64 {
@@ -196,68 +161,45 @@ fn write_fpcr(raw: u64, ctx: &mut UserOpContext<'_>) {
         _ => RoundingMode::NearestTiesToEven,
     };
     let fz = (val & FPCR_FZ_BIT) != 0;
-    ctx.cpu.fp.ftz = fz;
-    ctx.cpu.fp.daz = fz;
-    ctx.cpu.fp.default_nan = (val & FPCR_DN_BIT) != 0;
-    if ctx.isa.registers.by_name("fpcr").is_some() {
-        let _res = ctx.cpu.set_reg(ctx.isa, "fpcr", u128::from(val));
-    }
+    (ctx.cpu.fp.ftz, ctx.cpu.fp.daz, ctx.cpu.fp.default_nan) = (fz, fz, (val & FPCR_DN_BIT) != 0);
+    set_opt_reg(ctx, "fpcr", val);
 }
+
+const FPSR_MAP: [(u64, FpFlags); 6] = [
+    (0x01, FpFlags::INVALID_OP),
+    (0x02, FpFlags::DIV_BY_ZERO),
+    (0x04, FpFlags::OVERFLOW),
+    (0x08, FpFlags::UNDERFLOW),
+    (0x10, FpFlags::INEXACT),
+    (0x80, FpFlags::DENORMAL),
+];
 
 fn read_fpsr(ctx: &UserOpContext<'_>) -> u64 {
     let stored = ctx.cpu.get_reg(ctx.isa, "fpsr").unwrap_or(0) as u64;
-    let f = ctx.cpu.fp.flags;
-    let bits = u64::from(f.contains(FpFlags::INVALID_OP))
-        | (u64::from(f.contains(FpFlags::DIV_BY_ZERO)) << 1)
-        | (u64::from(f.contains(FpFlags::OVERFLOW)) << 2)
-        | (u64::from(f.contains(FpFlags::UNDERFLOW)) << 3)
-        | (u64::from(f.contains(FpFlags::INEXACT)) << 4)
-        | (u64::from(f.contains(FpFlags::DENORMAL)) << 7);
+    let mut bits = 0u64;
+    for (m, flag) in FPSR_MAP {
+        if ctx.cpu.fp.flags.contains(flag) {
+            bits |= m;
+        }
+    }
     ((stored & !FPSR_SYNC_MASK) | bits) & FPSR_WRITABLE_MASK
 }
 
 fn write_fpsr(raw: u64, ctx: &mut UserOpContext<'_>) {
     let val = raw & FPSR_WRITABLE_MASK;
     let mut f = FpFlags::empty();
-    let mut bit = |m: u64, flag: FpFlags| {
+    for (m, flag) in FPSR_MAP {
         if (val & m) != 0 {
             f |= flag;
         }
-    };
-    bit(0x01, FpFlags::INVALID_OP);
-    bit(0x02, FpFlags::DIV_BY_ZERO);
-    bit(0x04, FpFlags::OVERFLOW);
-    bit(0x08, FpFlags::UNDERFLOW);
-    bit(0x10, FpFlags::INEXACT);
-    bit(0x80, FpFlags::DENORMAL);
+    }
     ctx.cpu.fp.flags = f;
-    if ctx.isa.registers.by_name("fpsr").is_some() {
-        let _res = ctx.cpu.set_reg(ctx.isa, "fpsr", u128::from(val));
-    }
+    set_opt_reg(ctx, "fpsr", val);
 }
 
-fn merge_status(flags: &mut FpFlags, s: Status) {
-    let mut add = |st: Status, fl: FpFlags| {
-        if s.contains(st) {
-            *flags |= fl;
-        }
-    };
-    add(Status::INVALID_OP, FpFlags::INVALID_OP);
-    add(Status::DIV_BY_ZERO, FpFlags::DIV_BY_ZERO);
-    add(Status::OVERFLOW, FpFlags::OVERFLOW);
-    add(Status::UNDERFLOW, FpFlags::UNDERFLOW);
-    add(Status::INEXACT, FpFlags::INEXACT);
-}
-
+#[inline]
 fn read_lane(v: &Value, lane: usize, eb: usize) -> u64 {
-    let b = v.as_le_bytes();
-    let off = lane * eb;
-    let mut tmp = [0u8; 8];
-    if off < b.len() {
-        let n = eb.min(8).min(b.len() - off);
-        tmp[..n].copy_from_slice(&b[off..off + n]);
-    }
-    u64::from_le_bytes(tmp)
+    read_lane_u64(v.as_le_bytes(), lane * eb, eb)
 }
 
 fn map_lanes(out_len: u8, lanes: usize, eb: usize, mut f: impl FnMut(usize) -> u64) -> Value {
@@ -322,17 +264,15 @@ fn check_nan2<S: Semantics>(
     traits: FpTraits,
     fp: &mut FpConfig,
 ) -> Option<u64> {
-    if a.is_signaling() {
-        Some(process_nan(a_bits, true, traits, fp))
-    } else if b.is_signaling() {
-        Some(process_nan(b_bits, true, traits, fp))
-    } else if a.is_nan() {
-        Some(process_nan(a_bits, false, traits, fp))
-    } else if b.is_nan() {
-        Some(process_nan(b_bits, false, traits, fp))
-    } else {
-        None
+    if a.is_signaling() || b.is_signaling() {
+        let raw = if a.is_signaling() { a_bits } else { b_bits };
+        return Some(process_nan(raw, true, traits, fp));
     }
+    if a.is_nan() || b.is_nan() {
+        let raw = if a.is_nan() { a_bits } else { b_bits };
+        return Some(process_nan(raw, false, traits, fp));
+    }
+    None
 }
 
 const fn unpack_sig_shift(raw: u64, traits: FpTraits, fbits: u32) -> SigShift {
@@ -362,8 +302,9 @@ fn eval_rint_typed<S: Semantics>(
     fp: &mut FpConfig,
     traits: FpTraits,
 ) -> u64 {
+    let RintSpec(rm, exact, int_bits) = spec;
     let f = unpack_fz::<S>(bits, fp);
-    if let Some(int_bits) = spec.int_bits {
+    if let Some(int_bits) = int_bits {
         let min_f =
             IeeeFloat::<S>::from_i128_r(-(1i128 << (int_bits - 1)), Round::NearestTiesToEven).value;
         if f.is_nan() || f.is_infinite() {
@@ -373,7 +314,7 @@ fn eval_rint_typed<S: Semantics>(
         if f.is_zero() {
             return f.to_bits() as u64;
         }
-        let sa = f.round_to_integral(spec.rm);
+        let sa = f.round_to_integral(rm);
         let r = sa.value;
         if r.partial_cmp(&min_f) == Some(Ordering::Less)
             || !matches!(r.partial_cmp(&(-min_f)), Some(Ordering::Less))
@@ -392,11 +333,26 @@ fn eval_rint_typed<S: Semantics>(
     if f.is_infinite() || f.is_zero() {
         return f.to_bits() as u64;
     }
-    let sa = f.round_to_integral(spec.rm);
-    if spec.exact && sa.status.contains(Status::INEXACT) {
+    let sa = f.round_to_integral(rm);
+    if exact && sa.status.contains(Status::INEXACT) {
         fp.flags |= FpFlags::INEXACT;
     }
     sa.value.to_bits() as u64
+}
+
+fn eval_rint(elem: FpElem, bits: u64, spec: RintSpec, fp: &mut FpConfig) -> u64 {
+    if spec.2.is_none()
+        && let Some(r) = try_fast_rint_bytes(
+            elem.bytes(),
+            bits,
+            from_ap_round(spec.0),
+            spec.1,
+            &mut fp.flags,
+        )
+    {
+        return r;
+    }
+    dispatch_fp!(elem, eval_rint_typed, bits, spec, fp)
 }
 
 fn eval_fma_typed<S: Semantics>(
@@ -443,28 +399,60 @@ fn eval_fma(
     add_bits: u64,
     op1_bits: u64,
     op2_bits: u64,
-    spec: FmaSpec,
+    FmaSpec(neg_n, neg_a): FmaSpec,
     fp: &mut FpConfig,
 ) -> u64 {
     let sb = elem.sign_bit();
-    let a = add_bits ^ (u64::from(spec.neg_a) * sb);
-    let n = op1_bits ^ (u64::from(spec.neg_n) * sb);
-    dispatch_fp!(elem, eval_fma_typed, a, n, op2_bits, fp)
+    let (a, n) = (
+        add_bits ^ (u64::from(neg_a) * sb),
+        op1_bits ^ (u64::from(neg_n) * sb),
+    );
+    try_fast_fma_bytes(
+        elem.bytes(),
+        n,
+        op2_bits,
+        a,
+        fp.rounding_mode,
+        &mut fp.flags,
+    )
+    .unwrap_or_else(|| dispatch_fp!(elem, eval_fma_typed, a, n, op2_bits, fp))
+}
+
+fn eval_minmax(elem: FpElem, a: u64, b: u64, spec: MinMaxSpec, fp: &mut FpConfig) -> u64 {
+    try_fast_ieee_minmax_bytes(elem.bytes(), a, b, spec.0)
+        .unwrap_or_else(|| dispatch_fp!(elem, eval_minmax_typed, a, b, spec, fp))
+}
+
+fn eval_fp_to_fixed(elem: FpElem, bits: u64, spec: CvtIntSpec, fp: &mut FpConfig) -> u64 {
+    let CvtIntSpec(rm, unsigned, width, fbits) = spec;
+    if fbits == 0
+        && let Some(v) = try_fast_fp_bytes_to_int(
+            elem.bytes(),
+            bits,
+            from_ap_round(rm),
+            unsigned,
+            width,
+            &mut fp.flags,
+        )
+    {
+        return v & width_mask(width);
+    }
+    dispatch_fp!(elem, eval_fp_to_fixed_typed, bits, spec, fp)
 }
 
 fn eval_minmax_typed<S: Semantics>(
     a_bits: u64,
     b_bits: u64,
-    spec: MinMaxSpec,
+    MinMaxSpec(is_max, is_num): MinMaxSpec,
     fp: &mut FpConfig,
     traits: FpTraits,
 ) -> u64 {
     let (mut a, mut b) = (unpack_fz::<S>(a_bits, fp), unpack_fz::<S>(b_bits, fp));
     let (mut ra, mut rb) = (a_bits, b_bits);
-    if spec.is_num {
+    if is_num {
         let a_q = a.is_nan() && !a.is_signaling();
         let b_q = b.is_nan() && !b.is_signaling();
-        let rep = if spec.is_max {
+        let rep = if is_max {
             -IeeeFloat::<S>::INFINITY
         } else {
             IeeeFloat::<S>::INFINITY
@@ -481,11 +469,11 @@ fn eval_minmax_typed<S: Semantics>(
         return nan;
     }
     let pick_a = if a.is_zero() && b.is_zero() {
-        a.is_negative() ^ spec.is_max
+        a.is_negative() ^ is_max
     } else {
         match a.partial_cmp(&b) {
-            Some(Ordering::Less) => !spec.is_max,
-            Some(Ordering::Greater) => spec.is_max,
+            Some(Ordering::Less) => !is_max,
+            Some(Ordering::Greater) => is_max,
             _ => true,
         }
     };
@@ -502,18 +490,17 @@ const fn width_mask(width: u32) -> u64 {
 
 const fn sat_bound(neg: bool, unsigned: bool, width: u32) -> u64 {
     let mask = width_mask(width);
-    if unsigned {
-        if neg { 0 } else { mask }
-    } else if neg {
-        (1u64 << (width - 1)) & mask
-    } else {
-        ((1u64 << (width - 1)) - 1) & mask
+    match (unsigned, neg) {
+        (true, true) => 0,
+        (true, false) => mask,
+        (false, true) => (1u64 << (width - 1)) & mask,
+        (false, false) => ((1u64 << (width - 1)) - 1) & mask,
     }
 }
 
 fn eval_fp_to_fixed_typed<S: Semantics>(
     bits: u64,
-    spec: CvtIntSpec,
+    CvtIntSpec(rm, unsigned, width, fbits): CvtIntSpec,
     fp: &mut FpConfig,
     traits: FpTraits,
 ) -> u64 {
@@ -524,16 +511,16 @@ fn eval_fp_to_fixed_typed<S: Semantics>(
     }
     if f.is_infinite() {
         fp.flags |= FpFlags::INVALID_OP;
-        return sat_bound(f.is_negative(), spec.unsigned, spec.width);
+        return sat_bound(f.is_negative(), unsigned, width);
     }
     if f.is_zero() {
         return 0;
     }
     let sign = f.is_negative();
-    let ss = unpack_sig_shift(f.to_bits() as u64, traits, spec.fbits);
+    let ss = unpack_sig_shift(f.to_bits() as u64, traits, fbits);
     if ss.shift >= 65 {
         fp.flags |= FpFlags::INVALID_OP;
-        return sat_bound(sign, spec.unsigned, spec.width);
+        return sat_bound(sign, unsigned, width);
     }
     let (mut int_part, mut half_bit, mut sticky) = (0u128, false, false);
     if ss.shift >= 0 {
@@ -550,7 +537,7 @@ fn eval_fp_to_fixed_typed<S: Semantics>(
         }
     }
     let inexact = half_bit || sticky;
-    let round_up = match spec.rm {
+    let round_up = match rm {
         Round::NearestTiesToEven => half_bit && (sticky || (int_part & 1) != 0),
         Round::NearestTiesToAway => half_bit,
         Round::TowardPositive => !sign && inexact,
@@ -558,15 +545,15 @@ fn eval_fp_to_fixed_typed<S: Semantics>(
         Round::TowardZero => false,
     };
     let mag = int_part + u128::from(round_up);
-    let limit = match (spec.unsigned, sign) {
+    let limit = match (unsigned, sign) {
         (true, true) => 0u128,
-        (true, false) => (1u128 << spec.width) - 1,
-        (false, true) => 1u128 << (spec.width - 1),
-        (false, false) => (1u128 << (spec.width - 1)) - 1,
+        (true, false) => (1u128 << width) - 1,
+        (false, true) => 1u128 << (width - 1),
+        (false, false) => (1u128 << (width - 1)) - 1,
     };
     if mag > limit {
         fp.flags |= FpFlags::INVALID_OP;
-        return sat_bound(sign, spec.unsigned, spec.width);
+        return sat_bound(sign, unsigned, width);
     }
     if inexact {
         fp.flags |= FpFlags::INEXACT;
@@ -576,7 +563,7 @@ fn eval_fp_to_fixed_typed<S: Semantics>(
     } else {
         mag as u64
     };
-    out & width_mask(spec.width)
+    out & width_mask(width)
 }
 
 fn scale_pow2_neg(bits: u64, traits: FpTraits, shift: u32) -> u64 {
@@ -614,6 +601,18 @@ fn eval_fixed_to_fp(
     let masked = raw & width_mask(int_width);
     if masked == 0 {
         return 0;
+    }
+    if fbits == 0
+        && let Some(r) = try_fast_int_to_fp_bytes(
+            elem.bytes(),
+            masked,
+            unsigned,
+            int_width,
+            fp.rounding_mode,
+            &mut fp.flags,
+        )
+    {
+        return r;
     }
     let s128 = match int_width {
         16 => i128::from(masked as i16),
@@ -690,24 +689,19 @@ fn eval_fjcvtzs(bits: u64, fp: &mut FpConfig) -> u64 {
 
 fn rint_spec_by_code(code: u32, fp: &FpConfig) -> Option<RintSpec> {
     let d = to_ap_round(fp.rounding_mode);
-    let (rm, exact, int_bits) = match code {
-        0 => (Round::NearestTiesToEven, false, None),
-        1 => (Round::TowardPositive, false, None),
-        2 => (Round::TowardNegative, false, None),
-        3 => (Round::TowardZero, false, None),
-        4 => (Round::NearestTiesToAway, false, None),
-        5 => (d, true, None),
-        6 => (d, false, None),
-        7 => (Round::TowardZero, true, Some(32)),
-        8 => (d, true, Some(32)),
-        9 => (Round::TowardZero, true, Some(64)),
-        10 => (d, true, Some(64)),
+    Some(match code {
+        0 => RintSpec(Round::NearestTiesToEven, false, None),
+        1 => RintSpec(Round::TowardPositive, false, None),
+        2 => RintSpec(Round::TowardNegative, false, None),
+        3 => RintSpec(Round::TowardZero, false, None),
+        4 => RintSpec(Round::NearestTiesToAway, false, None),
+        5 => RintSpec(d, true, None),
+        6 => RintSpec(d, false, None),
+        7 => RintSpec(Round::TowardZero, true, Some(32)),
+        8 => RintSpec(d, true, Some(32)),
+        9 => RintSpec(Round::TowardZero, true, Some(64)),
+        10 => RintSpec(d, true, Some(64)),
         _ => return None,
-    };
-    Some(RintSpec {
-        rm,
-        exact,
-        int_bits,
     })
 }
 
@@ -735,10 +729,10 @@ fn misc_op_from_neon(u: bool, op_hi: u32, opc: u32, fp: &FpConfig) -> Option<Mis
         (0, 0x1b) => Round::TowardNegative,
         (1, 0x1b) => Round::TowardZero,
         (0, 0x1c) => Round::NearestTiesToAway,
-        (0, 0x1d) => return Some(MiscOp::FromInt { unsigned: u }),
+        (0, 0x1d) => return Some(MiscOp::FromInt(u)),
         _ => return None,
     };
-    Some(MiscOp::ToInt { rm, unsigned: u })
+    Some(MiscOp::ToInt(rm, u))
 }
 
 /// Dispatch one `aarch64_fp_exec(word, src1, [src2], [src3])` `CALLOTHER` user-op.
@@ -807,16 +801,21 @@ fn exec_scalar_fma(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) ->
         return None;
     }
     let elem = FpElem::from_ftype((word >> 22) & 3)?;
-    let o1 = ((word >> 21) & 1) != 0;
-    let o0 = ((word >> 15) & 1) != 0;
-    let eb = elem.bytes();
-    let spec = fma_spec(o1 ^ o0, o1);
+    let (o1, o0, eb) = (
+        ((word >> 21) & 1) != 0,
+        ((word >> 15) & 1) != 0,
+        elem.bytes(),
+    );
     let (a, n, m) = (
         read_lane(&args[3], 0, eb),
         read_lane(&args[1], 0, eb),
         read_lane(&args[2], 0, eb),
     );
-    map1(out_len, eb, eval_fma(elem, a, n, m, spec, fp))
+    map1(
+        out_len,
+        eb,
+        eval_fma(elem, a, n, m, FmaSpec(o1 ^ o0, o1), fp),
+    )
 }
 
 fn exec_scalar_1e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Option<Value> {
@@ -835,25 +834,22 @@ fn exec_scalar_1e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> 
             _ => return None,
         };
         let spec = rint_spec_by_code(code, fp)?;
-        return map1(
-            out_len,
-            eb,
-            dispatch_fp!(elem, eval_rint_typed, s1, spec, fp),
-        );
+        return map1(out_len, eb, eval_rint(elem, s1, spec, fp));
     }
     if sf == 0 && (word & 0x0020_cc00) == 0x0020_4800 && args.len() >= 3 {
         let op = (word >> 12) & 3;
-        let spec = mm_spec((op & 1) == 0, (op & 2) != 0);
-        let s2 = read_lane(&args[2], 0, eb);
+        let spec = MinMaxSpec((op & 1) == 0, (op & 2) != 0);
         return map1(
             out_len,
             eb,
-            dispatch_fp!(elem, eval_minmax_typed, s1, s2, spec, fp),
+            eval_minmax(elem, s1, read_lane(&args[2], 0, eb), spec, fp),
         );
     }
-    let rmode = (word >> 19) & 3;
-    let opcode = (word >> 16) & 7;
-    let width = if sf != 0 { 64 } else { 32 };
+    let (rmode, opcode, width) = (
+        (word >> 19) & 3,
+        (word >> 16) & 7,
+        if sf != 0 { 64 } else { 32 },
+    );
     if (word & 0x0020_fc00) == 0x0020_0000 {
         if sf == 0 && elem == FpElem::F64 && rmode == 3 && opcode == 6 {
             return Some(Value::from_u64(eval_fjcvtzs(s1, fp), out_len.max(8)));
@@ -866,14 +862,16 @@ fn exec_scalar_1e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> 
             (0, 4) => Round::NearestTiesToAway,
             _ => return None,
         };
-        let spec = cvt_spec(rm, (opcode & 1) != 0, width, 0);
-        let v = dispatch_fp!(elem, eval_fp_to_fixed_typed, s1, spec, fp);
-        return Some(Value::from_u64(v, out_len.max(1)));
+        let spec = CvtIntSpec(rm, (opcode & 1) != 0, width, 0);
+        return Some(Value::from_u64(
+            eval_fp_to_fixed(elem, s1, spec, fp),
+            out_len.max(1),
+        ));
     }
     if (word & 0x0020_0000) == 0 {
         let fbits = 64 - ((word >> 10) & 0x3f);
         if rmode == 3 && (opcode == 0 || opcode == 1) {
-            let spec = cvt_spec(Round::TowardZero, opcode == 1, width, fbits);
+            let spec = CvtIntSpec(Round::TowardZero, opcode == 1, width, fbits);
             let v = dispatch_fp!(elem, eval_fp_to_fixed_typed, s1, spec, fp);
             return Some(Value::from_u64(v, out_len.max(1)));
         }
@@ -889,9 +887,11 @@ fn exec_neon_0e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
     if args.len() < 2 {
         return None;
     }
-    let q_bit = ((word >> 30) & 1) != 0;
-    let u_bit = ((word >> 29) & 1) != 0;
-    let is_scalar = ((word >> 28) & 1) != 0;
+    let (q_bit, u_bit, is_scalar) = (
+        ((word >> 30) & 1) != 0,
+        ((word >> 29) & 1) != 0,
+        ((word >> 28) & 1) != 0,
+    );
     let is_misc_h = (word & 0x007e_0c00) == 0x0078_0800;
     if (word & 0x003e_0c00) == 0x0020_0800 || is_misc_h {
         let elem = FpElem::from_neon(is_misc_h, word);
@@ -901,12 +901,11 @@ fn exec_neon_0e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
         return Some(map_lanes(out_len, lanes, eb, |l| {
             let src = read_lane(&args[1], l, eb);
             match op {
-                MiscOp::Rint(spec) => dispatch_fp!(elem, eval_rint_typed, src, spec, fp),
-                MiscOp::ToInt { rm, unsigned } => {
-                    let spec = cvt_spec(rm, unsigned, width, 0);
-                    dispatch_fp!(elem, eval_fp_to_fixed_typed, src, spec, fp)
+                MiscOp::Rint(spec) => eval_rint(elem, src, spec, fp),
+                MiscOp::ToInt(rm, u) => {
+                    eval_fp_to_fixed(elem, src, CvtIntSpec(rm, u, width, 0), fp)
                 }
-                MiscOp::FromInt { unsigned } => eval_fixed_to_fp(elem, src, width, unsigned, 0, fp),
+                MiscOp::FromInt(u) => eval_fixed_to_fp(elem, src, width, u, 0, fp),
             }
         }));
     }
@@ -918,10 +917,9 @@ fn exec_neon_0e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
     if ((word & 0x0020_fc00) == 0x0020_cc00 || is_fma_h) && args.len() >= 4 {
         let elem = FpElem::from_neon(is_fma_h, word);
         let (eb, lanes) = (elem.bytes(), lane_count(false, q_bit, elem));
-        let spec = fma_spec(op_bit, false);
+        let spec = FmaSpec(op_bit, false);
         return Some(map_lanes(out_len, lanes, eb, |l| {
-            let a = read_lane(&args[1], l, eb);
-            let n = read_lane(&args[2], l, eb);
+            let (a, n) = (read_lane(&args[1], l, eb), read_lane(&args[2], l, eb));
             eval_fma(elem, a, n, read_lane(&args[3], l, eb), spec, fp)
         }));
     }
@@ -934,20 +932,26 @@ fn exec_neon_0e(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
         };
         let elem = FpElem::from_neon(is_mm_h, word);
         let (eb, lanes) = (elem.bytes(), lane_count(false, q_bit, elem));
-        let spec = mm_spec(!op_bit, is_num);
+        let spec = MinMaxSpec(!op_bit, is_num);
         return Some(map_lanes(out_len, lanes, eb, |l| {
-            let a = read_lane(&args[1], l, eb);
-            let b = read_lane(&args[2], l, eb);
-            dispatch_fp!(elem, eval_minmax_typed, a, b, spec, fp)
+            eval_minmax(
+                elem,
+                read_lane(&args[1], l, eb),
+                read_lane(&args[2], l, eb),
+                spec,
+                fp,
+            )
         }));
     }
     None
 }
 
 fn exec_neon_0f(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Option<Value> {
-    let q_bit = ((word >> 30) & 1) != 0;
-    let u_bit = ((word >> 29) & 1) != 0;
-    let is_scalar = ((word >> 28) & 1) != 0;
+    let (q_bit, u_bit, is_scalar) = (
+        ((word >> 30) & 1) != 0,
+        ((word >> 29) & 1) != 0,
+        ((word >> 28) & 1) != 0,
+    );
     if !u_bit && (word & 0x0000_b400) == 0x0000_1000 && args.len() >= 4 {
         let sz = (word >> 22) & 3;
         let elem = match sz {
@@ -963,11 +967,19 @@ fn exec_neon_0f(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
             _ => h as usize,
         };
         let (eb, lanes) = (elem.bytes(), lane_count(is_scalar, q_bit, elem));
-        let rhs = read_lane(&args[3], idx, eb);
-        let spec = fma_spec(((word >> 14) & 1) != 0, false);
+        let (rhs, spec) = (
+            read_lane(&args[3], idx, eb),
+            FmaSpec(((word >> 14) & 1) != 0, false),
+        );
         return Some(map_lanes(out_len, lanes, eb, |i| {
-            let a = read_lane(&args[1], i, eb);
-            eval_fma(elem, a, read_lane(&args[2], i, eb), rhs, spec, fp)
+            eval_fma(
+                elem,
+                read_lane(&args[1], i, eb),
+                read_lane(&args[2], i, eb),
+                rhs,
+                spec,
+                fp,
+            )
         }));
     }
     let opc6 = (word >> 10) & 0x3f;
@@ -983,14 +995,16 @@ fn exec_neon_0f(word: u32, args: &[Value], out_len: u8, fp: &mut FpConfig) -> Op
             return None;
         };
         let (eb, lanes) = (elem.bytes(), lane_count(is_scalar, q_bit, elem));
-        let fbits = (eb as u32 * 16) - ((immh << 3) | ((word >> 16) & 7));
-        let width = (eb * 8) as u32;
+        let (fbits, width) = (
+            (eb as u32 * 16) - ((immh << 3) | ((word >> 16) & 7)),
+            (eb * 8) as u32,
+        );
         return Some(map_lanes(out_len, lanes, eb, |i| {
             let src = read_lane(&args[1], i, eb);
             if opc6 == 0x39 {
                 eval_fixed_to_fp(elem, src, width, u_bit, fbits, fp)
             } else {
-                let spec = cvt_spec(Round::TowardZero, u_bit, width, fbits);
+                let spec = CvtIntSpec(Round::TowardZero, u_bit, width, fbits);
                 dispatch_fp!(elem, eval_fp_to_fixed_typed, src, spec, fp)
             }
         }));
@@ -1130,16 +1144,12 @@ pub(crate) fn try_handle_neon_fp_userop(
         return Ok(None);
     };
     let fp = &mut ctx.cpu.fp;
-    let spec = mm_spec(name.contains("max"), name.contains("nm"));
+    let spec = MinMaxSpec(name.contains("max"), name.contains("nm"));
     let mut fid = ExecutionFidelity::Architectural;
     let val = match name {
         "NEON_fminp" | "NEON_fmaxp" | "NEON_fminnmp" | "NEON_fmaxnmp" if args.len() == 2 => {
-            let a = read_lane(&args[0], 0, eb);
-            let b = read_lane(&args[0], 1, eb);
-            Value::from_u64(
-                dispatch_fp!(elem, eval_minmax_typed, a, b, spec, fp),
-                out_len,
-            )
+            let (a, b) = (read_lane(&args[0], 0, eb), read_lane(&args[0], 1, eb));
+            Value::from_u64(eval_minmax(elem, a, b, spec, fp), out_len)
         }
         "NEON_fminp" | "NEON_fmaxp" | "NEON_fminnmp" | "NEON_fmaxnmp" => {
             let half = (total / eb).max(1) / 2;
@@ -1149,15 +1159,19 @@ pub(crate) fn try_handle_neon_fp_userop(
                 } else {
                     (&args[1], i - half)
                 };
-                let (a, b) = (read_lane(src, p * 2, eb), read_lane(src, p * 2 + 1, eb));
-                dispatch_fp!(elem, eval_minmax_typed, a, b, spec, fp)
+                eval_minmax(
+                    elem,
+                    read_lane(src, p * 2, eb),
+                    read_lane(src, p * 2 + 1, eb),
+                    spec,
+                    fp,
+                )
             })
         }
         "NEON_fminv" | "NEON_fmaxv" | "NEON_fminnmv" | "NEON_fmaxnmv" => {
             let mut acc = read_lane(&args[0], 0, eb);
             for l in 1..(args[0].len() / eb).max(1) {
-                let rhs = read_lane(&args[0], l, eb);
-                acc = dispatch_fp!(elem, eval_minmax_typed, acc, rhs, spec, fp);
+                acc = eval_minmax(elem, acc, read_lane(&args[0], l, eb), spec, fp);
             }
             Value::from_u64(acc, out_len)
         }

@@ -13,6 +13,13 @@ use rustc_apfloat::{Float, FloatConvert, Round, Status};
 
 use crate::error::EmuExit;
 use crate::float_ops::eval_float_op;
+use crate::fp_fast::{
+    FastBinOp, from_ap_round, is_normal_or_zero_f32, is_normal_or_zero_f64, merge_status,
+    to_ap_round, try_fast_bin_f32, try_fast_bin_f64, try_fast_cvt_f32_to_f64,
+    try_fast_cvt_f64_to_f32, try_fast_f64_to_int, try_fast_fma_f32, try_fast_fma_f64,
+    try_fast_int_to_f32, try_fast_int_to_f64, try_fast_rint_f32, try_fast_rint_f64,
+    try_fast_sqrt_f32, try_fast_sqrt_f64, try_fast_x86_minmax_f32, try_fast_x86_minmax_f64,
+};
 use crate::overlay_avx::{
     AvxOpIo, BITS_PER_BYTE, DWORD_BYTES, QWORD_BYTES, XMM_LANE_BYTES, arg_or_zero, binary_args,
     read_lane_u64, ternary_imm_args, try_exec_cvt_int, try_exec_scalar_vex, try_exec_vsqrt_scalar,
@@ -340,10 +347,19 @@ fn try_exec_fma3(
     let b = io.read_vn(p.b)?.as_u64();
     let c = io.read_vn(p.c)?.as_u64();
     let elem = p.dst.size as usize;
+    let fp = io.fp_mut();
     let bits = if elem == DWORD_BYTES {
-        fma_lane::<SingleS>(a, b, c, p.neg_prod, p.sub_c, io.fp_mut())
+        let a32 = (a as u32) ^ (u32::from(p.neg_prod) << 31);
+        let c32 = (c as u32) ^ (u32::from(p.sub_c) << 31);
+        try_fast_fma_f32(a32, b as u32, c32, fp.rounding_mode, &mut fp.flags).map_or_else(
+            || fma_lane::<SingleS>(a, b, c, p.neg_prod, p.sub_c, fp),
+            u64::from,
+        )
     } else {
-        fma_lane::<DoubleS>(a, b, c, p.neg_prod, p.sub_c, io.fp_mut())
+        let a64 = a ^ (u64::from(p.neg_prod) << 63);
+        let c64 = c ^ (u64::from(p.sub_c) << 63);
+        try_fast_fma_f64(a64, b, c64, fp.rounding_mode, &mut fp.flags)
+            .unwrap_or_else(|| fma_lane::<DoubleS>(a, b, c, p.neg_prod, p.sub_c, fp))
     };
     io.write_vn(p.dst, &Value::from_u64(bits, elem as u8))?;
     Ok(Some(i + p.skip))
@@ -385,16 +401,6 @@ pub(crate) fn eval_scalar_pcode_bin(
     bin_lane(a, b, w, kind, fp)
 }
 
-const fn to_ap_round(mode: RoundingMode) -> Round {
-    match mode {
-        RoundingMode::NearestTiesToEven => Round::NearestTiesToEven,
-        RoundingMode::TowardPositive => Round::TowardPositive,
-        RoundingMode::TowardNegative => Round::TowardNegative,
-        RoundingMode::TowardZero => Round::TowardZero,
-        RoundingMode::NearestTiesToAway => Round::NearestTiesToAway,
-    }
-}
-
 const fn round_from_imm(imm: u8, active: RoundingMode) -> Round {
     if (imm & ROUND_USE_MXCSR_BIT) != 0 {
         return to_ap_round(active);
@@ -404,24 +410,6 @@ const fn round_from_imm(imm: u8, active: RoundingMode) -> Round {
         ROUND_CODE_CEIL => Round::TowardPositive,
         ROUND_CODE_TRUNC => Round::TowardZero,
         _ => Round::NearestTiesToEven,
-    }
-}
-
-fn merge_status(flags: &mut FpFlags, st: Status) {
-    if st.contains(Status::INVALID_OP) {
-        *flags |= FpFlags::INVALID_OP;
-    }
-    if st.contains(Status::DIV_BY_ZERO) {
-        *flags |= FpFlags::DIV_BY_ZERO;
-    }
-    if st.contains(Status::OVERFLOW) {
-        *flags |= FpFlags::OVERFLOW;
-    }
-    if st.contains(Status::UNDERFLOW) {
-        *flags |= FpFlags::UNDERFLOW;
-    }
-    if st.contains(Status::INEXACT) {
-        *flags |= FpFlags::INEXACT;
     }
 }
 
@@ -526,9 +514,12 @@ fn round_typed<S: Semantics>(bits: u64, rm: Round, quiet_inexact: bool, fp: &mut
 fn round_lane(bits: u64, w: FpWidth, imm: u8, fp: &mut FpConfig) -> u64 {
     let rm = round_from_imm(imm, fp.rounding_mode);
     let quiet = (imm & ROUND_SUPPRESS_INEXACT_BIT) != 0;
+    let rm_mode = from_ap_round(rm);
     match w {
-        FpWidth::F32 => round_typed::<SingleS>(bits, rm, quiet, fp),
-        FpWidth::F64 => round_typed::<DoubleS>(bits, rm, quiet, fp),
+        FpWidth::F32 => try_fast_rint_f32(bits as u32, rm_mode, !quiet, &mut fp.flags)
+            .map_or_else(|| round_typed::<SingleS>(bits, rm, quiet, fp), u64::from),
+        FpWidth::F64 => try_fast_rint_f64(bits, rm_mode, !quiet, &mut fp.flags)
+            .unwrap_or_else(|| round_typed::<DoubleS>(bits, rm, quiet, fp)),
     }
 }
 
@@ -575,19 +566,35 @@ fn minmax_typed<S: Semantics>(a: u64, b: u64, is_max: bool, fp: &mut FpConfig) -
 }
 
 fn bin_lane(a: u64, b: u64, w: FpWidth, op: FpBin, fp: &mut FpConfig) -> u64 {
-    let pcode = match op {
+    let (pcode, fast_op) = match op {
         FpBin::Min | FpBin::Max => {
             let max = matches!(op, FpBin::Max);
             return match w {
-                FpWidth::F32 => minmax_typed::<SingleS>(a, b, max, fp),
-                FpWidth::F64 => minmax_typed::<DoubleS>(a, b, max, fp),
+                FpWidth::F32 => try_fast_x86_minmax_f32(a as u32, b as u32, max)
+                    .map_or_else(|| minmax_typed::<SingleS>(a, b, max, fp), u64::from),
+                FpWidth::F64 => try_fast_x86_minmax_f64(a, b, max)
+                    .unwrap_or_else(|| minmax_typed::<DoubleS>(a, b, max, fp)),
             };
         }
-        FpBin::Add => PcodeOp::FloatAdd,
-        FpBin::Sub => PcodeOp::FloatSub,
-        FpBin::Mul => PcodeOp::FloatMult,
-        FpBin::Div => PcodeOp::FloatDiv,
+        FpBin::Add => (PcodeOp::FloatAdd, FastBinOp::Add),
+        FpBin::Sub => (PcodeOp::FloatSub, FastBinOp::Sub),
+        FpBin::Mul => (PcodeOp::FloatMult, FastBinOp::Mul),
+        FpBin::Div => (PcodeOp::FloatDiv, FastBinOp::Div),
     };
+    match w {
+        FpWidth::F32 => {
+            if let Some(r) =
+                try_fast_bin_f32(fast_op, a as u32, b as u32, fp.rounding_mode, &mut fp.flags)
+            {
+                return u64::from(r);
+            }
+        }
+        FpWidth::F64 => {
+            if let Some(r) = try_fast_bin_f64(fast_op, a, b, fp.rounding_mode, &mut fp.flags) {
+                return r;
+            }
+        }
+    }
     let elem = w.bytes() as u8;
     match eval_float_op(
         pcode,
@@ -615,6 +622,16 @@ fn eval_bin(
 }
 
 pub(crate) fn eval_sqrt_lane(bits: u64, elem: u8, fp: &mut FpConfig) -> u64 {
+    if elem == DWORD_BYTES as u8
+        && let Some(r) = try_fast_sqrt_f32(bits as u32, fp.rounding_mode, &mut fp.flags)
+    {
+        return u64::from(r);
+    }
+    if elem == QWORD_BYTES as u8
+        && let Some(r) = try_fast_sqrt_f64(bits, fp.rounding_mode, &mut fp.flags)
+    {
+        return r;
+    }
     match eval_float_op(PcodeOp::FloatSqrt, &[Value::from_u64(bits, elem)], elem, fp) {
         Ok(res) => res.value.as_u64(),
         Err(_invalid) => 0,
@@ -806,8 +823,36 @@ fn eval_cmp(
     let pred = t.imm & mask;
     map_bin_src(t.lhs, t.rhs, w.bytes(), sc, out_len, |_, a, b| {
         let hit = match w {
-            FpWidth::F32 => cmp_typed::<SingleS>(a, b, pred, fp),
-            FpWidth::F64 => cmp_typed::<DoubleS>(a, b, pred, fp),
+            FpWidth::F32 => {
+                if is_normal_or_zero_f32(a as u32) && is_normal_or_zero_f32(b as u32) {
+                    let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    let rel = if fa < fb {
+                        0
+                    } else if fa == fb {
+                        1
+                    } else {
+                        2
+                    };
+                    ((CMP_LUT[usize::from(pred & CMP_BASE_MASK)] >> rel) & 1) != 0
+                } else {
+                    cmp_typed::<SingleS>(a, b, pred, fp)
+                }
+            }
+            FpWidth::F64 => {
+                if is_normal_or_zero_f64(a) && is_normal_or_zero_f64(b) {
+                    let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+                    let rel = if fa < fb {
+                        0
+                    } else if fa == fb {
+                        1
+                    } else {
+                        2
+                    };
+                    ((CMP_LUT[usize::from(pred & CMP_BASE_MASK)] >> rel) & 1) != 0
+                } else {
+                    cmp_typed::<DoubleS>(a, b, pred, fp)
+                }
+            }
         };
         if hit { u64::MAX } else { 0 }
     })
@@ -841,22 +886,33 @@ fn eval_cvt_scalar_fp(
     let p = binary_args(args, out_len);
     let mut out = p.lhs.zext(out_len);
     let b = read_lane_u64(p.rhs.as_le_bytes(), 0, sw.bytes());
-    let c = match (sw, dw) {
-        (FpWidth::F64, FpWidth::F32) => cvt_fp::<DoubleS, SingleS>(b, fp),
-        _ => cvt_fp::<SingleS, DoubleS>(b, fp),
-    };
+    let c = cvt_fp_lane(b, sw, dw, fp);
     write_lane_u64(out.as_le_bytes_mut(), 0, dw.bytes(), c);
     out
+}
+
+fn cvt_fp_lane(b: u64, sw: FpWidth, dw: FpWidth, fp: &mut FpConfig) -> u64 {
+    match (sw, dw) {
+        (FpWidth::F64, FpWidth::F32) => try_fast_cvt_f64_to_f32(b, fp.rounding_mode, &mut fp.flags)
+            .map_or_else(|| cvt_fp::<DoubleS, SingleS>(b, fp), u64::from),
+        _ => try_fast_cvt_f32_to_f64(b as u32).unwrap_or_else(|| cvt_fp::<SingleS, DoubleS>(b, fp)),
+    }
+}
+
+fn sint_to_fp_lane(s: i64, dw: FpWidth, fp: &mut FpConfig) -> u64 {
+    match dw {
+        FpWidth::F32 => try_fast_int_to_f32(s as u64, false, 64, fp.rounding_mode, &mut fp.flags)
+            .map_or_else(|| sint_to_fp::<SingleS>(s, fp), u64::from),
+        FpWidth::F64 => try_fast_int_to_f64(s as u64, false, 64, fp.rounding_mode, &mut fp.flags)
+            .unwrap_or_else(|| sint_to_fp::<DoubleS>(s, fp)),
+    }
 }
 
 fn eval_cvt_si_to_fp(args: &[Value], dw: FpWidth, out_len: u8, fp: &mut FpConfig) -> Value {
     let p = binary_args(args, out_len);
     let s = sign_extend_u64(p.rhs.as_u64(), p.rhs.len() as u32);
     let mut out = p.lhs.zext(out_len);
-    let c = match dw {
-        FpWidth::F32 => sint_to_fp::<SingleS>(s, fp),
-        FpWidth::F64 => sint_to_fp::<DoubleS>(s, fp),
-    };
+    let c = sint_to_fp_lane(s, dw, fp);
     write_lane_u64(out.as_le_bytes_mut(), 0, dw.bytes(), c);
     out
 }
@@ -886,25 +942,14 @@ fn fp_to_intel_sint<S: Semantics>(
 }
 
 fn eval_cvt_fp(args: &[Value], sw: FpWidth, dw: FpWidth, out: u8, fp: &mut FpConfig) -> Value {
-    map_un_src(
-        unary_src(args, out),
-        sw.bytes(),
-        dw.bytes(),
-        out,
-        |b| match (sw, dw) {
-            (FpWidth::F64, FpWidth::F32) => cvt_fp::<DoubleS, SingleS>(b, fp),
-            _ => cvt_fp::<SingleS, DoubleS>(b, fp),
-        },
-    )
+    map_un_src(unary_src(args, out), sw.bytes(), dw.bytes(), out, |b| {
+        cvt_fp_lane(b, sw, dw, fp)
+    })
 }
 
 fn eval_cvt_dq(args: &[Value], dw: FpWidth, out: u8, fp: &mut FpConfig) -> Value {
     map_un_src(unary_src(args, out), DWORD_BYTES, dw.bytes(), out, |b| {
-        let s = i64::from(b as i32);
-        match dw {
-            FpWidth::F32 => sint_to_fp::<SingleS>(s, fp),
-            FpWidth::F64 => sint_to_fp::<DoubleS>(s, fp),
-        }
+        sint_to_fp_lane(i64::from(b as i32), dw, fp)
     })
 }
 
@@ -924,6 +969,23 @@ pub(crate) fn cvt_fp_to_sint_bits(
 }
 
 fn cvt_fp_to_sint_lane(b: u64, sw: FpWidth, db: usize, rm: Round, fp: &mut FpConfig) -> u64 {
+    let wbits = if db == DWORD_BYTES {
+        F32_BITS as u32
+    } else {
+        F64_BITS as u32
+    };
+    let x = match sw {
+        FpWidth::F32 if is_normal_or_zero_f32(b as u32) => {
+            Some(f64::from(f32::from_bits(b as u32)))
+        }
+        FpWidth::F64 if is_normal_or_zero_f64(b) => Some(f64::from_bits(b)),
+        _ => None,
+    };
+    if let Some(x) = x
+        && let Some(v) = try_fast_f64_to_int(x, from_ap_round(rm), false, wbits, &mut fp.flags)
+    {
+        return v;
+    }
     match sw {
         FpWidth::F32 => fp_to_intel_sint::<SingleS>(b, db, rm, fp),
         FpWidth::F64 => fp_to_intel_sint::<DoubleS>(b, db, rm, fp),

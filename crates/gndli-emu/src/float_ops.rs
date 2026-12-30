@@ -21,6 +21,7 @@ use rustc_apfloat::ieee::{
 use rustc_apfloat::{Category, Float, FloatConvert, Round, Status};
 
 use crate::error::EmuError;
+use crate::fp_fast::{merge_status, to_ap_round, try_eval_strict_fast};
 use crate::state::{FpConfig, FpFlags, RoundingMode};
 use crate::value::Value;
 
@@ -51,39 +52,17 @@ pub fn eval_float_op(
             fidelity: ExecutionFidelity::Behavioral,
         });
     }
+    if let Some(val) = try_eval_strict_fast(op, inputs, out_size, cfg) {
+        return Ok(FloatEvalResult {
+            value: val,
+            fidelity: ExecutionFidelity::Architectural,
+        });
+    }
     let val = eval_strict(op, inputs, out_size, cfg)?;
     Ok(FloatEvalResult {
         value: val,
         fidelity: ExecutionFidelity::Architectural,
     })
-}
-
-const fn to_ap_round(mode: RoundingMode) -> Round {
-    match mode {
-        RoundingMode::NearestTiesToEven => Round::NearestTiesToEven,
-        RoundingMode::TowardPositive => Round::TowardPositive,
-        RoundingMode::TowardNegative => Round::TowardNegative,
-        RoundingMode::TowardZero => Round::TowardZero,
-        RoundingMode::NearestTiesToAway => Round::NearestTiesToAway,
-    }
-}
-
-fn merge_status(flags: &mut FpFlags, status: Status) {
-    if status.contains(Status::INVALID_OP) {
-        *flags |= FpFlags::INVALID_OP;
-    }
-    if status.contains(Status::DIV_BY_ZERO) {
-        *flags |= FpFlags::DIV_BY_ZERO;
-    }
-    if status.contains(Status::OVERFLOW) {
-        *flags |= FpFlags::OVERFLOW;
-    }
-    if status.contains(Status::UNDERFLOW) {
-        *flags |= FpFlags::UNDERFLOW;
-    }
-    if status.contains(Status::INEXACT) {
-        *flags |= FpFlags::INEXACT;
-    }
 }
 
 fn check_arity(op: PcodeOp, inputs: &[Value], expected: usize) -> Result<(), EmuError> {

@@ -15,6 +15,7 @@ pub mod elf_auxv;
 pub mod elf_interp;
 pub mod error;
 pub mod float_ops;
+mod fp_fast;
 pub mod interp;
 pub mod linux_abi_ext;
 pub mod linux_user;

@@ -2,6 +2,8 @@
 //! Architectural x86/x86-64 AVX (128-bit), AVX2 (256-bit), SSE3/SSSE3/SSE4, F16C, `MXCSR`, and
 //! `XGETBV` (`xinuse`) `CALLOTHER` user-op dispatch and system-state helpers.
 
+use core::cell::Cell;
+
 use gndli_core::{Address, ArchId, Varnode};
 use gndli_sleigh::{DecodedInst, ExecutionFidelity, IsaInfo, PcodeInst, PcodeOp};
 
@@ -134,7 +136,7 @@ pub(crate) fn masked_store_spec(name: &str) -> Option<MaskedStoreSpec> {
 }
 
 /// Geometry of the architectural x86 vector register bank (`XMM0`/`YMM0`/`ZMM0`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VecBankLayout {
     pub(crate) base_offset: u64,
     pub(crate) stride: u64,
@@ -142,20 +144,143 @@ pub(crate) struct VecBankLayout {
     pub(crate) reg_count: u64,
 }
 
+#[derive(Clone, Copy)]
+struct VecBankCache {
+    regs_ptr: usize,
+    regs_len: usize,
+    arch: ArchId,
+    reg_space: u16,
+    xmm0: (usize, u32),
+    xmm1: (usize, u64),
+    zmm0: (usize, u32),
+    layout: VecBankLayout,
+}
+
+impl VecBankCache {
+    const EMPTY: Self = Self {
+        regs_ptr: 0,
+        regs_len: 0,
+        arch: ArchId::X86,
+        reg_space: u16::MAX,
+        xmm0: (0, 0),
+        xmm1: (0, 0),
+        zmm0: (0, 0),
+        layout: VecBankLayout {
+            base_offset: 0,
+            stride: 0,
+            width: 0,
+            reg_count: 0,
+        },
+    };
+
+    #[inline]
+    fn matches(&self, isa: &IsaInfo) -> bool {
+        let defs = isa.registers.all();
+        self.regs_ptr != 0
+            && self.regs_ptr == defs.as_ptr() as usize
+            && self.regs_len == defs.len()
+            && self.arch == isa.arch
+            && self.reg_space == isa.register_space.0
+            && defs.get(self.xmm0.0).is_some_and(|r| {
+                r.name == "XMM0" && r.offset == self.layout.base_offset && r.size == self.xmm0.1
+            })
+            && defs
+                .get(self.xmm1.0)
+                .is_some_and(|r| r.name == "XMM1" && r.offset == self.xmm1.1)
+            && defs
+                .get(self.zmm0.0)
+                .is_some_and(|r| r.name == "ZMM0" && r.size == self.zmm0.1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gpr64Cache {
+    regs_ptr: usize,
+    regs_len: usize,
+    reg_space: u16,
+    idxs: [usize; 16],
+    offsets: [u64; 16],
+}
+
+impl Gpr64Cache {
+    const EMPTY: Self = Self {
+        regs_ptr: 0,
+        regs_len: 0,
+        reg_space: u16::MAX,
+        idxs: [0; 16],
+        offsets: [0; 16],
+    };
+
+    #[inline]
+    fn matches(&self, isa: &IsaInfo) -> bool {
+        let defs = isa.registers.all();
+        self.regs_ptr != 0
+            && self.regs_ptr == defs.as_ptr() as usize
+            && self.regs_len == defs.len()
+            && self.reg_space == isa.register_space.0
+            && X64_GPR_NAMES.iter().enumerate().all(|(k, &name)| {
+                defs.get(self.idxs[k]).is_some_and(|r| {
+                    r.name == name && r.offset == self.offsets[k] && r.size == QWORD_BYTES as u32
+                })
+            })
+    }
+
+    fn try_build(isa: &IsaInfo) -> Option<Self> {
+        let defs = isa.registers.all();
+        let (mut idxs, mut offsets) = ([0usize; 16], [0u64; 16]);
+        for (k, &name) in X64_GPR_NAMES.iter().enumerate() {
+            let full = isa
+                .registers
+                .varnode_by_name(name)
+                .filter(|v| v.size == QWORD_BYTES as u32)?;
+            idxs[k] = defs
+                .iter()
+                .position(|r| r.name == name && r.offset == full.offset && r.size == full.size)?;
+            offsets[k] = full.offset;
+        }
+        Some(Self {
+            regs_ptr: defs.as_ptr() as usize,
+            regs_len: defs.len(),
+            reg_space: isa.register_space.0,
+            idxs,
+            offsets,
+        })
+    }
+}
+
+thread_local! {
+    static VEC_BANK_CACHE: Cell<VecBankCache> = const { Cell::new(VecBankCache::EMPTY) };
+    static GPR64_CACHE: Cell<Gpr64Cache> = const { Cell::new(Gpr64Cache::EMPTY) };
+}
+
 /// Compute the vector register bank layout for `isa`, if `XMM0` is declared.
+///
+/// Caches only complete `XMM0`/`XMM1`/`ZMM0` layouts and re-validates all three slots directly
+/// against `isa.registers.all()` on every hit so ABA pointer reuse can never return stale data.
+#[inline]
 pub(crate) fn vec_bank_layout(isa: &IsaInfo) -> Option<VecBankLayout> {
+    if let Some(hit) = VEC_BANK_CACHE.with(|c| {
+        let cur = c.get();
+        cur.matches(isa).then_some(cur.layout)
+    }) {
+        return Some(hit);
+    }
+    vec_bank_layout_slow(isa)
+}
+
+#[inline(never)]
+fn vec_bank_layout_slow(isa: &IsaInfo) -> Option<VecBankLayout> {
     let xmm0 = isa.registers.varnode_by_name("XMM0")?;
-    let stride = isa
-        .registers
-        .varnode_by_name("XMM1")
-        .map_or(XMM_LANE_BYTES as u64, |x1| {
-            x1.offset
-                .saturating_sub(xmm0.offset)
-                .max(XMM_LANE_BYTES as u64)
-        });
-    let width = isa
-        .registers
-        .varnode_by_name("ZMM0")
+    let (xmm1, zmm0) = (
+        isa.registers.varnode_by_name("XMM1"),
+        isa.registers.varnode_by_name("ZMM0"),
+    );
+    let stride = xmm1.map_or(XMM_LANE_BYTES as u64, |x1| {
+        x1.offset
+            .saturating_sub(xmm0.offset)
+            .max(XMM_LANE_BYTES as u64)
+    });
+    let width = zmm0
         .or_else(|| isa.registers.varnode_by_name("YMM0"))
         .map_or(u64::from(xmm0.size), |v| u64::from(v.size))
         .min(stride)
@@ -165,16 +290,42 @@ pub(crate) fn vec_bank_layout(isa: &IsaInfo) -> Option<VecBankLayout> {
     } else {
         VEX_VEC_REGS_32
     };
-    Some(VecBankLayout {
+    let layout = VecBankLayout {
         base_offset: xmm0.offset,
         stride,
         width,
         reg_count,
-    })
+    };
+    let defs = isa.registers.all();
+    if let (Some(x1), Some(z0)) = (xmm1, zmm0)
+        && let (Some(i0), Some(i1), Some(iz)) = (
+            defs.iter()
+                .position(|r| r.name == "XMM0" && r.offset == xmm0.offset && r.size == xmm0.size),
+            defs.iter()
+                .position(|r| r.name == "XMM1" && r.offset == x1.offset),
+            defs.iter()
+                .position(|r| r.name == "ZMM0" && r.size == z0.size),
+        )
+    {
+        VEC_BANK_CACHE.with(|c| {
+            c.set(VecBankCache {
+                regs_ptr: defs.as_ptr() as usize,
+                regs_len: defs.len(),
+                arch: isa.arch,
+                reg_space: isa.register_space.0,
+                xmm0: (i0, xmm0.size),
+                xmm1: (i1, x1.offset),
+                zmm0: (iz, z0.size),
+                layout,
+            });
+        });
+    }
+    Some(layout)
 }
 
 /// Return the architectural vector register index (`0..reg_count`) owning `vn` when `vn` starts at
 /// the low end of a vector slot in register space.
+#[inline]
 pub(crate) fn vec_reg_index(isa: &IsaInfo, vn: Varnode) -> Option<u64> {
     if vn.space != isa.register_space {
         return None;
@@ -189,9 +340,17 @@ pub(crate) fn vec_reg_index(isa: &IsaInfo, vn: Varnode) -> Option<u64> {
 }
 
 /// Return the full enclosing `ZMM`/`YMM` register varnode for a vector-slot register `vn`.
+#[inline]
 pub(crate) fn enclosing_vec_varnode(isa: &IsaInfo, vn: Varnode) -> Option<Varnode> {
+    if vn.space != isa.register_space {
+        return None;
+    }
     let layout = vec_bank_layout(isa)?;
-    let idx = vec_reg_index(isa, vn)?;
+    let rel = vn.offset.checked_sub(layout.base_offset)?;
+    if rel >= layout.stride.saturating_mul(layout.reg_count) || !rel.is_multiple_of(layout.stride) {
+        return None;
+    }
+    let idx = rel / layout.stride;
     Some(Varnode {
         space: isa.register_space,
         offset: layout.base_offset + idx * layout.stride,
@@ -200,24 +359,35 @@ pub(crate) fn enclosing_vec_varnode(isa: &IsaInfo, vn: Varnode) -> Option<Varnod
 }
 
 /// Return the upper 32-bit slice `[63:32]` when `vn` is the low 32-bit alias of an x86-64 GPR.
+#[inline]
 pub(crate) fn gpr32_upper_varnode(isa: &IsaInfo, vn: Varnode) -> Option<Varnode> {
     if isa.arch != ArchId::X86_64 || vn.space != isa.register_space || vn.size != DWORD_BYTES as u32
     {
         return None;
     }
-    for gpr in X64_GPR_NAMES {
-        if let Some(full) = isa.registers.varnode_by_name(gpr)
-            && full.offset == vn.offset
-            && full.size == QWORD_BYTES as u32
-        {
-            return Some(Varnode {
-                space: vn.space,
-                offset: vn.offset + DWORD_BYTES as u64,
-                size: DWORD_BYTES as u32,
-            });
+    let cached = GPR64_CACHE.with(|cell| {
+        let cur = cell.get();
+        if cur.matches(isa) {
+            Some(cur.offsets)
+        } else {
+            let built = Gpr64Cache::try_build(isa)?;
+            cell.set(built);
+            Some(built.offsets)
         }
-    }
-    None
+    });
+    let hit = match cached {
+        Some(offsets) => offsets.contains(&vn.offset),
+        None => X64_GPR_NAMES.iter().any(|gpr| {
+            isa.registers
+                .varnode_by_name(gpr)
+                .is_some_and(|f| f.offset == vn.offset && f.size == QWORD_BYTES as u32)
+        }),
+    };
+    hit.then_some(Varnode {
+        space: vn.space,
+        offset: vn.offset + DWORD_BYTES as u64,
+        size: DWORD_BYTES as u32,
+    })
 }
 
 /// Returns the upper register slice to zero when a Ghidra 12.2 VEX `*_avx`/`*_avx2`/`*_f16c`
@@ -592,7 +762,16 @@ pub(crate) fn lane_mask(elem: usize) -> u64 {
     }
 }
 
+#[inline]
 pub(crate) fn read_lane_u64(buf: &[u8], off: usize, elem: usize) -> u64 {
+    if elem == QWORD_BYTES && off + QWORD_BYTES <= buf.len() {
+        let s = &buf[off..off + QWORD_BYTES];
+        return u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    }
+    if elem == DWORD_BYTES && off + DWORD_BYTES <= buf.len() {
+        let s = &buf[off..off + DWORD_BYTES];
+        return u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    }
     let mut tmp = [0u8; QWORD_BYTES];
     let n = elem.min(QWORD_BYTES);
     if off < buf.len() {
@@ -602,8 +781,17 @@ pub(crate) fn read_lane_u64(buf: &[u8], off: usize, elem: usize) -> u64 {
     u64::from_le_bytes(tmp)
 }
 
+#[inline]
 pub(crate) fn write_lane_u64(buf: &mut [u8], off: usize, elem: usize, val: u64) {
     let raw = val.to_le_bytes();
+    if elem == QWORD_BYTES && off + QWORD_BYTES <= buf.len() {
+        buf[off..off + QWORD_BYTES].copy_from_slice(&raw);
+        return;
+    }
+    if elem == DWORD_BYTES && off + DWORD_BYTES <= buf.len() {
+        buf[off..off + DWORD_BYTES].copy_from_slice(&raw[..DWORD_BYTES]);
+        return;
+    }
     let n = elem.min(QWORD_BYTES);
     if off + n <= buf.len() {
         buf[off..off + n].copy_from_slice(&raw[..n]);
@@ -837,16 +1025,17 @@ pub(crate) fn try_exec_scalar_vex(
     {
         return Ok(None);
     }
-    let w = if s1.size as usize == DWORD_BYTES {
+    let elem = s1.size as usize;
+    let w = if elem == DWORD_BYTES {
         FpWidth::F32
     } else {
         FpWidth::F64
     };
     let src1_xmm = read_src1_xmm(io, s1)?;
-    let a = io.read_vn(s1)?.as_u64();
+    let a = read_lane_u64(src1_xmm.as_le_bytes(), 0, elem);
     let b = io.read_vn(s2)?.as_u64();
     let res = eval_scalar_pcode_bin(inst.op, a, b, w, io.fp_mut());
-    write_zmm_scalar(io, zmm, src1_xmm, s1.size as usize, res)?;
+    write_zmm_scalar(io, zmm, src1_xmm, elem, res)?;
     Ok(Some(dec.ops.len()))
 }
 
@@ -888,4 +1077,120 @@ pub(crate) fn try_exec_cvt_int(
         io.write_vn(hi, &Value::zero(DWORD_BYTES as u8))?;
     }
     Ok(Some(i + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gndli_core::{AddressSpaceId, Endianness};
+    use gndli_sleigh::{ContextState, RegisterDef, RegisterMap};
+
+    fn mk_isa(defs: Vec<RegisterDef>) -> IsaInfo {
+        let reg_sp = AddressSpaceId(1);
+        IsaInfo {
+            language_id: "x86:LE:64:syn".to_string(),
+            arch: ArchId::X86_64,
+            endian: Endianness::Little,
+            addr_bits: 64,
+            spaces: Vec::new(),
+            default_space: AddressSpaceId(0),
+            const_space: AddressSpaceId(2),
+            register_space: reg_sp,
+            unique_space: AddressSpaceId(3),
+            registers: RegisterMap::new(reg_sp, defs),
+            context_fields: Vec::new(),
+            user_ops: Vec::new(),
+            program_counter: None,
+            stack_pointer: None,
+            default_context: ContextState::default(),
+            noflow_mask: ContextState::default(),
+            max_inst_len: 15,
+            unique_base: 0,
+            unique_mask: 0,
+        }
+    }
+
+    fn rd(name: &str, offset: u64, size: u32) -> RegisterDef {
+        RegisterDef {
+            name: name.to_string(),
+            offset,
+            size,
+        }
+    }
+
+    #[test]
+    fn avx_isa_cache_aba_pointer_reuse_is_sound() {
+        let sp = AddressSpaceId(1);
+        let vn4 = |offset| Varnode {
+            space: sp,
+            offset,
+            size: 4,
+        };
+        let chk = |defs: &[(&str, u64, u32)], exp: Option<(u64, u64, u64)>| {
+            let isa = mk_isa(defs.iter().map(|&(n, o, s)| rd(n, o, s)).collect());
+            assert_eq!(
+                vec_bank_layout(&isa).map(|l| (l.base_offset, l.stride, l.width)),
+                exp
+            );
+        };
+        chk(&[("R0", 0, 8), ("R1", 8, 8), ("R2", 16, 8)], None);
+        chk(
+            &[
+                ("XMM0", 0x1000, 16),
+                ("ZMM0", 0x1000, 32),
+                ("XMM1", 0x1020, 16),
+            ],
+            Some((0x1000, 32, 32)),
+        );
+        chk(
+            &[
+                ("XMM0", 0x1000, 16),
+                ("ZMM0", 0x1000, 64),
+                ("XMM1", 0x1040, 16),
+            ],
+            Some((0x1000, 64, 64)),
+        );
+        chk(
+            &[
+                ("XMM0", 0x1000, 16),
+                ("YMM0", 0x1000, 32),
+                ("XMM1", 0x1040, 16),
+            ],
+            Some((0x1000, 64, 32)),
+        );
+        let mk_g = |base: u64, n: usize| {
+            let mut v: Vec<_> = X64_GPR_NAMES
+                .iter()
+                .take(n)
+                .enumerate()
+                .map(|(i, &s)| rd(s, base + (i as u64) * 8, 8))
+                .collect();
+            v.extend([
+                rd("XMM0", 0x1000, 16),
+                rd("ZMM0", 0x1000, 64),
+                rd("XMM1", 0x1040, 16),
+            ]);
+            mk_isa(v)
+        };
+        let g1 = mk_g(0x00, 16);
+        assert_eq!(
+            (
+                gpr32_upper_varnode(&g1, vn4(0x00)),
+                gpr32_upper_varnode(&g1, vn4(0x200))
+            ),
+            (Some(vn4(4)), None)
+        );
+        drop(g1);
+        let g2 = mk_g(0x200, 16);
+        assert_eq!(
+            (
+                gpr32_upper_varnode(&g2, vn4(0x00)),
+                gpr32_upper_varnode(&g2, vn4(0x200))
+            ),
+            (None, Some(vn4(0x204)))
+        );
+        drop(g2);
+        let gp = mk_g(0x300, 4);
+        assert_eq!(gpr32_upper_varnode(&gp, vn4(0x300)), Some(vn4(0x304)));
+    }
 }

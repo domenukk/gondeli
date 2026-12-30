@@ -12,6 +12,13 @@ use rustc_apfloat::{Float, FloatConvert, Round, Status};
 
 use crate::error::EmuExit;
 use crate::float_ops::eval_float_op;
+use crate::fp_fast::{
+    FastBinOp, is_normal_or_zero_f32, is_normal_or_zero_f64, merge_status, to_ap_round,
+    try_fast_bin_f32, try_fast_bin_f64, try_fast_cvt_f32_to_f64, try_fast_cvt_f64_to_f32,
+    try_fast_f64_to_int, try_fast_fma_f32, try_fast_fma_f64, try_fast_ieee_minmax_f32,
+    try_fast_ieee_minmax_f64, try_fast_int_to_f32, try_fast_int_to_f64, try_fast_rint_f32,
+    try_fast_rint_f64, try_fast_sqrt_f32, try_fast_sqrt_f64,
+};
 use crate::overlay_handlers::{UserOpContext, UserOpOutcome};
 use crate::state::{FpConfig, FpFlags, RoundingMode};
 use crate::value::Value;
@@ -199,39 +206,11 @@ const fn decode_rv_frm(raw: u64) -> Option<RoundingMode> {
     }
 }
 
-const fn to_ap_round(mode: RoundingMode) -> Round {
-    match mode {
-        RoundingMode::NearestTiesToEven => Round::NearestTiesToEven,
-        RoundingMode::TowardPositive => Round::TowardPositive,
-        RoundingMode::TowardNegative => Round::TowardNegative,
-        RoundingMode::TowardZero => Round::TowardZero,
-        RoundingMode::NearestTiesToAway => Round::NearestTiesToAway,
-    }
-}
-
 fn resolve_rm(f3: u32, fp: &FpConfig) -> Option<RoundingMode> {
     if f3 == RM_DYN {
         Some(fp.rounding_mode)
     } else {
         decode_rv_frm(u64::from(f3))
-    }
-}
-
-fn merge_status(flags: &mut FpFlags, status: Status) {
-    if status.contains(Status::INVALID_OP) {
-        *flags |= FpFlags::INVALID_OP;
-    }
-    if status.contains(Status::DIV_BY_ZERO) {
-        *flags |= FpFlags::DIV_BY_ZERO;
-    }
-    if status.contains(Status::OVERFLOW) {
-        *flags |= FpFlags::OVERFLOW;
-    }
-    if status.contains(Status::UNDERFLOW) {
-        *flags |= FpFlags::UNDERFLOW;
-    }
-    if status.contains(Status::INEXACT) {
-        *flags |= FpFlags::INEXACT;
     }
 }
 
@@ -289,12 +268,11 @@ pub(crate) fn try_handle_riscv_fp_userop(
             let Some(rm_mode) = resolve_rm(f3, fp) else {
                 return Ok(None);
             };
-            let rm = to_ap_round(rm_mode);
             let neg_prod = matches!(opc, OPC_NMSUB | OPC_NMADD);
             let sub_c = matches!(opc, OPC_MSUB | OPC_NMADD);
             match fmt {
-                FMT_S => eval_fma_f32(a1, a2, a3, neg_prod, sub_c, rm, fp),
-                FMT_D => eval_fma_f64(a1, a2, a3, neg_prod, sub_c, rm, fp),
+                FMT_S => eval_fma_f32(a1, a2, a3, neg_prod, sub_c, rm_mode, fp),
+                FMT_D => eval_fma_f64(a1, a2, a3, neg_prod, sub_c, rm_mode, fp),
                 _ => return Ok(None),
             }
         }
@@ -302,106 +280,144 @@ pub(crate) fn try_handle_riscv_fp_userop(
             (F7_FMM_S, _, F3_FMIN | F3_FMAX | F3_FMINM | F3_FMAXM) => {
                 let is_max = matches!(f3, F3_FMAX | F3_FMAXM);
                 let prop_nan = matches!(f3, F3_FMINM | F3_FMAXM);
-                eval_fminmax::<SingleS>(
-                    unbox_f32_bits(a1),
-                    unbox_f32_bits(a2),
-                    is_max,
-                    prop_nan,
-                    fp,
-                ) | NANBOX_HI
+                let (u1, u2) = (unbox_f32_bits(a1), unbox_f32_bits(a2));
+                let r = try_fast_ieee_minmax_f32(u1 as u32, u2 as u32, is_max).map_or_else(
+                    || eval_fminmax::<SingleS>(u1, u2, is_max, prop_nan, fp),
+                    u64::from,
+                );
+                r | NANBOX_HI
             }
             (F7_FMM_D, _, F3_FMIN | F3_FMAX | F3_FMINM | F3_FMAXM) => {
                 let is_max = matches!(f3, F3_FMAX | F3_FMAXM);
                 let prop_nan = matches!(f3, F3_FMINM | F3_FMAXM);
-                eval_fminmax::<DoubleS>(a1, a2, is_max, prop_nan, fp)
+                try_fast_ieee_minmax_f64(a1, a2, is_max)
+                    .unwrap_or_else(|| eval_fminmax::<DoubleS>(a1, a2, is_max, prop_nan, fp))
             }
             (F7_FCMP_S, _, F3_FLE | F3_FLT | F3_FEQ) => {
                 eval_fcmp_s(unbox_f32_bits(a1), unbox_f32_bits(a2), f3, fp)
             }
             (F7_FCMP_S, _, F3_FLEQ | F3_FLTQ) => {
-                eval_fcmpq::<SingleS>(unbox_f32_bits(a1), unbox_f32_bits(a2), f3 == F3_FLTQ, fp)
+                let (u1, u2) = (unbox_f32_bits(a1), unbox_f32_bits(a2));
+                if is_normal_or_zero_f32(u1 as u32) && is_normal_or_zero_f32(u2 as u32) {
+                    let (fa, fb) = (f32::from_bits(u1 as u32), f32::from_bits(u2 as u32));
+                    u64::from(if f3 == F3_FLTQ { fa < fb } else { fa <= fb })
+                } else {
+                    eval_fcmpq::<SingleS>(u1, u2, f3 == F3_FLTQ, fp)
+                }
             }
-            (F7_FCMP_D, _, F3_FLEQ | F3_FLTQ) => eval_fcmpq::<DoubleS>(a1, a2, f3 == F3_FLTQ, fp),
+            (F7_FCMP_D, _, F3_FLEQ | F3_FLTQ) => {
+                if is_normal_or_zero_f64(a1) && is_normal_or_zero_f64(a2) {
+                    let (fa, fb) = (f64::from_bits(a1), f64::from_bits(a2));
+                    u64::from(if f3 == F3_FLTQ { fa < fb } else { fa <= fb })
+                } else {
+                    eval_fcmpq::<DoubleS>(a1, a2, f3 == F3_FLTQ, fp)
+                }
+            }
             (F7_FRND_S, RS2_FROUND | RS2_FROUNDNX, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                box_f32(eval_fround::<SingleS>(
-                    unbox_f32_bits(a1),
-                    to_ap_round(rm_mode),
-                    rs2 == RS2_FROUNDNX,
-                    fp,
-                ))
+                let u1 = unbox_f32_bits(a1);
+                let sig_nx = rs2 == RS2_FROUNDNX;
+                if let Some(r) = try_fast_rint_f32(u1 as u32, rm_mode, sig_nx, &mut fp.flags) {
+                    NANBOX_HI | u64::from(r)
+                } else {
+                    box_f32(eval_fround::<SingleS>(u1, to_ap_round(rm_mode), sig_nx, fp))
+                }
             }
             (F7_FRND_D, RS2_FROUND | RS2_FROUNDNX, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                canon_f64(eval_fround::<DoubleS>(
-                    a1,
-                    to_ap_round(rm_mode),
-                    rs2 == RS2_FROUNDNX,
-                    fp,
-                ))
+                let sig_nx = rs2 == RS2_FROUNDNX;
+                try_fast_rint_f64(a1, rm_mode, sig_nx, &mut fp.flags).unwrap_or_else(|| {
+                    canon_f64(eval_fround::<DoubleS>(a1, to_ap_round(rm_mode), sig_nx, fp))
+                })
             }
             (F7_FCVT_INT_S, RS2_W..=RS2_LU, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_fcvt_to_int::<SingleS>(unbox_f32_bits(a1), rs2, to_ap_round(rm_mode), fp)
+                let u1 = unbox_f32_bits(a1);
+                if is_normal_or_zero_f32(u1 as u32)
+                    && let Some(v) = try_fast_rv_fcvt_to_int(
+                        f64::from(f32::from_bits(u1 as u32)),
+                        rs2,
+                        rm_mode,
+                        &mut fp.flags,
+                    )
+                {
+                    v
+                } else {
+                    eval_fcvt_to_int::<SingleS>(u1, rs2, to_ap_round(rm_mode), fp)
+                }
             }
             (F7_FCVT_INT_D, RS2_W..=RS2_LU, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_fcvt_to_int::<DoubleS>(a1, rs2, to_ap_round(rm_mode), fp)
+                if is_normal_or_zero_f64(a1)
+                    && let Some(v) =
+                        try_fast_rv_fcvt_to_int(f64::from_bits(a1), rs2, rm_mode, &mut fp.flags)
+                {
+                    v
+                } else {
+                    eval_fcvt_to_int::<DoubleS>(a1, rs2, to_ap_round(rm_mode), fp)
+                }
             }
             (F7_FCVT_INT_D, RS2_FCVTMOD, 1) => eval_fcvtmod_w_d(a1, fp),
             (F7_FCVT_S_D, 1, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                let src = Double::from_bits(u128::from(a1));
-                let mut loses = false;
-                let sa: rustc_apfloat::StatusAnd<Single> =
-                    src.convert_r(to_ap_round(rm_mode), &mut loses);
-                merge_status(&mut fp.flags, sa.status);
-                box_f32(sa.value)
+                if let Some(r) = try_fast_cvt_f64_to_f32(a1, rm_mode, &mut fp.flags) {
+                    NANBOX_HI | u64::from(r)
+                } else {
+                    let src = Double::from_bits(u128::from(a1));
+                    let mut loses = false;
+                    let sa: rustc_apfloat::StatusAnd<Single> =
+                        src.convert_r(to_ap_round(rm_mode), &mut loses);
+                    merge_status(&mut fp.flags, sa.status);
+                    box_f32(sa.value)
+                }
             }
             (F7_FCVT_D_S, 0, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                let src = Single::from_bits(u128::from(unbox_f32_bits(a1)));
-                let mut loses = false;
-                let sa: rustc_apfloat::StatusAnd<Double> =
-                    src.convert_r(to_ap_round(rm_mode), &mut loses);
-                merge_status(&mut fp.flags, sa.status);
-                canon_f64(sa.value)
+                let u1 = unbox_f32_bits(a1);
+                try_fast_cvt_f32_to_f64(u1 as u32).unwrap_or_else(|| {
+                    let src = Single::from_bits(u128::from(u1));
+                    let mut loses = false;
+                    let sa: rustc_apfloat::StatusAnd<Double> =
+                        src.convert_r(to_ap_round(rm_mode), &mut loses);
+                    merge_status(&mut fp.flags, sa.status);
+                    canon_f64(sa.value)
+                })
             }
             (F7_FCVT_S_INT, RS2_W..=RS2_LU, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_int_to_f32(a1, rs2, to_ap_round(rm_mode), fp)
+                eval_int_to_f32(a1, rs2, rm_mode, fp)
             }
             (F7_FCVT_D_INT, RS2_L | RS2_LU, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_int_to_f64(a1, rs2, to_ap_round(rm_mode), fp)
+                eval_int_to_f64(a1, rs2, rm_mode, fp)
             }
             (F7_FADD_S | F7_FSUB_S | F7_FMUL_S | F7_FDIV_S, _, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_bin_f32(f7, a1, a2, to_ap_round(rm_mode), fp)
+                eval_bin_f32(f7, a1, a2, rm_mode, fp)
             }
             (F7_FADD_D | F7_FSUB_D | F7_FMUL_D | F7_FDIV_D, _, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
                     return Ok(None);
                 };
-                eval_bin_f64(f7, a1, a2, to_ap_round(rm_mode), fp)
+                eval_bin_f64(f7, a1, a2, rm_mode, fp)
             }
             (F7_FSQRT_S, 0, _) => {
                 let Some(rm_mode) = resolve_rm(f3, fp) else {
@@ -454,15 +470,19 @@ fn eval_fma_f32(
     a3: u64,
     neg_prod: bool,
     sub_c: bool,
-    rm: Round,
+    rm_mode: RoundingMode,
     fp: &mut FpConfig,
 ) -> u64 {
-    let va = Single::from_bits(u128::from(unbox_f32_bits(a1)));
-    let vb = Single::from_bits(u128::from(unbox_f32_bits(a2)));
-    let vc = Single::from_bits(u128::from(unbox_f32_bits(a3)));
-    let lhs = if neg_prod { -va } else { va };
-    let addend = if sub_c { -vc } else { vc };
-    let sa = lhs.mul_add_r(vb, addend, rm);
+    let u1 = (unbox_f32_bits(a1) as u32) ^ (u32::from(neg_prod) << 31);
+    let u2 = unbox_f32_bits(a2) as u32;
+    let u3 = (unbox_f32_bits(a3) as u32) ^ (u32::from(sub_c) << 31);
+    if let Some(r) = try_fast_fma_f32(u1, u2, u3, rm_mode, &mut fp.flags) {
+        return NANBOX_HI | u64::from(r);
+    }
+    let va = Single::from_bits(u128::from(u1));
+    let vb = Single::from_bits(u128::from(u2));
+    let vc = Single::from_bits(u128::from(u3));
+    let sa = va.mul_add_r(vb, vc, to_ap_round(rm_mode));
     merge_status(&mut fp.flags, sa.status);
     box_f32(sa.value)
 }
@@ -473,22 +493,37 @@ fn eval_fma_f64(
     a3: u64,
     neg_prod: bool,
     sub_c: bool,
-    rm: Round,
+    rm_mode: RoundingMode,
     fp: &mut FpConfig,
 ) -> u64 {
-    let va = Double::from_bits(u128::from(a1));
+    let u1 = a1 ^ (u64::from(neg_prod) << 63);
+    let u3 = a3 ^ (u64::from(sub_c) << 63);
+    if let Some(r) = try_fast_fma_f64(u1, a2, u3, rm_mode, &mut fp.flags) {
+        return r;
+    }
+    let va = Double::from_bits(u128::from(u1));
     let vb = Double::from_bits(u128::from(a2));
-    let vc = Double::from_bits(u128::from(a3));
-    let lhs = if neg_prod { -va } else { va };
-    let addend = if sub_c { -vc } else { vc };
-    let sa = lhs.mul_add_r(vb, addend, rm);
+    let vc = Double::from_bits(u128::from(u3));
+    let sa = va.mul_add_r(vb, vc, to_ap_round(rm_mode));
     merge_status(&mut fp.flags, sa.status);
     canon_f64(sa.value)
 }
 
-fn eval_bin_f32(f7: u32, a1: u64, a2: u64, rm: Round, fp: &mut FpConfig) -> u64 {
-    let va = Single::from_bits(u128::from(unbox_f32_bits(a1)));
-    let vb = Single::from_bits(u128::from(unbox_f32_bits(a2)));
+fn eval_bin_f32(f7: u32, a1: u64, a2: u64, rm_mode: RoundingMode, fp: &mut FpConfig) -> u64 {
+    let u1 = unbox_f32_bits(a1) as u32;
+    let u2 = unbox_f32_bits(a2) as u32;
+    let bop = match f7 {
+        F7_FADD_S => FastBinOp::Add,
+        F7_FSUB_S => FastBinOp::Sub,
+        F7_FMUL_S => FastBinOp::Mul,
+        _ => FastBinOp::Div,
+    };
+    if let Some(r) = try_fast_bin_f32(bop, u1, u2, rm_mode, &mut fp.flags) {
+        return NANBOX_HI | u64::from(r);
+    }
+    let va = Single::from_bits(u128::from(u1));
+    let vb = Single::from_bits(u128::from(u2));
+    let rm = to_ap_round(rm_mode);
     let sa = match f7 {
         F7_FADD_S => va.add_r(vb, rm),
         F7_FSUB_S => va.sub_r(vb, rm),
@@ -499,9 +534,19 @@ fn eval_bin_f32(f7: u32, a1: u64, a2: u64, rm: Round, fp: &mut FpConfig) -> u64 
     box_f32(sa.value)
 }
 
-fn eval_bin_f64(f7: u32, a1: u64, a2: u64, rm: Round, fp: &mut FpConfig) -> u64 {
+fn eval_bin_f64(f7: u32, a1: u64, a2: u64, rm_mode: RoundingMode, fp: &mut FpConfig) -> u64 {
+    let bop = match f7 {
+        F7_FADD_D => FastBinOp::Add,
+        F7_FSUB_D => FastBinOp::Sub,
+        F7_FMUL_D => FastBinOp::Mul,
+        _ => FastBinOp::Div,
+    };
+    if let Some(r) = try_fast_bin_f64(bop, a1, a2, rm_mode, &mut fp.flags) {
+        return r;
+    }
     let va = Double::from_bits(u128::from(a1));
     let vb = Double::from_bits(u128::from(a2));
+    let rm = to_ap_round(rm_mode);
     let sa = match f7 {
         F7_FADD_D => va.add_r(vb, rm),
         F7_FSUB_D => va.sub_r(vb, rm),
@@ -518,6 +563,10 @@ fn eval_sqrt_s(
     fp: &mut FpConfig,
     addr: gndli_core::Address,
 ) -> Result<u64, EmuExit> {
+    let u1 = unbox_f32_bits(a1);
+    if let Some(r) = try_fast_sqrt_f32(u1 as u32, rm_mode, &mut fp.flags) {
+        return Ok(NANBOX_HI | u64::from(r));
+    }
     let mut local_fp = FpConfig {
         rounding_mode: rm_mode,
         ftz: false,
@@ -526,7 +575,7 @@ fn eval_sqrt_s(
         strict_softfloat: true,
         flags: FpFlags::empty(),
     };
-    let inp = Value::from_u64(unbox_f32_bits(a1), 4);
+    let inp = Value::from_u64(u1, 4);
     let res = eval_float_op(PcodeOp::FloatSqrt, &[inp], 4, &mut local_fp)
         .map_err(|e| EmuExit::HostTrap(format!("{addr}: {e}")))?;
     fp.flags |= local_fp.flags;
@@ -539,6 +588,9 @@ fn eval_sqrt_d(
     fp: &mut FpConfig,
     addr: gndli_core::Address,
 ) -> Result<u64, EmuExit> {
+    if let Some(r) = try_fast_sqrt_f64(a1, rm_mode, &mut fp.flags) {
+        return Ok(r);
+    }
     let mut local_fp = FpConfig {
         rounding_mode: rm_mode,
         ftz: false,
@@ -624,6 +676,15 @@ fn eval_fcmpq<S: Semantics>(a_bits: u64, b_bits: u64, is_lt: bool, fp: &mut FpCo
 }
 
 fn eval_fcmp_s(a_bits: u64, b_bits: u64, f3: u32, fp: &mut FpConfig) -> u64 {
+    if is_normal_or_zero_f32(a_bits as u32) && is_normal_or_zero_f32(b_bits as u32) {
+        let (fa, fb) = (f32::from_bits(a_bits as u32), f32::from_bits(b_bits as u32));
+        let hit = match f3 {
+            F3_FEQ => fa == fb,
+            F3_FLT => fa < fb,
+            _ => fa <= fb,
+        };
+        return u64::from(hit);
+    }
     let a = Single::from_bits(u128::from(a_bits));
     let b = Single::from_bits(u128::from(b_bits));
     let hit = match f3 {
@@ -700,7 +761,39 @@ fn eval_fcvt_to_int<S: Semantics>(bits: u64, rs2: u32, rm: Round, fp: &mut FpCon
     }
 }
 
-fn eval_int_to_f32(raw: u64, rs2: u32, rm: Round, fp: &mut FpConfig) -> u64 {
+fn try_fast_rv_fcvt_to_int(
+    x: f64,
+    rs2: u32,
+    rm_mode: RoundingMode,
+    flags: &mut FpFlags,
+) -> Option<u64> {
+    let is_unsigned = matches!(rs2, RS2_WU | RS2_LU);
+    let is_word = matches!(rs2, RS2_W | RS2_WU);
+    let v = try_fast_f64_to_int(
+        x,
+        rm_mode,
+        is_unsigned,
+        if is_word { 32 } else { 64 },
+        flags,
+    )?;
+    Some(if is_word {
+        i64::from(v as i32) as u64
+    } else {
+        v
+    })
+}
+
+fn eval_int_to_f32(raw: u64, rs2: u32, rm_mode: RoundingMode, fp: &mut FpConfig) -> u64 {
+    let is_unsigned = matches!(rs2, RS2_WU | RS2_LU);
+    let width = if matches!(rs2, RS2_W | RS2_WU) {
+        32
+    } else {
+        64
+    };
+    if let Some(r) = try_fast_int_to_f32(raw, is_unsigned, width, rm_mode, &mut fp.flags) {
+        return NANBOX_HI | u64::from(r);
+    }
+    let rm = to_ap_round(rm_mode);
     let sa = match rs2 {
         RS2_W => Single::from_i128_r(i128::from(raw as i32), rm),
         RS2_WU => Single::from_u128_r(u128::from(raw as u32), rm),
@@ -711,7 +804,12 @@ fn eval_int_to_f32(raw: u64, rs2: u32, rm: Round, fp: &mut FpConfig) -> u64 {
     box_f32(sa.value)
 }
 
-fn eval_int_to_f64(raw: u64, rs2: u32, rm: Round, fp: &mut FpConfig) -> u64 {
+fn eval_int_to_f64(raw: u64, rs2: u32, rm_mode: RoundingMode, fp: &mut FpConfig) -> u64 {
+    let is_unsigned = rs2 != RS2_L;
+    if let Some(r) = try_fast_int_to_f64(raw, is_unsigned, 64, rm_mode, &mut fp.flags) {
+        return r;
+    }
+    let rm = to_ap_round(rm_mode);
     let sa = match rs2 {
         RS2_L => Double::from_i128_r(i128::from(raw as i64), rm),
         _ => Double::from_u128_r(u128::from(raw), rm),
