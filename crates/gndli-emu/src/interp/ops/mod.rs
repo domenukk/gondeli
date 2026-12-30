@@ -854,8 +854,13 @@ impl Emulator {
                 for &vn in &inst.inputs {
                     args.push(self.read_operand(vn, addr)?);
                 }
-                let res = eval_float_op(inst.op, &args, out_len, &mut self.cpu.fp)
-                    .map_err(|e| EmuExit::HostTrap(format!("{addr}: {e}")))?;
+                let prev_default_nan = self.cpu.fp.default_nan;
+                if matches!(self.info.arch, ArchId::Riscv32 | ArchId::Riscv64) {
+                    self.cpu.fp.default_nan = true;
+                }
+                let eval_res = eval_float_op(inst.op, &args, out_len, &mut self.cpu.fp);
+                self.cpu.fp.default_nan = prev_default_nan;
+                let res = eval_res.map_err(|e| EmuExit::HostTrap(format!("{addr}: {e}")))?;
                 if res.fidelity != ExecutionFidelity::Architectural {
                     self.fidelity.record("float_fast", res.fidelity);
                 }
@@ -997,6 +1002,7 @@ impl Emulator {
             {
                 let csr = target.offset / u64::from(sp.wordsize.max(1));
                 let val = match csr {
+                    0x001..=0x003 => crate::overlay_riscv_fp::read_fp_csr(csr, &self.cpu.fp),
                     0xc00..=0xc02 => self.cpu.icount,
                     _ => 0,
                 };
@@ -1051,6 +1057,14 @@ impl Emulator {
             {
                 let csr = target.offset / u64::from(sp.wordsize.max(1));
                 if matches!(csr, 0x001..=0x003) {
+                    let mut raw8 = [0u8; 8];
+                    let n = data.len().min(8);
+                    raw8[..n].copy_from_slice(&data[..n]);
+                    crate::overlay_riscv_fp::write_fp_csr(
+                        csr,
+                        u64::from_le_bytes(raw8),
+                        &mut self.cpu.fp,
+                    );
                     return Ok(());
                 }
             }

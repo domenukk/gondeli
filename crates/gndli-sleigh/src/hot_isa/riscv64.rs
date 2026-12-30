@@ -14,6 +14,7 @@ use crate::hot_isa::{
 use crate::isa::IsaInfo;
 use crate::model::{DecodedInst, PcodeInst, PcodeOp, UserOpId};
 
+use super::riscv64_fp::find_user_op as find_fp_user_op;
 use super::riscv64_rva23::FREG_NAMES;
 use super::riscv64_rvv::find_user_op;
 
@@ -33,6 +34,7 @@ pub(crate) struct Riscv64HotTable {
     uniq_base: u64,
     pub(super) x: [Varnode; 32],
     pub(super) f: Option<[Varnode; 32]>,
+    pub(super) fp_op: Option<UserOpId>,
     pub(super) rvv_op: Option<UserOpId>,
 }
 
@@ -82,6 +84,7 @@ impl Riscv64HotTable {
             uniq_base,
             x,
             f: has_fp.then_some(f_arr),
+            fp_op: find_fp_user_op(&info.user_ops),
             rvv_op: find_user_op(&info.user_ops),
         })
     }
@@ -105,6 +108,7 @@ impl Riscv64HotTable {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             self.decode_rv64(addr, word, exec_only)
                 .or_else(|| self.decode_rva23_32(addr, word, exec_only))
+                .or_else(|| self.decode_fp_32(addr, word, exec_only))
                 .or_else(|| self.decode_rvv_32(addr, word, exec_only))
         } else {
             None
@@ -130,6 +134,7 @@ impl Riscv64HotTable {
         } else if bytes.len() >= 4 {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             self.decode_rva23_32(addr, word, exec_only)
+                .or_else(|| self.decode_fp_32(addr, word, exec_only))
                 .or_else(|| self.decode_rvv_32(addr, word, exec_only))
         } else {
             None

@@ -679,6 +679,10 @@ pub(crate) fn patch_rvc_indirect_branch(
     slice: &[u8],
     len: u8,
 ) {
+    if len == 4 {
+        super::riscv64_fp::patch_rv32_fmv_x_w(ops, info, slice, len);
+        return;
+    }
     if len != 2 || slice.len() < 2 {
         return;
     }

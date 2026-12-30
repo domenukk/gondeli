@@ -82,7 +82,8 @@ const CSR_F3_RWI: u32 = 5;
 const CSR_F3_RSI: u32 = 6;
 const CSR_F3_RCI: u32 = 7;
 
-/// Ensures [`RVV_USER_OP_NAME`] is registered on little-endian 64-bit RISC-V ISAs.
+/// Ensures [`RVV_USER_OP_NAME`] and [`super::riscv64_fp::FP_USER_OP_NAME`] are registered on
+/// little-endian 64-bit RISC-V ISAs.
 pub(crate) fn register_user_op(
     arch: ArchId,
     endian: Endianness,
@@ -96,6 +97,7 @@ pub(crate) fn register_user_op(
     {
         user_ops.push(RVV_USER_OP_NAME.to_string());
     }
+    super::riscv64_fp::register_user_op(arch, endian, addr_bits, user_ops);
 }
 
 /// Formatted mnemonic and operand string for display-mode decoding.

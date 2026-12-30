@@ -14,6 +14,7 @@ pub mod arm;
 mod arm_thumb;
 mod arm_thumb2;
 pub mod riscv64;
+pub(crate) mod riscv64_fp;
 mod riscv64_rva23;
 pub(crate) mod riscv64_rvc;
 pub(crate) mod riscv64_rvv;

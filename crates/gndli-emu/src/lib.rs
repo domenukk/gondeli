@@ -37,6 +37,7 @@ mod overlay_avx_fp;
 mod overlay_avx_gather;
 mod overlay_avx_lane;
 pub mod overlay_handlers;
+mod overlay_riscv_fp;
 mod overlay_rvv;
 mod overlay_simd;
 pub mod pac;
