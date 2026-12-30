@@ -318,7 +318,7 @@ impl Machine {
         }
         if let Some(ref fw) = self.fabric_firewall {
             chip.bus_mut().set_fabric_firewall(Some(fw.clone()));
-            let ranges = fw.protected_ranges();
+            let ranges = fw.cpu_protected_ranges();
             let _armed = chip.set_firewall_carveouts(&ranges)?;
         }
         if let Some(ref tracker) = self.taint_tracker {
@@ -407,7 +407,7 @@ impl Machine {
     pub fn set_fabric_firewall(&mut self, fw: Option<SharedFabricFirewall>) {
         let ranges = fw
             .as_ref()
-            .map_or_else(Vec::new, SharedFabricFirewall::protected_ranges);
+            .map_or_else(Vec::new, SharedFabricFirewall::cpu_protected_ranges);
         for chip in self.chips.values_mut() {
             chip.bus_mut().set_fabric_firewall(fw.clone());
             let _armed = chip.set_firewall_carveouts(&ranges);

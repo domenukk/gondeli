@@ -44,9 +44,20 @@ impl Chip {
             .map_or(GuardedLevel::None, Aarch64GuardedExt::active_guarded_level)
     }
 
-    /// Configure the AArch64 `CNTFRQ_EL0` generic-timer frequency reported to guest `MRS` reads.
+    /// Configure the AArch64 `CNTFRQ_EL0` generic-timer frequency reported to guest `MRS` reads
+    /// (updating both `extra_sysregs` for `SystemRegisterRead` userops and the architectural
+    /// `cntfrq_el0` SLEIGH register when present).
     pub fn set_a64_cntfrq_hz(&mut self, hz: u64) {
         self.set_a64_sysreg(A64_KEY_CNTFRQ_EL0, hz);
+        if self
+            .emu
+            .isa_info()
+            .registers
+            .by_name("cntfrq_el0")
+            .is_some()
+        {
+            let _w = self.emu.set_reg("cntfrq_el0", u128::from(hz));
+        }
     }
 
     /// Set a synthetic/IMPDEF AArch64 system register keyed by [`crate::encode_a64_sysreg_key`].

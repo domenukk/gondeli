@@ -16,8 +16,9 @@ use gndli_sleigh::{
     RegisterDef, RegisterMap, SleighError, SpaceDef, UserOpId,
 };
 use gndli_system::{
-    A64_KEY_CNTFRQ_EL0, Aarch64SysDecoder, Aarch64VaTranslator, Aarch64Vmsa, BusError, BusTxn,
-    Chip, ChipConfig, ChipId, ChipTranslator, LAZY_MMIO_OVERLAY_THRESHOLD, Machine, Peripheral,
+    A64_KEY_CNTFRQ_EL0, Aarch64SysDecoder, Aarch64VaTranslator, Aarch64Vmsa, AccessPerms, BusError,
+    BusTxn, Chip, ChipConfig, ChipId, ChipTranslator, FirewallAction, FirewallPolicy, FirewallRule,
+    LAZY_MMIO_OVERLAY_THRESHOLD, Machine, Peripheral, SecurityState, SharedFabricFirewall,
     SimpleFbConfig, SysError, encode_a64_sysreg_key, read_simplefb_rgba,
 };
 
@@ -92,6 +93,11 @@ fn minimal_a64_isa() -> IsaInfo {
                 name: "OV".into(),
                 offset: 39,
                 size: 1,
+            },
+            RegisterDef {
+                name: "cntfrq_el0".into(),
+                offset: 40,
+                size: 8,
             },
         ],
     );
@@ -378,8 +384,47 @@ fn cntfrq_and_extra_sysreg_helpers_and_guest_read() {
 
     chip.set_a64_cntfrq_hz(24_000_000);
     assert_eq!(chip.a64_sysreg(A64_KEY_CNTFRQ_EL0), Some(24_000_000));
+    assert_eq!(chip.emu().get_reg("cntfrq_el0").unwrap(), 24_000_000);
     let _exit2 = chip.run_instructions(1).unwrap();
     assert_eq!(chip.emu().get_reg("x0").unwrap(), 24_000_000);
+}
+
+#[test]
+fn dma_only_firewall_rules_do_not_materialize_shared_ram_pages() {
+    let dram = SharedRamRegion::new(0x0400_0000);
+    let dram_base = 0x8_0000_0000u64;
+    let mut chip = Chip::new(ChipConfig::new(ChipId(0), "ap0"), MiniA64Decoder::new()).unwrap();
+    chip.attach_shared_ram(dram_base, dram.clone()).unwrap();
+    assert_eq!(dram.materialized_page_count(), 0);
+
+    let fw = SharedFabricFirewall::new(FirewallPolicy::DefaultAllow);
+    let mut rule = FirewallRule::new(
+        "dma-only-carveout",
+        dram_base + 0x0100_0000,
+        0x0200_0000,
+        AccessPerms::RW,
+        FirewallAction::Deny,
+    );
+    rule.dma_only = true;
+    rule.locked = true;
+    fw.add_rule(rule);
+    assert_eq!(fw.protected_ranges().len(), 1);
+    assert!(fw.cpu_protected_ranges().is_empty());
+
+    let mut machine = Machine::new();
+    machine.add_chip(chip).unwrap();
+    machine.set_fabric_firewall(Some(fw.clone()));
+    assert_eq!(dram.materialized_page_count(), 0);
+
+    let dma = BusTxn::dma(
+        ChipId(1),
+        0,
+        dram_base + 0x0100_0000,
+        8,
+        true,
+        SecurityState::NonSecure,
+    );
+    assert!(fw.check(&dma).is_err());
 }
 
 #[test]

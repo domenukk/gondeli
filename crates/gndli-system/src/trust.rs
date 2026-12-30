@@ -651,6 +651,25 @@ impl BusFirewall {
         ranges
     }
 
+    /// Return sorted [`FirewallRange`] entries for non-DMA-only rules with `size > 0`.
+    ///
+    /// Used when arming CPU SoftMMU RAM watchpoints so `dma_only` rules (which never restrict
+    /// CPU transactions) do not eagerly materialize sparse `SharedRamRegion` pages.
+    #[must_use]
+    pub fn cpu_protected_ranges(&self) -> Vec<FirewallRange> {
+        let mut ranges: Vec<FirewallRange> = self
+            .rules
+            .iter()
+            .filter(|r| r.size > 0 && !r.dma_only)
+            .map(|r| FirewallRange {
+                start: r.start,
+                size: r.size,
+            })
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
     /// Borrow all configured rules in insertion order.
     #[must_use]
     pub fn rules(&self) -> &[FirewallRule] {
@@ -970,6 +989,12 @@ impl SharedFabricFirewall {
     #[must_use]
     pub fn protected_ranges(&self) -> Vec<FirewallRange> {
         self.lock().protected_ranges()
+    }
+
+    /// Return sorted non-empty protected ranges that apply to CPU transactions (`!dma_only`).
+    #[must_use]
+    pub fn cpu_protected_ranges(&self) -> Vec<FirewallRange> {
+        self.lock().cpu_protected_ranges()
     }
 
     /// Serialize complete firewall state.

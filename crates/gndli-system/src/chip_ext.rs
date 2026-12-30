@@ -20,7 +20,9 @@ use crate::mmio_intercept::{
 use crate::mmu::{AddressTranslator, ChipTranslator, ExceptionLevel, TranslateRequest};
 use crate::periph::VirtioMmio;
 use crate::periph::pc_legacy::IoPortRouter;
-use crate::sys_userops::{A64_DEFAULT_CNTFRQ_HZ, HCR_EL2_VM, KEY_CNTVOFF_EL2, ReadOnlySoftMmuPhys};
+use crate::sys_userops::{
+    A64_DEFAULT_CNTFRQ_HZ, A64_KEY_CNTFRQ_EL0, HCR_EL2_VM, KEY_CNTVOFF_EL2, ReadOnlySoftMmuPhys,
+};
 use crate::trust::AccessKind;
 
 const HCR_EL2_TVM: u64 = 1 << 26;
@@ -328,11 +330,11 @@ impl Chip {
         }
         match self.emu.isa_info().arch {
             ArchId::Aarch64 => {
-                let phys_ticks = crate::time::VirtualTimeDomain::ps_to_cycles(
-                    now.as_ps(),
-                    A64_DEFAULT_CNTFRQ_HZ,
-                )
-                .max(self.emu.icount());
+                let freq_hz = self
+                    .a64_sysreg(A64_KEY_CNTFRQ_EL0)
+                    .unwrap_or(A64_DEFAULT_CNTFRQ_HZ);
+                let phys_ticks = crate::time::VirtualTimeDomain::ps_to_cycles(now.as_ps(), freq_hz)
+                    .max(self.emu.icount());
                 let virt_ticks = phys_ticks.wrapping_sub(self.read_a64_cntvoff());
                 if self
                     .emu

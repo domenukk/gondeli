@@ -508,7 +508,7 @@ impl Machine {
         let ranges: Vec<FirewallRange> = self
             .fabric_firewall
             .as_ref()
-            .map_or_else(Vec::new, SharedFabricFirewall::protected_ranges);
+            .map_or_else(Vec::new, SharedFabricFirewall::cpu_protected_ranges);
         let mut total = 0usize;
         for chip in self.chips.values_mut() {
             total = total.saturating_add(chip.set_firewall_carveouts(&ranges)?);
@@ -693,7 +693,7 @@ impl Machine {
             .ok_or(SysError::UnknownChip(chip_id))?;
         chip.attach_shared_ram(base, region)?;
         if let Some(ref fw) = self.fabric_firewall {
-            let ranges = fw.protected_ranges();
+            let ranges = fw.cpu_protected_ranges();
             let _armed = chip.set_firewall_carveouts(&ranges)?;
         }
         let binding = MachineRamBinding {
