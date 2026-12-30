@@ -5,9 +5,9 @@
 //! `ftz = daz = default_nan = false`. Any NaN operand on comparisons/conversions, NaN result on
 //! arithmetic/sqrt, or out-of-range `FloatTrunc` bails out cleanly to Tier-0 (`rustc_apfloat`)
 //! at the instruction boundary so NaN payload canonicalization and sticky exception flags stay
-//! bit-exact. On `x86_64` hosts, [`MxcsrGuard`] isolates host `MXCSR` to `0x1F80` (all traps
-//! masked, RNE, DAZ=0, FTZ=0, cleared sticky bits) around `invoke_jit_entry` and folds all 6
-//! IEEE-754 sticky bits (including `DENORMAL`) back into `CpuState::fp.flags`.
+//! bit-exact. On `x86_64` (`MXCSR`) and `aarch64` (`FPCR`/`FPSR`) hosts, [`MxcsrGuard`] isolates
+//! host FP control to default RNE with traps masked and `FTZ=DAZ=DN=0` around `invoke_jit_entry`
+//! and folds sticky exception flags back into `CpuState::fp.flags`.
 
 use gndli_core::ArchId;
 use gndli_sleigh::PcodeOp;
@@ -193,9 +193,9 @@ pub(crate) const fn float_touches_flags(op: PcodeOp) -> bool {
 
 /// Returns `true` when `fp` permits Tier-2 native scalar IEEE-754 lowering on this host.
 ///
-/// When `strict_softfloat` is `true`, only `x86_64` hosts qualify because `MXCSR.DE` tracks
-/// subnormal inputs even with `DAZ=0`/`FTZ=0` (whereas `aarch64` `FPSR.IDC` only fires when
-/// `FZ=1`).
+/// Both `x86_64` (`MXCSR`) and `aarch64` (`FPCR`/`FPSR`) support exact sticky exception-flag
+/// tracking in `strict_softfloat` mode (`aarch64` bails subnormal inputs to Tier-0 so
+/// `FpFlags::DENORMAL` remains bit-exact even with `FPCR.FZ = 0`).
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 #[inline]
 #[must_use]
@@ -204,24 +204,51 @@ pub(crate) const fn fp_config_allows_jit(fp: gndli_emu::FpConfig) -> bool {
         && !fp.ftz
         && !fp.daz
         && !fp.default_nan
-        && (cfg!(target_arch = "x86_64") || !fp.strict_softfloat)
+        && (cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || !fp.strict_softfloat)
 }
 
-/// RAII-style `MXCSR` isolation guard for capturing exact IEEE-754 sticky exception flags during
-/// Tier-2 execution on `x86_64` hosts without perturbing the host thread's `MXCSR`.
+/// ARMv8 `FPCR` control bits that must be cleared for IEEE-754 RNE with traps masked (`AHP=0`,
+/// `DN=0`, `FZ=0`, `RMode=00`, `FZ16=0`, `IDE/IXE/UFE/OFE/DZE/IOE=0`, `NEP/AH/FIZ=0`).
+#[cfg(all(
+    feature = "cit-runtime",
+    target_arch = "aarch64",
+    not(target_family = "wasm")
+))]
+const AARCH64_FPCR_CLEAR_MASK: u64 =
+    (1 << 26) | (1 << 25) | (1 << 24) | (0b11 << 22) | (1 << 19) | (1 << 15) | (0x1F << 8) | 0b111;
+
+/// ARMv8 `FPSR` sticky exception bits (`IOC=0`, `DZC=1`, `OFC=2`, `UFC=3`, `IXC=4`, `IDC=7`).
+#[cfg(all(
+    feature = "cit-runtime",
+    target_arch = "aarch64",
+    not(target_family = "wasm")
+))]
+const AARCH64_FPSR_STICKY_MASK: u64 = 0x9F;
+
+/// RAII-style FP control/status isolation guard (`MXCSR` on `x86_64`, `FPCR`/`FPSR` on `aarch64`)
+/// for capturing exact IEEE-754 sticky exception flags during Tier-2 execution without perturbing
+/// the host thread's FP environment.
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub(crate) struct MxcsrGuard {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     active: bool,
     #[cfg(target_arch = "x86_64")]
     saved: u32,
+    #[cfg(target_arch = "aarch64")]
+    fpcr_dirty: bool,
+    #[cfg(target_arch = "aarch64")]
+    track_fpsr: bool,
+    #[cfg(target_arch = "aarch64")]
+    saved_fpcr: u64,
+    #[cfg(target_arch = "aarch64")]
+    saved_fpsr: u64,
 }
 
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 impl MxcsrGuard {
-    /// Saves the host thread's `MXCSR` and switches to `0x1F80` (all traps masked, RNE, DAZ=0,
-    /// FTZ=0, sticky bits cleared) when `active` is `true`. When `strict_fp` is `false` and the
-    /// host `MXCSR` control bits already equal `0x1F80`, skips `ldmxcsr` pipeline flushes.
+    /// Saves the host thread's FP control/status state and switches to IEEE-754 default RNE (traps
+    /// masked, `FTZ=DAZ=DN=0`, cleared sticky bits) when `active` is `true`. When `strict_fp` is
+    /// `false` and the host control bits already match defaults, skips control-register writes.
     #[inline]
     pub(crate) fn enter(active: bool, strict_fp: bool) -> Self {
         #[cfg(target_arch = "x86_64")]
@@ -264,15 +291,90 @@ impl MxcsrGuard {
                 saved,
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !active {
+                return Self {
+                    active: false,
+                    fpcr_dirty: false,
+                    track_fpsr: false,
+                    saved_fpcr: 0,
+                    saved_fpsr: 0,
+                };
+            }
+            let saved_fpcr: u64;
+            // SAFETY: EL0 `mrs fpcr` is baseline on every AArch64 CPU.
+            unsafe {
+                core::arch::asm!(
+                    "mrs {fpcr}, fpcr",
+                    fpcr = out(reg) saved_fpcr,
+                    options(nostack, preserves_flags),
+                );
+            }
+            let fpcr_dirty = (saved_fpcr & AARCH64_FPCR_CLEAR_MASK) != 0;
+            if !strict_fp && !fpcr_dirty {
+                return Self {
+                    active: false,
+                    fpcr_dirty: false,
+                    track_fpsr: false,
+                    saved_fpcr,
+                    saved_fpsr: 0,
+                };
+            }
+            if fpcr_dirty {
+                let init_fpcr = saved_fpcr & !AARCH64_FPCR_CLEAR_MASK;
+                // SAFETY: EL0 `msr fpcr` is baseline on every AArch64 CPU; `saved_fpcr` is
+                // restored in `finish` / `Drop`.
+                unsafe {
+                    core::arch::asm!(
+                        "msr fpcr, {fpcr}",
+                        fpcr = in(reg) init_fpcr,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+            let saved_fpsr: u64;
+            if strict_fp {
+                // SAFETY: EL0 `mrs fpsr` is baseline on every AArch64 CPU.
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {fpsr}, fpsr",
+                        fpsr = out(reg) saved_fpsr,
+                        options(nostack, preserves_flags),
+                    );
+                }
+                if (saved_fpsr & AARCH64_FPSR_STICKY_MASK) != 0 {
+                    let init_fpsr = saved_fpsr & !AARCH64_FPSR_STICKY_MASK;
+                    // SAFETY: EL0 `msr fpsr` clears sticky exception bits; `saved_fpsr` is
+                    // restored in `finish` / `Drop`.
+                    unsafe {
+                        core::arch::asm!(
+                            "msr fpsr, {fpsr}",
+                            fpsr = in(reg) init_fpsr,
+                            options(nostack, preserves_flags),
+                        );
+                    }
+                }
+            } else {
+                saved_fpsr = 0;
+            }
+            Self {
+                active: true,
+                fpcr_dirty,
+                track_fpsr: strict_fp,
+                saved_fpcr,
+                saved_fpsr,
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ignored = (active, strict_fp);
             Self {}
         }
     }
 
-    /// Reads sticky bits raised since [`Self::enter`], restores the host thread's `MXCSR`, and
-    /// returns the corresponding [`gndli_emu::FpFlags`].
+    /// Reads sticky bits raised since [`Self::enter`], restores the host thread's FP control and
+    /// status registers, and returns the corresponding [`gndli_emu::FpFlags`].
     #[inline]
     pub(crate) fn finish(self) -> gndli_emu::FpFlags {
         #[cfg(target_arch = "x86_64")]
@@ -296,7 +398,50 @@ impl MxcsrGuard {
             }
             mxcsr_sticky_to_fp_flags(post)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut guard = self;
+            if !guard.active {
+                return gndli_emu::FpFlags::empty();
+            }
+            guard.active = false;
+            if guard.fpcr_dirty {
+                let saved_fpcr = guard.saved_fpcr;
+                // SAFETY: restores the host thread's prior `FPCR`.
+                unsafe {
+                    core::arch::asm!(
+                        "msr fpcr, {fpcr}",
+                        fpcr = in(reg) saved_fpcr,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+            if !guard.track_fpsr {
+                return gndli_emu::FpFlags::empty();
+            }
+            let post_fpsr: u64;
+            // SAFETY: EL0 `mrs fpsr` reads sticky exception bits raised during JIT execution.
+            unsafe {
+                core::arch::asm!(
+                    "mrs {fpsr}, fpsr",
+                    fpsr = out(reg) post_fpsr,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if post_fpsr != guard.saved_fpsr {
+                let saved_fpsr = guard.saved_fpsr;
+                // SAFETY: restores the host thread's prior `FPSR`.
+                unsafe {
+                    core::arch::asm!(
+                        "msr fpsr, {fpsr}",
+                        fpsr = in(reg) saved_fpsr,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+            fpsr_sticky_to_fp_flags(post_fpsr)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ignored = self;
             gndli_emu::FpFlags::empty()
@@ -306,13 +451,17 @@ impl MxcsrGuard {
 
 #[cfg(all(
     feature = "cit-runtime",
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     not(target_family = "wasm")
 ))]
 impl Drop for MxcsrGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        #[cfg(target_arch = "x86_64")]
+        {
             let saved = self.saved;
             // SAFETY: restores the host thread's prior `MXCSR` on early return/unwind.
             unsafe {
@@ -321,6 +470,31 @@ impl Drop for MxcsrGuard {
                     s = in(reg) &raw const saved,
                     options(nostack, preserves_flags),
                 );
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.fpcr_dirty {
+                let saved_fpcr = self.saved_fpcr;
+                // SAFETY: restores the host thread's prior `FPCR` on early return/unwind.
+                unsafe {
+                    core::arch::asm!(
+                        "msr fpcr, {fpcr}",
+                        fpcr = in(reg) saved_fpcr,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+            if self.track_fpsr {
+                let saved_fpsr = self.saved_fpsr;
+                // SAFETY: restores the host thread's prior `FPSR` on early return/unwind.
+                unsafe {
+                    core::arch::asm!(
+                        "msr fpsr, {fpsr}",
+                        fpsr = in(reg) saved_fpsr,
+                        options(nostack, preserves_flags),
+                    );
+                }
             }
         }
     }
@@ -352,6 +526,36 @@ fn mxcsr_sticky_to_fp_flags(mxcsr: u32) -> gndli_emu::FpFlags {
     }
     if (mxcsr & (1 << 5)) != 0 {
         flags |= FpFlags::INEXACT;
+    }
+    flags
+}
+
+#[cfg(all(
+    feature = "cit-runtime",
+    target_arch = "aarch64",
+    not(target_family = "wasm")
+))]
+#[inline]
+fn fpsr_sticky_to_fp_flags(fpsr: u64) -> gndli_emu::FpFlags {
+    use gndli_emu::FpFlags;
+    let mut flags = FpFlags::empty();
+    if (fpsr & (1 << 0)) != 0 {
+        flags |= FpFlags::INVALID_OP;
+    }
+    if (fpsr & (1 << 1)) != 0 {
+        flags |= FpFlags::DIV_BY_ZERO;
+    }
+    if (fpsr & (1 << 2)) != 0 {
+        flags |= FpFlags::OVERFLOW;
+    }
+    if (fpsr & (1 << 3)) != 0 {
+        flags |= FpFlags::UNDERFLOW;
+    }
+    if (fpsr & (1 << 4)) != 0 {
+        flags |= FpFlags::INEXACT;
+    }
+    if (fpsr & (1 << 7)) != 0 {
+        flags |= FpFlags::DENORMAL;
     }
     flags
 }
@@ -486,10 +690,10 @@ pub(crate) fn emit_float_op(
         PcodeOp::FloatAdd | PcodeOp::FloatSub | PcodeOp::FloatMult | PcodeOp::FloatDiv => {
             let rhs_v = rhs.unwrap_or(lhs);
             if strict_fp && matches!(op, PcodeOp::FloatMult | PcodeOp::FloatDiv) {
-                // Guard before executing `mul`/`div` so `x86_64` SSE2 tininess-before-rounding
-                // (`UNDERFLOW` at `MIN_POSITIVE`) and `fdiv(subnormal, 0)` (`DENORMAL`) never
-                // diverge from `rustc_apfloat` (which detects tininess after rounding and checks
-                // `DENORMAL` prior to divide-by-zero).
+                // Guard before executing `mul`/`div` so host tininess-before-rounding (`UNDERFLOW`
+                // at `MIN_POSITIVE`) and `fdiv(subnormal, 0)` (`DENORMAL`) never diverge from
+                // `rustc_apfloat` (which detects tininess after rounding and checks `DENORMAL`
+                // prior to divide-by-zero).
                 let bias = fmt_consts(lhs_size).bias;
                 let ea = exp_field(b, lhs, lhs_size);
                 let eb = exp_field(b, rhs_v, lhs_size);
@@ -515,6 +719,13 @@ pub(crate) fn emit_float_op(
                 };
                 let guard = b.ins().bor(sub_any, tiny);
                 bail_if(b, guard);
+            } else if strict_fp && cfg!(not(target_arch = "x86_64")) {
+                // On AArch64 (`FPCR.FZ = 0`), hardware `fadd`/`fsub` do not set `FPSR.IDC` on
+                // subnormal inputs; bail to Tier-0 so `FpFlags::DENORMAL` stays exact.
+                let sa = is_subnormal_bits(b, lhs, lhs_size);
+                let sb = is_subnormal_bits(b, rhs_v, lhs_size);
+                let sub_any = b.ins().bor(sa, sb);
+                bail_if(b, sub_any);
             }
             let fa = to_float(b, lhs, lhs_size);
             let fb = to_float(b, rhs_v, lhs_size);
@@ -531,6 +742,10 @@ pub(crate) fn emit_float_op(
             bits
         }
         PcodeOp::FloatSqrt => {
+            if strict_fp && cfg!(not(target_arch = "x86_64")) {
+                let sub = is_subnormal_bits(b, lhs, lhs_size);
+                bail_if(b, sub);
+            }
             let fa = to_float(b, lhs, lhs_size);
             let res = b.ins().sqrt(fa);
             let bits = from_float(b, res, dst_size);
@@ -554,9 +769,16 @@ pub(crate) fn emit_float_op(
                 let b_nan = b
                     .ins()
                     .icmp_imm_s(IntCC::UnsignedGreaterThan, nb, fc.exp_mask as i64);
-                let any_nan = b.ins().bor(a_nan, b_nan);
-                // Bail before `fcmp` on NaN so `INVALID_OP` and `DENORMAL` match `rustc_apfloat`.
-                bail_if(b, any_nan);
+                let mut bad = b.ins().bor(a_nan, b_nan);
+                if cfg!(not(target_arch = "x86_64")) {
+                    let sa = is_subnormal_bits(b, lhs, lhs_size);
+                    let sb = is_subnormal_bits(b, rhs_v, lhs_size);
+                    let s_any = b.ins().bor(sa, sb);
+                    bad = b.ins().bor(bad, s_any);
+                }
+                // Bail before `fcmp` on NaN (and subnormals on non-x86 hosts) so `INVALID_OP` and
+                // `DENORMAL` match `rustc_apfloat`.
+                bail_if(b, bad);
             }
             let fa = to_float(b, lhs, lhs_size);
             let fb = to_float(b, rhs_v, lhs_size);
@@ -597,6 +819,13 @@ pub(crate) fn emit_float_op(
                 );
                 let guard = b.ins().band(nz, tiny);
                 bail_if(b, guard);
+            } else if strict_fp
+                && cfg!(not(target_arch = "x86_64"))
+                && lhs_size == 4
+                && dst_size == 8
+            {
+                let sub = is_subnormal_bits(b, lhs, 4);
+                bail_if(b, sub);
             }
             if lhs_size == dst_size {
                 bail_if_nan_bits(b, lhs, lhs_size);
@@ -619,6 +848,10 @@ pub(crate) fn emit_float_op(
             }
         }
         PcodeOp::FloatTrunc => {
+            if strict_fp && cfg!(not(target_arch = "x86_64")) {
+                let sub = is_subnormal_bits(b, lhs, lhs_size);
+                bail_if(b, sub);
+            }
             let fa = to_float(b, lhs, lhs_size);
             let (lo_bound, hi_bound): (f64, f64) = match dst_size {
                 1 => (-128.0, 128.0),
@@ -771,5 +1004,104 @@ mod tests {
         assert_eq!(fl.run(STEP_BUDGET), EmuExit::Halted);
         assert_eq!(read_xmm_u32s(&fl, "XMM0"), [2u32, (-3i32) as u32, 0, 0]);
         assert_eq!(read_xmm_u32s(&fl, "XMM2"), [2u32, (-3i32) as u32, 2, 3]);
+    }
+
+    #[test]
+    fn strict_fp_isolated_inexact_on_rounded_cvt_and_packed_vroundpd() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gndli-specs/data");
+        let mut reg = LanguageRegistry::new();
+        assert!(reg.scan_processors_dir(&dir).expect("scan specs") > 0);
+        let isa = Arc::new(
+            reg.load_language("x86:LE:64:default", Some("gcc"))
+                .expect("load x86-64"),
+        );
+        let sp = isa.info().default_space;
+
+        // (a) `vcvtsd2si eax, xmm1` in isolation: `2.5` must set `INEXACT`, `2.0` must not.
+        let cvt_code: &[u8] = &[
+            0xc5, 0xfb, 0x2d, 0xc1, // vcvtsd2si eax, xmm1
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf7, // jne loop
+            0xf4, // hlt
+        ];
+        // (b) `vroundpd ymm0, ymm1, 1` (`signal_inexact=true`) & `imm=9` (`signal_inexact=false`).
+        let vround1: &[u8] = &[
+            0xc4, 0xe3, 0x7d, 0x09, 0xc1, 0x01, // vroundpd ymm0, ymm1, 1
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf5, // jne loop
+            0xf4, // hlt
+        ];
+        let vround9: &[u8] = &[
+            0xc4, 0xe3, 0x7d, 0x09, 0xc1, 0x09, // vroundpd ymm0, ymm1, 9
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf5, // jne loop
+            0xf4, // hlt
+        ];
+
+        let cases: &[(&str, &[u8], [f64; 4], bool)] = &[
+            ("vcvtsd2si_inexact", cvt_code, [2.5, 0.0, 0.0, 0.0], true),
+            ("vcvtsd2si_exact", cvt_code, [2.0, 0.0, 0.0, 0.0], false),
+            ("vroundpd_1_inexact", vround1, [2.0, 1.5, 3.0, 4.0], true),
+            ("vroundpd_1_exact", vround1, [2.0, 3.0, 4.0, 5.0], false),
+            ("vroundpd_9_suppress", vround9, [2.0, 1.5, 3.0, 4.0], false),
+        ];
+
+        for &(label, code, vals, expect_ixc) in cases {
+            let mut ym = [0u8; 32];
+            for (i, v) in vals.iter().enumerate() {
+                ym[i * 8..i * 8 + 8].copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            let setup = || {
+                let mut emu = Emulator::from_compiled_isa(Arc::clone(&isa));
+                emu.mmu_mut()
+                    .map_range(
+                        Address::new(sp, CODE_ADDR),
+                        PAGE_BYTES,
+                        PagePerm::RWX | PagePerm::INIT,
+                    )
+                    .expect("map");
+                emu.mmu_mut()
+                    .write_bytes(Address::new(sp, CODE_ADDR), code)
+                    .expect("write");
+                emu.set_pc(Address::new(sp, CODE_ADDR));
+                emu.cpu_mut().fp.strict_softfloat = true;
+                emu.set_reg("RCX", LOOP_ITERS).expect("rcx");
+                let vn = emu
+                    .isa_info()
+                    .registers
+                    .varnode_by_name("YMM1")
+                    .expect("YMM1");
+                emu.cpu_mut()
+                    .write_varnode(vn, &Value::from_le_bytes(&ym).expect("ymm"))
+                    .expect("write ymm1");
+                emu
+            };
+            let mut t0 = setup();
+            assert_eq!(t0.run(STEP_BUDGET), EmuExit::Halted);
+            let mut ej = setup();
+            let mut jit = JitEngine::new(JitConfig {
+                enable_t1: true,
+                enable_t2: true,
+                policy: TierPolicy::Deterministic {
+                    t1_threshold: 1,
+                    t2_threshold: 2,
+                },
+                ..JitConfig::default()
+            })
+            .expect("jit");
+            assert_eq!(jit.run(&mut ej, STEP_BUDGET).expect("run"), EmuExit::Halted);
+            assert_eq!(ej.cpu().fp.flags, t0.cpu().fp.flags, "{label}: flags");
+            assert_eq!(
+                ej.cpu().fp.flags.contains(gndli_emu::FpFlags::INEXACT),
+                expect_ixc,
+                "{label}: INEXACT"
+            );
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            assert!(
+                jit.stats().tier2_insns > 0 && jit.stats().bailouts == 0,
+                "{label}: expected zero-bailout Tier-2, got {:?}",
+                jit.stats()
+            );
+        }
     }
 }

@@ -18,7 +18,7 @@ use crate::pcode_opt::{
 };
 use crate::superblock::SuperBlock;
 use crate::tier2_emit::{LowerEnv, PinPlan};
-use crate::tier2_fp_ext::{X86_CMP_LUT, emit_pure_int_round};
+use crate::tier2_fp_ext::{X86_CMP_LUT, emit_inexact_zero_dep, emit_pure_int_round};
 
 /// Maximum number of exclusive 16-byte vector register slots promoted to whole-function `I64X2`
 /// SSA `Variable`s (keeps hot AVX2/NEON FP loops inside host XMM/V registers with zero spills).
@@ -688,11 +688,14 @@ pub(crate) fn emit_vec_float_op(
             signal_inexact,
         } => {
             let na = vec_nan_mask(b, a_i, shape);
+            let aarch64_host = cfg!(target_arch = "aarch64");
             let use_native = caps.has_round
                 && mode != FpRoundMode::NearestAway
-                && (!strict_fp || signal_inexact);
+                && (aarch64_host || !strict_fp || signal_inexact);
             if use_native {
-                let bad = if strict_fp {
+                let bad = if strict_fp
+                    && (flavor == FpArchFlavor::X86 || (!aarch64_host && signal_inexact))
+                {
                     let sa = vec_subnormal_mask(b, a_i, shape);
                     b.ins().bor(na, sa)
                 } else {
@@ -707,7 +710,16 @@ pub(crate) fn emit_vec_float_op(
                     FpRoundMode::Trunc => b.ins().trunc(fa),
                     FpRoundMode::NearestAway => fa,
                 };
-                from_vec_f(b, rf)
+                let out = from_vec_f(b, rf);
+                if strict_fp && signal_inexact && aarch64_host {
+                    let diff = b.ins().icmp(IntCC::NotEqual, out, a_san);
+                    let changed = b.ins().vany_true(diff);
+                    let zero_dep = emit_inexact_zero_dep(b, changed);
+                    let zero_vec = b.ins().splat(types::I64X2, zero_dep);
+                    b.ins().bor(out, zero_vec)
+                } else {
+                    out
+                }
             } else {
                 let bad = if strict_fp && flavor == FpArchFlavor::X86 {
                     let sa = vec_subnormal_mask(b, a_i, shape);
@@ -719,9 +731,13 @@ pub(crate) fn emit_vec_float_op(
                 let out = emit_vec_pure_int_round(b, a_san, shape, mode);
                 if strict_fp && signal_inexact {
                     let diff = b.ins().icmp(IntCC::NotEqual, out, a_san);
-                    bail_if_vec_any(b, diff, bail_blk);
+                    let changed = b.ins().vany_true(diff);
+                    let zero_dep = emit_inexact_zero_dep(b, changed);
+                    let zero_vec = b.ins().splat(types::I64X2, zero_dep);
+                    b.ins().bor(out, zero_vec)
+                } else {
+                    out
                 }
-                out
             }
         }
         VecFloatKind::MinMax { is_max, style } => {

@@ -570,6 +570,26 @@ fn emit_scalar_fma(
     maybe_rv_box(b, bits, prec, flavor)
 }
 
+/// Emits a branchless, DCE-proof IEEE-754 `f32` add (`1.0 + (changed ? 2^-125 : 0.0)`) that sets
+/// ONLY sticky `INEXACT` (`FPSR.IXC` / `MXCSR.PE`) iff `changed != 0`, returning an `I64` zero
+/// dependency (`0` at runtime) that callers `bor` into their result so Cranelift cannot elide it.
+///
+/// Required on AArch64 hosts because `frint{m,p,z,n}` never set `FPSR.IXC` on inexact inputs, and
+/// also avoids bailouts when `emit_pure_int_round` handles `signal_inexact = true`.
+#[inline]
+pub(crate) fn emit_inexact_zero_dep(b: &mut FunctionBuilder<'_>, changed: Value) -> Value {
+    let ch32 = b.ins().uextend(types::I32, changed);
+    // `changed ? 0x0100_0000 (2^-125, strictly normal f32) : 0x0000_0000 (+0.0f32)`.
+    let eps_i32 = b.ins().ishl_imm_s(ch32, 24);
+    let eps_f = b.ins().bitcast(types::F32, bc_flags(), eps_i32);
+    let one_f = b.ins().f32const(1.0);
+    // Under RNE, `1.0f32 + 2^-125 == 1.0f32` (`0x3F80_0000`, `IXC=1`); `1.0 + 0.0 == 1.0` (`IXC=0`).
+    let sum_f = b.ins().fadd(one_f, eps_f);
+    let sum_i32 = b.ins().bitcast(types::I32, bc_flags(), sum_f);
+    let zero_dep32 = b.ins().bxor_imm_s(sum_i32, F32_ONE_BITS as i64);
+    b.ins().uextend(types::I64, zero_dep32)
+}
+
 fn emit_scalar_round(
     b: &mut FunctionBuilder<'_>,
     prec: FpPrecision,
@@ -588,10 +608,21 @@ fn emit_scalar_round(
     let pc = prec_consts(prec);
     let nan = is_nan_bits(b, a, pc);
     bail_if(b, nan, bail_blk);
-    let use_native =
-        caps.has_round && mode != FpRoundMode::NearestAway && (!strict_fp || signal_inexact);
+    let masked_a = if prec == FpPrecision::F32 {
+        b.ins().band_imm_s(a, 0xFFFF_FFFF)
+    } else {
+        a
+    };
+    // On AArch64, `frint{n,m,p,z}` never set `FPSR.IXC`, so native lowering is valid for BOTH
+    // `signal_inexact == false` and `true` (synthesizing `IXC` via `emit_inexact_zero_dep` when
+    // `strict_fp && signal_inexact`). On x86-64, `round*` always sets `MXCSR.PE`, so native
+    // lowering is restricted to `!strict_fp || signal_inexact`.
+    let aarch64_host = cfg!(target_arch = "aarch64");
+    let use_native = caps.has_round
+        && mode != FpRoundMode::NearestAway
+        && (aarch64_host || !strict_fp || signal_inexact);
     let bits = if use_native {
-        if strict_fp {
+        if strict_fp && (flavor == FpArchFlavor::X86 || (!aarch64_host && signal_inexact)) {
             let sub = is_subnormal_bits(b, a, pc);
             bail_if(b, sub, bail_blk);
         }
@@ -603,7 +634,14 @@ fn emit_scalar_round(
             FpRoundMode::Trunc => b.ins().trunc(fa),
             FpRoundMode::NearestAway => fa,
         };
-        from_float(b, r, prec)
+        let r_bits = from_float(b, r, prec);
+        if strict_fp && signal_inexact && aarch64_host {
+            let changed = b.ins().icmp(IntCC::NotEqual, r_bits, masked_a);
+            let zero_dep = emit_inexact_zero_dep(b, changed);
+            b.ins().bor(r_bits, zero_dep)
+        } else {
+            r_bits
+        }
     } else {
         if strict_fp && flavor == FpArchFlavor::X86 {
             let sub = is_subnormal_bits(b, a, pc);
@@ -611,15 +649,12 @@ fn emit_scalar_round(
         }
         let r = emit_pure_int_round(b, a, prec, mode);
         if strict_fp && signal_inexact {
-            let masked_a = if prec == FpPrecision::F32 {
-                b.ins().band_imm_s(a, 0xFFFF_FFFF)
-            } else {
-                a
-            };
             let changed = b.ins().icmp(IntCC::NotEqual, r, masked_a);
-            bail_if(b, changed, bail_blk);
+            let zero_dep = emit_inexact_zero_dep(b, changed);
+            b.ins().bor(r, zero_dep)
+        } else {
+            r
         }
-        r
     };
     maybe_rv_box(b, bits, prec, flavor)
 }
@@ -919,8 +954,8 @@ fn emit_scalar_fp_to_int(
         }
     };
 
-    let int_val = if mode == FpRoundMode::Trunc {
-        cvt(b, fa)
+    let (int_val, synth_inexact_of) = if mode == FpRoundMode::Trunc {
+        (cvt(b, fa), None)
     } else if mode != FpRoundMode::NearestAway && caps.has_round {
         let r = match mode {
             FpRoundMode::NearestEven => b.ins().nearest(fa),
@@ -928,10 +963,14 @@ fn emit_scalar_fp_to_int(
             FpRoundMode::Ceil => b.ins().ceil(fa),
             _ => fa,
         };
-        cvt(b, r)
+        // On AArch64, `frint{n,m,p}` does not set `FPSR.IXC`, and `fcvtz{s,u}(r)` on the already-
+        // integral `r` also clears nothing and raises nothing; synthesize `IXC` iff `r != a`.
+        let r_bits =
+            (strict_fp && cfg!(target_arch = "aarch64")).then(|| from_float(b, r, src_prec));
+        (cvt(b, r), r_bits)
     } else {
-        // Compute truncated int `t` via hardware `cvtt*` (setting `MXCSR.PE` iff `fa` is non-
-        // integral!) and adjust by `±1` whenever pure-integer rounding moved away from `trunc`.
+        // Compute truncated int `t` via hardware `cvtt*`/`fcvtz*` (setting `IXC`/`PE` iff `fa` is
+        // non-integral!) and adjust by `±1` whenever pure-integer rounding moved away from `trunc`.
         let t = cvt(b, fa);
         let r_bits = emit_pure_int_round(b, a, src_prec, mode);
         let t_bits = emit_pure_int_round(b, a, src_prec, FpRoundMode::Trunc);
@@ -943,10 +982,10 @@ fn emit_scalar_fp_to_int(
         let zero = b.ins().iconst(dst_ty, 0);
         let step_nz = b.ins().select(is_neg, neg_one, pos_one);
         let step = b.ins().select(moved, step_nz, zero);
-        b.ins().iadd(t, step)
+        (b.ins().iadd(t, step), None)
     };
 
-    if int_bits == 32 {
+    let out = if int_bits == 32 {
         if sext_32_to_64 {
             b.ins().sextend(types::I64, int_val)
         } else {
@@ -954,6 +993,18 @@ fn emit_scalar_fp_to_int(
         }
     } else {
         int_val
+    };
+    if let Some(r_bits) = synth_inexact_of {
+        let masked_a = if src_prec == FpPrecision::F32 {
+            b.ins().band_imm_s(a, 0xFFFF_FFFF)
+        } else {
+            a
+        };
+        let changed = b.ins().icmp(IntCC::NotEqual, r_bits, masked_a);
+        let zero_dep = emit_inexact_zero_dep(b, changed);
+        b.ins().bor(out, zero_dep)
+    } else {
+        out
     }
 }
 

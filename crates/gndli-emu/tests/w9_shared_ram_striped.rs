@@ -3,9 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use gndli_core::{Address, AddressSpaceId, Endianness, ShadowTagMode};
 use gndli_emu::{
@@ -243,13 +244,25 @@ fn striped_concurrent_smc_and_protect_invalidate_gate_cache() {
         .write_bytes(PAGE_BASE, &0x9090_9090u32.to_le_bytes())
         .expect("warm");
     let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(2));
+    let writes = Arc::new(AtomicU64::new(0));
     let r_w = region.clone();
     let s_w = Arc::clone(&stop);
+    let b_w = Arc::clone(&start);
+    let w_cnt = Arc::clone(&writes);
     let writer = thread::spawn(move || {
+        // Warm the writer's fast-write path before signaling readiness so we specifically test
+        // invalidation of a hot write gate once `fetch_bytes` marks the page as code.
+        let _warm = r_w.write_bytes(PAGE_BASE, &0x9090_9090u32.to_le_bytes());
+        let _ready = b_w.wait();
         let mut v: u32 = 1;
         while !s_w.load(Ordering::Relaxed) {
             let _res = r_w.write_bytes(PAGE_BASE, &v.to_le_bytes());
+            w_cnt.fetch_add(1, Ordering::Release);
             v = v.wrapping_add(1);
+            if (v & 0xff) == 0 {
+                thread::yield_now();
+            }
         }
     });
     let mut mmu = SoftMmu::new();
@@ -258,10 +271,21 @@ fn striped_concurrent_smc_and_protect_invalidate_gate_cache() {
     assert!(mmu.is_unpaged_shared_page(RAM, 0x8000_0000 >> 12));
     assert!(!mmu.is_unpaged_shared_page(RAM, 0x1000 >> 12));
     mmu.set_mark_shared_code_on_fetch(true);
-    let mut saw_smc = false;
-    for _ in 0..2_000 {
-        let epoch_before = region.smc_epoch();
-        let mut insn = [0u8; 4];
+    let _ready = start.wait();
+
+    // Capture the baseline epoch before the initial fetch marks `PAGE_BASE` as code, then wait
+    // with brief sleep backoff so busy 2-vCPU CI runners always schedule the writer after marking.
+    let epoch_before = region.smc_epoch();
+    let mut insn = [0u8; 4];
+    let n0 = mmu
+        .fetch_bytes(Address::new(RAM, 0x8000_0000 + PAGE_BASE), &mut insn, true)
+        .expect("initial fetch");
+    assert_eq!(n0, 4);
+    let writes_after_mark = writes.load(Ordering::Acquire);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_smc = region.smc_epoch() != epoch_before || mmu.has_shared_ram_smc_since();
+    let mut spins = 0u32;
+    while !saw_smc && Instant::now() < deadline {
         let n = mmu
             .fetch_bytes(Address::new(RAM, 0x8000_0000 + PAGE_BASE), &mut insn, true)
             .expect("fetch");
@@ -270,11 +294,20 @@ fn striped_concurrent_smc_and_protect_invalidate_gate_cache() {
             saw_smc = true;
             break;
         }
-        thread::yield_now();
+        spins = spins.saturating_add(1);
+        if spins <= 64 {
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
+    let final_writes = writes.load(Ordering::Acquire);
     stop.store(true, Ordering::Relaxed);
     writer.join().expect("writer join");
-    assert!(saw_smc, "expected concurrent writer to bump smc_epoch");
+    assert!(
+        saw_smc,
+        "expected concurrent writer to bump smc_epoch (writes_after_mark={writes_after_mark}, final_writes={final_writes})"
+    );
 
     // Strip WRITE permission and confirm warm gate immediately rejects writes.
     region
