@@ -16,10 +16,12 @@ use gndli_sleigh::{
     RegisterDef, RegisterMap, SleighError, SpaceDef, UserOpId,
 };
 use gndli_system::{
-    A64_KEY_CNTFRQ_EL0, Aarch64SysDecoder, Aarch64VaTranslator, Aarch64Vmsa, AccessPerms, BusError,
-    BusTxn, Chip, ChipConfig, ChipId, ChipTranslator, FirewallAction, FirewallPolicy, FirewallRule,
-    LAZY_MMIO_OVERLAY_THRESHOLD, Machine, Peripheral, SecurityState, SharedFabricFirewall,
-    SimpleFbConfig, SysError, encode_a64_sysreg_key, read_simplefb_rgba,
+    A64_KEY_CNTFRQ_EL0, Aarch64GuardedExt, Aarch64SysDecoder, Aarch64VaTranslator, Aarch64Vmsa,
+    AccessPerms, Armv7SysDecoder, BusError, BusTxn, Chip, ChipConfig, ChipId, ChipTranslator,
+    FirewallAction, FirewallPolicy, FirewallRule, GuardedLevel, LAZY_MMIO_OVERLAY_THRESHOLD,
+    Machine, Peripheral, SecurityState, SharedFabricFirewall, SimpleFbConfig, SimpleFbFormat,
+    SimpleFbLimits, SysError, SysExit, encode_a64_sysreg_key, read_simplefb_rgba,
+    read_simplefb_rgba_with_limits,
 };
 
 const RAM: AddressSpaceId = AddressSpaceId(0);
@@ -498,7 +500,16 @@ fn lazy_mmio_overlay_and_shared_ram_overlap_and_simplefb() {
     let mut probe = [0u8; 4];
     assert!(chip.read_ram(unmapped_va, &mut probe).is_err());
 
-    // SimpleFb capture succeeds on SharedRamRegion-backed chips.
+    // Unmapping a 2 GiB lazy MMIO aperture must stay O(present_pages), not O(size / 4 KiB).
+    let t_unmap = Instant::now();
+    assert!(chip.unmap_peripheral(mmio_base).unwrap().is_some());
+    assert!(
+        t_unmap.elapsed().as_millis() < 200,
+        "lazy MMIO unmap took {:?}",
+        t_unmap.elapsed()
+    );
+
+    // SimpleFb capture succeeds on SharedRamRegion-backed chips, including UHD_4K limits.
     dram.write_bytes_raw(0x2000, &[0x11, 0x22, 0x33, 0x00])
         .unwrap();
     let mut machine = Machine::new();
@@ -512,4 +523,247 @@ fn lazy_mmio_overlay_and_shared_ram_overlap_and_simplefb() {
     )
     .unwrap();
     assert_eq!(rgba, vec![0x33, 0x22, 0x11, 0xff]);
+    let tall_cfg = SimpleFbConfig::new(dram_base, 1, 2622);
+    assert!(read_simplefb_rgba(&machine, ChipId(0), &tall_cfg, &mut rgba).is_err());
+    read_simplefb_rgba_with_limits(
+        &machine,
+        ChipId(0),
+        &tall_cfg,
+        SimpleFbFormat::Xrgb8888,
+        SimpleFbLimits::UHD_4K,
+        &mut rgba,
+    )
+    .unwrap();
+    assert_eq!(rgba.len(), 2622 * 4);
+}
+
+#[test]
+fn guarded_ext_custom_opcodes_sp_swap_and_host_trap() {
+    const CUSTOM_ENTER: u32 = 0x0020_1420;
+    const CUSTOM_EXIT: u32 = 0x0020_1400;
+
+    // Unknown words fail decode on this decoder so Chip's AArch64 decode-error path fires.
+    struct StrictMiniA64 {
+        isa: IsaInfo,
+    }
+    impl Decoder for StrictMiniA64 {
+        fn isa_info(&self) -> &IsaInfo {
+            &self.isa
+        }
+        fn spec_digest(&self) -> [u8; 32] {
+            [0x88; 32]
+        }
+        fn decode(
+            &self,
+            addr: Address,
+            bytes: &[u8],
+            ctx: ContextState,
+        ) -> Result<DecodedInst, SleighError> {
+            let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if word == 0xd503_201f {
+                return Ok(DecodedInst {
+                    addr,
+                    len: 4,
+                    mnemonic: "nop".into(),
+                    operands_text: String::new(),
+                    ops: Vec::new(),
+                    delay_slot_bytes: 0,
+                    next_context: ctx,
+                    context_commits: Vec::new(),
+                });
+            }
+            Err(SleighError::Decode {
+                addr,
+                detail: format!("unallocated {word:#010x}"),
+            })
+        }
+    }
+
+    let dec: Arc<dyn Decoder> = Arc::new(StrictMiniA64 {
+        isa: minimal_a64_isa(),
+    });
+    let mut chip = Chip::new(ChipConfig::new(ChipId(0), "ap0"), dec).unwrap();
+    chip.map_ram(0x1000, 0x2000, PagePerm::RWX | PagePerm::INIT)
+        .unwrap();
+
+    // Native GL2 entry + exit with SP swap.
+    let mut ext = Aarch64GuardedExt::new();
+    ext.set_enabled(true).unwrap();
+    ext.vbar_gl2 = 0x2000;
+    ext.sp_gl2 = 0x2800;
+    ext.set_opcodes(CUSTOM_ENTER, 0xffff_ffe0, CUSTOM_EXIT, u32::MAX);
+    chip.set_guarded_ext(Some(ext));
+
+    let mut caller = Vec::new();
+    caller.extend_from_slice(&CUSTOM_ENTER.to_le_bytes());
+    caller.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+    chip.load_phys(0x1000, &caller).unwrap();
+    let mut gl2_code = Vec::new();
+    gl2_code.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+    gl2_code.extend_from_slice(&CUSTOM_EXIT.to_le_bytes());
+    chip.load_phys(0x2000, &gl2_code).unwrap();
+
+    chip.emu_mut().set_reg("sp", 0x1800).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1000));
+    let _e1 = chip.run_instructions(1).unwrap();
+    assert_eq!(chip.active_guarded_level(), GuardedLevel::Gl2);
+    assert_eq!(chip.emu().get_reg("sp").unwrap(), 0x2800);
+    assert_eq!(chip.emu().pc().offset, 0x2004);
+
+    let _e2 = chip.run_instructions(1).unwrap();
+    assert_eq!(chip.active_guarded_level(), GuardedLevel::None);
+    assert_eq!(chip.emu().get_reg("sp").unwrap(), 0x1800);
+    assert_eq!(chip.emu().pc().offset, 0x1008);
+
+    // Host-trap mode returns SysExit::HostTrap("a64_genter") without advancing PC.
+    chip.guarded_ext_mut().unwrap().set_trap_enter_to_host(true);
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1000));
+    let exit = chip.run_instructions(4).unwrap();
+    assert!(matches!(
+        exit,
+        SysExit::HostTrap {
+            chip: Some(ChipId(0)),
+            ref reason,
+        } if reason == "a64_genter"
+    ));
+    assert_eq!(chip.emu().pc().offset, 0x1000);
+}
+
+#[test]
+fn armv7_sys_decoder_handles_banked_spsr_hyp() {
+    struct FailArmDecoder {
+        isa: IsaInfo,
+    }
+    impl Decoder for FailArmDecoder {
+        fn isa_info(&self) -> &IsaInfo {
+            &self.isa
+        }
+        fn spec_digest(&self) -> [u8; 32] {
+            [0x99; 32]
+        }
+        fn decode(
+            &self,
+            addr: Address,
+            _bytes: &[u8],
+            _ctx: ContextState,
+        ) -> Result<DecodedInst, SleighError> {
+            Err(SleighError::Decode {
+                addr,
+                detail: "unmodeled".into(),
+            })
+        }
+    }
+
+    let regs = RegisterMap::new(
+        REG,
+        vec![
+            RegisterDef {
+                name: "r0".into(),
+                offset: 0,
+                size: 4,
+            },
+            RegisterDef {
+                name: "r1".into(),
+                offset: 4,
+                size: 4,
+            },
+            RegisterDef {
+                name: "sp".into(),
+                offset: 52,
+                size: 4,
+            },
+            RegisterDef {
+                name: "pc".into(),
+                offset: 60,
+                size: 4,
+            },
+            RegisterDef {
+                name: "cpsr".into(),
+                offset: 64,
+                size: 4,
+            },
+            RegisterDef {
+                name: "NG".into(),
+                offset: 68,
+                size: 1,
+            },
+            RegisterDef {
+                name: "ZR".into(),
+                offset: 69,
+                size: 1,
+            },
+            RegisterDef {
+                name: "CY".into(),
+                offset: 70,
+                size: 1,
+            },
+            RegisterDef {
+                name: "OV".into(),
+                offset: 71,
+                size: 1,
+            },
+        ],
+    );
+    let isa = IsaInfo {
+        language_id: "test:arm32-banked".into(),
+        arch: ArchId::Arm,
+        endian: Endianness::Little,
+        addr_bits: 32,
+        spaces: vec![
+            SpaceDef {
+                id: RAM,
+                name: "ram".into(),
+                kind: AddressSpaceKind::Ram,
+                addr_bytes: 4,
+                wordsize: 1,
+                big_endian: false,
+                is_default: true,
+            },
+            SpaceDef {
+                id: CONST,
+                name: "const".into(),
+                kind: AddressSpaceKind::Constant,
+                addr_bytes: 4,
+                wordsize: 1,
+                big_endian: false,
+                is_default: false,
+            },
+            SpaceDef {
+                id: REG,
+                name: "register".into(),
+                kind: AddressSpaceKind::Register,
+                addr_bytes: 4,
+                wordsize: 1,
+                big_endian: false,
+                is_default: false,
+            },
+        ],
+        default_space: RAM,
+        const_space: CONST,
+        register_space: REG,
+        unique_space: REG,
+        registers: regs,
+        context_fields: Vec::new(),
+        user_ops: Vec::new(),
+        program_counter: Some("pc".into()),
+        stack_pointer: Some("sp".into()),
+        default_context: ContextState::default(),
+        noflow_mask: ContextState::default(),
+        max_inst_len: 4,
+        unique_base: 0,
+        unique_mask: 0,
+    };
+    let dec = Armv7SysDecoder::wrap(Arc::new(FailArmDecoder { isa }));
+    let mut chip = Chip::new(ChipConfig::new(ChipId(0), "hyp"), dec).unwrap();
+    chip.map_ram(0x1000, 0x1000, PagePerm::RWX | PagePerm::INIT)
+        .unwrap();
+    // msr SPSR_hyp, r1 (0xe16e_f301); mrs r0, SPSR_hyp (0xe14e_0300)
+    let mut code = Vec::new();
+    code.extend_from_slice(&0xe16e_f301u32.to_le_bytes());
+    code.extend_from_slice(&0xe14e_0300u32.to_le_bytes());
+    chip.load_phys(0x1000, &code).unwrap();
+    chip.emu_mut().set_reg("r1", 0x6000_01da).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1000));
+    let _exit = chip.run_instructions(2).unwrap();
+    assert_eq!(chip.emu().get_reg("r0").unwrap(), 0x6000_01da);
 }

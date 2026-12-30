@@ -7,8 +7,8 @@ use gndli_core::{AddrRange, Address, AddressSpaceId, ProgramView};
 
 use super::shared_route::{SharedMapOp, make_watch_op};
 use super::{
-    L1_MASK, L1_SHIFT, L1Chunk, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PageData, PagePerm, SoftMmu,
-    alloc_zero_page, cow_make_mut_page,
+    L1_ENTRIES, L1_MASK, L1_SHIFT, L1Chunk, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PageData, PagePerm,
+    SoftMmu, alloc_zero_page, cow_make_mut_page,
 };
 use crate::error::{MemAccessFault, MemFaultKind};
 
@@ -871,38 +871,92 @@ impl SoftMmu {
     ) where
         F: FnMut(&mut PageData, usize, usize),
     {
+        if start >= end {
+            return;
+        }
+        if !create {
+            let first_pfn = start >> PAGE_SHIFT;
+            let last_pfn = (end - 1) >> PAGE_SHIFT;
+            if last_pfn - first_pfn + 1 > (L1_ENTRIES as u64) {
+                let first_l1 = first_pfn >> L1_SHIFT;
+                let last_l1 = last_pfn >> L1_SHIFT;
+                let mut present_pfns = Vec::new();
+                if let Some(sm) = self.spaces.get(&space) {
+                    for (&l1, chunk) in &sm.chunks {
+                        if l1 < first_l1 || l1 > last_l1 || chunk.present == 0 {
+                            continue;
+                        }
+                        let base = l1 << L1_SHIFT;
+                        for (l2, slot) in chunk.pages.iter().enumerate() {
+                            if slot.is_none() {
+                                continue;
+                            }
+                            let pfn = base | (l2 as u64);
+                            if pfn >= first_pfn && pfn <= last_pfn {
+                                present_pfns.push(pfn);
+                            }
+                        }
+                    }
+                }
+                present_pfns.sort_unstable();
+                for pfn in present_pfns {
+                    let page_lo = pfn << PAGE_SHIFT;
+                    let page_hi = page_lo.saturating_add(PAGE_SIZE as u64);
+                    let lo = start.max(page_lo);
+                    let hi = end.min(page_hi);
+                    let off = (lo - page_lo) as usize;
+                    let count = (hi - lo) as usize;
+                    self.mutate_page_span_and_prune(space, pfn, false, off, count, &mut f);
+                }
+                return;
+            }
+        }
         let mut cursor = start;
         while cursor < end {
             let pfn = cursor >> PAGE_SHIFT;
             let off = (cursor & PAGE_MASK) as usize;
             let count = ((end - cursor) as usize).min(PAGE_SIZE - off);
-            let mut drop_empty = false;
-            self.mutate_page(space, pfn, create, |page, and, or| {
-                f(page, off, count);
-                let (new_and, new_or) = page.perm_summary();
-                *and = new_and;
-                *or = new_or;
-                if new_or == 0 {
-                    drop_empty = true;
-                }
-            });
-            if drop_empty {
-                let l1 = pfn >> L1_SHIFT;
-                let l2 = (pfn & L1_MASK) as usize;
-                if let Some(sm) = self.spaces.get_mut(&space) {
-                    let remove_chunk = if let Some(chunk_arc) = sm.chunks.get_mut(&l1) {
-                        let chunk = Arc::make_mut(chunk_arc);
-                        chunk.set_page(l2, None, 0, 0);
-                        chunk.present == 0
-                    } else {
-                        false
-                    };
-                    if remove_chunk {
-                        let _removed = sm.chunks.remove(&l1);
-                    }
+            self.mutate_page_span_and_prune(space, pfn, create, off, count, &mut f);
+            cursor += count as u64;
+        }
+    }
+
+    fn mutate_page_span_and_prune<F>(
+        &mut self,
+        space: AddressSpaceId,
+        pfn: u64,
+        create: bool,
+        off: usize,
+        count: usize,
+        f: &mut F,
+    ) where
+        F: FnMut(&mut PageData, usize, usize),
+    {
+        let mut drop_empty = false;
+        self.mutate_page(space, pfn, create, |page, and, or| {
+            f(page, off, count);
+            let (new_and, new_or) = page.perm_summary();
+            *and = new_and;
+            *or = new_or;
+            if new_or == 0 {
+                drop_empty = true;
+            }
+        });
+        if drop_empty {
+            let l1 = pfn >> L1_SHIFT;
+            let l2 = (pfn & L1_MASK) as usize;
+            if let Some(sm) = self.spaces.get_mut(&space) {
+                let remove_chunk = if let Some(chunk_arc) = sm.chunks.get_mut(&l1) {
+                    let chunk = Arc::make_mut(chunk_arc);
+                    chunk.set_page(l2, None, 0, 0);
+                    chunk.present == 0
+                } else {
+                    false
+                };
+                if remove_chunk {
+                    let _removed = sm.chunks.remove(&l1);
                 }
             }
-            cursor += count as u64;
         }
     }
 }

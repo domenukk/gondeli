@@ -23,9 +23,20 @@ pub const A64_INSN_GENTER: u32 = 0x0020_1fe0;
 /// Unallocated AArch64 opcode encoding for guarded-mode exit (`gexit`).
 pub const A64_INSN_GEXIT: u32 = 0x0020_1fe1;
 
+/// Outcome of checking an AArch64 unallocated opcode against [`crate::Aarch64GuardedExt`].
+pub(crate) enum GuardedInsnOutcome {
+    /// Not a guarded-mode instruction (or disallowed at current EL); continue normal sync dispatch.
+    NotHandled,
+    /// Handled in-guest (`GL1`/`GL2` entry or exit completed).
+    Handled,
+    /// Configured to trap guarded-mode entry to the host monitor.
+    HostTrap(crate::error::SysExit),
+}
+
 struct GuardedEntryTarget {
     level: GuardedLevel,
     entry_pc: u64,
+    banked_sp: u64,
 }
 
 /// Cached `(offset, size)` for a single frequently polled architectural register.
@@ -268,7 +279,12 @@ impl Chip {
         if self.emu.isa_info().arch != ArchId::Aarch64 {
             return false;
         }
-        if ec == 0x00 && self.try_handle_a64_guarded_insn(elr) {
+        if ec == 0x00
+            && matches!(
+                self.try_handle_a64_guarded_insn(elr),
+                GuardedInsnOutcome::Handled
+            )
+        {
             return true;
         }
         if !self.auto_sync_paging {
@@ -288,17 +304,29 @@ impl Chip {
         self.try_deliver_a64_sync_to(from_el, target_el, ec, iss, elr, far)
     }
 
-    fn try_handle_a64_guarded_insn(&mut self, pc: u64) -> bool {
-        let enabled = self
-            .guarded_ext
-            .as_ref()
-            .is_some_and(crate::Aarch64GuardedExt::is_enabled);
-        if !enabled {
-            return false;
+    pub(crate) fn try_handle_a64_decode_error(&mut self, pc: u64) -> GuardedInsnOutcome {
+        match self.try_handle_a64_guarded_insn(pc) {
+            GuardedInsnOutcome::NotHandled => {
+                if self.try_deliver_a64_sync(0x00, 0, pc, None) {
+                    GuardedInsnOutcome::Handled
+                } else {
+                    GuardedInsnOutcome::NotHandled
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn try_handle_a64_guarded_insn(&mut self, pc: u64) -> GuardedInsnOutcome {
+        let Some(ext) = self.guarded_ext.as_ref() else {
+            return GuardedInsnOutcome::NotHandled;
+        };
+        if !ext.is_enabled() {
+            return GuardedInsnOutcome::NotHandled;
         }
         let priv_lvl = self.priv_level();
         if priv_lvl == 0 {
-            return false;
+            return GuardedInsnOutcome::NotHandled;
         }
         let space = self.default_space();
         let mut raw = [0u8; 4];
@@ -308,50 +336,80 @@ impl Chip {
             .read_bytes(Address::new(space, pc), &mut raw)
             .is_err()
         {
-            return false;
+            return GuardedInsnOutcome::NotHandled;
         }
-        match u32::from_le_bytes(raw) {
-            A64_INSN_GENTER => {
-                let from_el = match priv_lvl {
-                    1 => ExceptionLevel::El1,
-                    2 => ExceptionLevel::El2,
-                    _ => ExceptionLevel::El3,
-                };
-                let spsr = self.pack_a64_spsr(from_el);
-                let return_pc = pc.wrapping_add(4);
-                let Some(ext) = self.guarded_ext.as_mut() else {
-                    return false;
-                };
-                let entry = if from_el == ExceptionLevel::El2 || ext.vbar_gl2 != 0 {
-                    GuardedEntryTarget {
-                        level: GuardedLevel::Gl2,
-                        entry_pc: ext.vbar_gl2,
-                    }
-                } else {
-                    GuardedEntryTarget {
-                        level: GuardedLevel::Gl1,
-                        entry_pc: ext.vbar_gl1,
-                    }
-                };
-                if entry.entry_pc == 0 || ext.enter_guarded(entry.level, return_pc, spsr).is_err() {
-                    return false;
+        let word = u32::from_le_bytes(raw);
+        let (is_enter, is_exit, trap_host) = match self.guarded_ext.as_ref() {
+            Some(ext) => (
+                ext.matches_enter_insn(word),
+                ext.matches_exit_insn(word),
+                ext.trap_enter_to_host(),
+            ),
+            None => return GuardedInsnOutcome::NotHandled,
+        };
+        if is_enter {
+            if trap_host {
+                return GuardedInsnOutcome::HostTrap(crate::error::SysExit::HostTrap {
+                    chip: Some(self.id),
+                    reason: "a64_genter".to_string(),
+                });
+            }
+            let from_el = match priv_lvl {
+                1 => ExceptionLevel::El1,
+                2 => ExceptionLevel::El2,
+                _ => ExceptionLevel::El3,
+            };
+            let spsr = self.pack_a64_spsr(from_el);
+            let caller_sp = self.read_reg_u64_opt("sp");
+            let return_pc = pc.wrapping_add(4);
+            let Some(ext) = self.guarded_ext.as_mut() else {
+                return GuardedInsnOutcome::NotHandled;
+            };
+            let entry = if from_el == ExceptionLevel::El2 || ext.vbar_gl2 != 0 {
+                GuardedEntryTarget {
+                    level: GuardedLevel::Gl2,
+                    entry_pc: ext.vbar_gl2,
+                    banked_sp: ext.sp_gl2,
                 }
-                self.emu.set_pc(Address::new(space, entry.entry_pc));
-                true
+            } else {
+                GuardedEntryTarget {
+                    level: GuardedLevel::Gl1,
+                    entry_pc: ext.vbar_gl1,
+                    banked_sp: ext.sp_gl1,
+                }
+            };
+            if entry.entry_pc == 0 || ext.enter_guarded(entry.level, return_pc, spsr).is_err() {
+                return GuardedInsnOutcome::NotHandled;
             }
-            A64_INSN_GEXIT => {
-                let Some(ext) = self.guarded_ext.as_mut() else {
-                    return false;
-                };
-                let Ok(frame) = ext.exit_guarded(GuardedLevel::None) else {
-                    return false;
-                };
-                self.unpack_a64_pstate(frame.spsr);
-                self.emu.set_pc(Address::new(space, frame.pc));
-                true
+            ext.set_saved_caller_sp(caller_sp);
+            if entry.banked_sp != 0 {
+                self.set_a64_reg_opt("sp", entry.banked_sp);
             }
-            _ => false,
+            self.emu.set_pc(Address::new(space, entry.entry_pc));
+            return GuardedInsnOutcome::Handled;
         }
+        if is_exit {
+            let Some(ext) = self.guarded_ext.as_mut() else {
+                return GuardedInsnOutcome::NotHandled;
+            };
+            let Ok(frame) = ext.exit_guarded(GuardedLevel::None) else {
+                return GuardedInsnOutcome::NotHandled;
+            };
+            let saved_sp = ext.saved_caller_sp();
+            let had_banked_sp = match frame.previous_level {
+                GuardedLevel::Gl2 => ext.sp_gl2 != 0,
+                GuardedLevel::Gl1 => ext.sp_gl1 != 0,
+                GuardedLevel::Gl0 => ext.sp_gl0 != 0,
+                GuardedLevel::None => false,
+            };
+            self.unpack_a64_pstate(frame.spsr);
+            if had_banked_sp {
+                self.set_a64_reg_opt("sp", saved_sp);
+            }
+            self.emu.set_pc(Address::new(space, frame.pc));
+            return GuardedInsnOutcome::Handled;
+        }
+        GuardedInsnOutcome::NotHandled
     }
 
     pub(crate) fn try_deliver_a64_sync_to(

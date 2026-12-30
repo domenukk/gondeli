@@ -50,8 +50,8 @@ pub use serial_buses::{
     SpmiRegDevice,
 };
 pub use simplefb::{
-    MAX_SIMPLEFB_BYTES, MAX_SIMPLEFB_DIM, SimpleFbConfig, SimpleFbFormat, read_simplefb_rgba,
-    read_simplefb_rgba_with_format,
+    MAX_SIMPLEFB_BYTES, MAX_SIMPLEFB_DIM, SimpleFbConfig, SimpleFbFormat, SimpleFbLimits,
+    read_simplefb_rgba, read_simplefb_rgba_with_format, read_simplefb_rgba_with_limits,
 };
 pub use soc::{
     CLK_REG_DIV_BASE, CLK_REG_ENABLE_HI, CLK_REG_ENABLE_LO, ClockGate, IrqRoute, IrqRouter,

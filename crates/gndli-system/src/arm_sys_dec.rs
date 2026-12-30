@@ -31,11 +31,15 @@ pub(crate) const ARM_SYS_KIND_RFE: u64 = 4;
 pub(crate) const ARM_SYS_KIND_SRS: u64 = 5;
 /// `CPS #mode` / `CPSIE`/`CPSID iflags, #mode` (when mode-change `M` bit is set).
 pub(crate) const ARM_SYS_KIND_CPS: u64 = 6;
-/// `MRS` / `MSR` banked register (`mrs Rd, sp_usr`, `msr lr_svc, Rn`, etc.) — reserved.
+/// `LDM`/`STM` user-mode registers / exception return (`^` bit 22 = 1).
 pub(crate) const ARM_SYS_KIND_LDM_USER: u64 = 7;
+/// ARMv7 Virtualization Extension `MRS Rd, <banked_reg>` (`SPSR_hyp`, `ELR_hyp`, `SP_*`, `LR_*`).
+pub(crate) const ARM_SYS_KIND_MRS_BANKED: u64 = 8;
+/// ARMv7 Virtualization Extension `MSR <banked_reg>, Rn`.
+pub(crate) const ARM_SYS_KIND_MSR_BANKED: u64 = 9;
 
 /// Thin [`Decoder`] adapter intercepting ARMv7-A/Thumb-2 system state instructions.
-pub(crate) struct Armv7SysDecoder {
+pub struct Armv7SysDecoder {
     inner: Arc<dyn Decoder>,
     isa: IsaInfo,
     digest: [u8; 32],
@@ -52,7 +56,7 @@ impl Armv7SysDecoder {
     /// Wrap `inner` when its architecture is little-endian ARM32 or Thumb (matching ARMv7 LE /
     /// BE-8 little-endian instruction fetch); otherwise return `inner` unchanged.
     #[must_use]
-    pub(crate) fn wrap(inner: Arc<dyn Decoder>) -> Arc<dyn Decoder> {
+    pub fn wrap(inner: Arc<dyn Decoder>) -> Arc<dyn Decoder> {
         let base_isa = inner.isa_info();
         if !matches!(base_isa.arch, ArchId::Arm | ArchId::Thumb)
             || base_isa.endian != Endianness::Little
@@ -76,7 +80,7 @@ impl Armv7SysDecoder {
         let zr_vn = isa.registers.varnode_by_name("ZR");
         let shift_carry_vn = isa.registers.varnode_by_name("shift_carry");
         let mut h = blake3::Hasher::new();
-        h.update(b"gndli-armv7-sys-dec-v2\0");
+        h.update(b"gndli-armv7-sys-dec-v3\0");
         h.update(&inner.spec_digest());
         let digest = *h.finalize().as_bytes();
         Arc::new(Self {
@@ -194,19 +198,44 @@ impl Decoder for Armv7SysDecoder {
         let mut d = match self.inner.decode(addr, bytes, ctx) {
             Ok(inst) => inst,
             Err(err) => {
-                if bytes.len() >= 4 && is_arm_nop_hint(bytes, thumb) {
-                    let next_context =
-                        ctx.apply_noflow_clear(self.isa.noflow_mask, self.isa.default_context);
-                    return Ok(DecodedInst {
-                        addr,
-                        len: 4,
-                        mnemonic: "nop".into(),
-                        operands_text: String::new(),
-                        ops: Vec::new(),
-                        delay_slot_bytes: 0,
-                        next_context,
-                        context_commits: Vec::new(),
-                    });
+                if bytes.len() >= 4 {
+                    if !thumb {
+                        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        if let Some(kind) = classify_arm32_banked_mrs_msr(word) {
+                            let next_context = ctx
+                                .apply_noflow_clear(self.isa.noflow_mask, self.isa.default_context);
+                            let mut synth = DecodedInst {
+                                addr,
+                                len: 4,
+                                mnemonic: if kind == ARM_SYS_KIND_MRS_BANKED {
+                                    "mrs_banked".into()
+                                } else {
+                                    "msr_banked".into()
+                                },
+                                operands_text: String::new(),
+                                ops: Vec::new(),
+                                delay_slot_bytes: 0,
+                                next_context,
+                                context_commits: Vec::new(),
+                            };
+                            self.rewrite_with_callother(&mut synth, kind, word, false);
+                            return Ok(synth);
+                        }
+                    }
+                    if is_arm_nop_hint(bytes, thumb) {
+                        let next_context =
+                            ctx.apply_noflow_clear(self.isa.noflow_mask, self.isa.default_context);
+                        return Ok(DecodedInst {
+                            addr,
+                            len: 4,
+                            mnemonic: "nop".into(),
+                            operands_text: String::new(),
+                            ops: Vec::new(),
+                            delay_slot_bytes: 0,
+                            next_context,
+                            context_commits: Vec::new(),
+                        });
+                    }
                 }
                 return Err(err);
             }
@@ -342,6 +371,22 @@ pub(crate) const fn classify_arm32(word: u32) -> Option<u64> {
     // LDM/STM (user registers / exception return `^` bit 22 = 1).
     if (word & 0x0e40_0000) == 0x0840_0000 {
         return Some(ARM_SYS_KIND_LDM_USER);
+    }
+    classify_arm32_banked_mrs_msr(word)
+}
+
+/// Classify ARMv7-A Virtualization Extension banked-register `MRS`/`MSR` (A1 encodings).
+pub(crate) const fn classify_arm32_banked_mrs_msr(word: u32) -> Option<u64> {
+    if (word >> 28) == 0xf {
+        return None;
+    }
+    // MRS (Banked register) A1: cond 00010 R 00 M1[3:0] Rd[3:0] 001 M 0000_0000.
+    if (word & 0x0fb0_0eff) == 0x0100_0200 {
+        return Some(ARM_SYS_KIND_MRS_BANKED);
+    }
+    // MSR (Banked register) A1: cond 00010 R 10 M1[3:0] 1111 001 M 0000 Rn[3:0].
+    if (word & 0x0fb0_fef0) == 0x0120_f200 {
+        return Some(ARM_SYS_KIND_MSR_BANKED);
     }
     None
 }

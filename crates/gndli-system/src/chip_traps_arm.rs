@@ -8,7 +8,8 @@ use gndli_emu::{MemAccessFault, MemFaultKind};
 
 use crate::arm_sys_dec::{
     ARM_SYS_KIND_CPS, ARM_SYS_KIND_EXC_RET, ARM_SYS_KIND_LDM_USER, ARM_SYS_KIND_MRS,
-    ARM_SYS_KIND_MSR, ARM_SYS_KIND_RFE, ARM_SYS_KIND_SRS,
+    ARM_SYS_KIND_MRS_BANKED, ARM_SYS_KIND_MSR, ARM_SYS_KIND_MSR_BANKED, ARM_SYS_KIND_RFE,
+    ARM_SYS_KIND_SRS,
 };
 use crate::boards::arm_virt_map;
 use crate::chip::Chip;
@@ -658,6 +659,17 @@ impl Chip {
                     if (allowed & 0xf800_0000) != 0 {
                         self.unpack_arm_nzcvq(next);
                     }
+                }
+            }
+            ARM_SYS_KIND_MRS_BANKED | ARM_SYS_KIND_MSR_BANKED => {
+                if priv_lvl == 0 {
+                    return Some(SysExit::TrustViolation {
+                        chip: self.id,
+                        addr: self.emu.pc().offset,
+                        initiator: crate::trust::InitiatorId::Cpu(self.id),
+                        security: self.security,
+                        reason: "ARM banked `MRS`/`MSR` denied in USR mode".to_string(),
+                    });
                 }
             }
             ARM_SYS_KIND_EXC_RET => {

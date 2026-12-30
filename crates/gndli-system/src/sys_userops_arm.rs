@@ -925,6 +925,83 @@ fn try_handle_arm_mrs_msr_inline(
             }
             Some(ArmSysOpAction::Outcome(UserOpOutcome::Continue(None)))
         }
+        crate::arm_sys_dec::ARM_SYS_KIND_MRS_BANKED => {
+            if priv_level == 0 {
+                return None;
+            }
+            if !arm_cond_passes(ctx, word >> 28) {
+                return Some(ArmSysOpAction::Outcome(UserOpOutcome::Continue(None)));
+            }
+            let key = arm_banked_reg_key(word);
+            let rd = ((word >> 12) & 0xf) as usize;
+            let val = load_extra_sysreg(extra_sysregs, key, 0);
+            if let Some(name) = ARM_GPR_NAMES.get(rd) {
+                write_opt_reg(ctx, name, val & 0xffff_ffff);
+            }
+            Some(ArmSysOpAction::Outcome(UserOpOutcome::Continue(None)))
+        }
+        crate::arm_sys_dec::ARM_SYS_KIND_MSR_BANKED => {
+            if priv_level == 0 {
+                return None;
+            }
+            if !arm_cond_passes(ctx, word >> 28) {
+                return Some(ArmSysOpAction::Outcome(UserOpOutcome::Continue(None)));
+            }
+            let key = arm_banked_reg_key(word);
+            let rn = (word & 0xf) as usize;
+            let val = ARM_GPR_NAMES
+                .get(rn)
+                .map_or(0, |n| read_opt_reg(ctx, n) & 0xffff_ffff);
+            store_extra_sysreg(extra_sysregs, key, val);
+            Some(ArmSysOpAction::Outcome(UserOpOutcome::Continue(None)))
+        }
         _ => None,
+    }
+}
+
+/// Pack `(R, SYSm)` from an ARMv7-A banked `MRS`/`MSR` word into a deterministic `extra_sysregs` key.
+pub(crate) const fn arm_banked_reg_key(word: u32) -> u32 {
+    let read_spsr = (word >> 22) & 1;
+    let m_bit = (word >> 8) & 1;
+    let m1 = (word >> 16) & 0xf;
+    let sysm = (m_bit << 4) | m1;
+    // Map architectural banked SPSR encodings onto the shared `0xffff_a340 | mode` slots.
+    if read_spsr != 0 {
+        let mode = match sysm {
+            0b01110 => 0x11, // FIQ
+            0b10000 => 0x12, // IRQ
+            0b10010 => 0x13, // SVC
+            0b10100 => 0x17, // ABT
+            0b10110 => 0x1b, // UND
+            0b11100 => 0x16, // MON
+            0b11110 => 0x1a, // HYP
+            _ => return 0xffff_a3c0 | (sysm & 0x1f),
+        };
+        return 0xffff_a340 | mode;
+    }
+    0xffff_a3a0 | (sysm & 0x1f)
+}
+
+fn arm_cond_passes(ctx: &UserOpContext<'_>, cond: u32) -> bool {
+    let n = (read_opt_reg(ctx, "NG") & 1) != 0;
+    let z = (read_opt_reg(ctx, "ZR") & 1) != 0;
+    let c = (read_opt_reg(ctx, "CY") & 1) != 0;
+    let v = (read_opt_reg(ctx, "OV") & 1) != 0;
+    match cond & 0xf {
+        0x0 => z,
+        0x1 => !z,
+        0x2 => c,
+        0x3 => !c,
+        0x4 => n,
+        0x5 => !n,
+        0x6 => v,
+        0x7 => !v,
+        0x8 => c && !z,
+        0x9 => !c || z,
+        0xa => n == v,
+        0xb => n != v,
+        0xc => !z && (n == v),
+        0xd => z || (n != v),
+        _ => true,
     }
 }

@@ -38,7 +38,9 @@ impl Chip {
 
     /// Return the active [`GuardedLevel`] of the attached guarded extension, or
     /// [`GuardedLevel::None`] when detached or disabled.
-    pub(crate) fn active_guarded_level(&self) -> GuardedLevel {
+    /// Return the active [`GuardedLevel`] on this chip (`GuardedLevel::None` when disabled).
+    #[must_use]
+    pub fn active_guarded_level(&self) -> GuardedLevel {
         self.guarded_ext
             .as_ref()
             .map_or(GuardedLevel::None, Aarch64GuardedExt::active_guarded_level)

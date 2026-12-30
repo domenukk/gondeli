@@ -1165,10 +1165,21 @@ impl Chip {
                             reason: format!("memory fault ({kind})"),
                         });
                     }
-                    EmuExit::DecodeError { addr, .. }
-                        if is_a64 && self.try_deliver_a64_sync(0x00, 0, addr.offset, None) =>
-                    {
-                        irq_state_dirty = true;
+                    EmuExit::DecodeError { addr, msg } if is_a64 => {
+                        match self.try_handle_a64_decode_error(addr.offset) {
+                            crate::chip_traps_a64::GuardedInsnOutcome::Handled => {
+                                irq_state_dirty = true;
+                            }
+                            crate::chip_traps_a64::GuardedInsnOutcome::HostTrap(trap) => {
+                                return Ok(trap);
+                            }
+                            crate::chip_traps_a64::GuardedInsnOutcome::NotHandled => {
+                                return Ok(SysExit::EmuExit {
+                                    chip: self.id,
+                                    exit: EmuExit::DecodeError { addr, msg },
+                                });
+                            }
+                        }
                     }
                     other => {
                         return Ok(SysExit::EmuExit {

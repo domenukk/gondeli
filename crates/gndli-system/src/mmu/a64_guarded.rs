@@ -13,6 +13,21 @@ use serde::{Deserialize, Serialize};
 const MAX_RO_RANGES: usize = 4096;
 const MAX_SYSREG_ALLOWLIST: usize = 4096;
 
+const DEFAULT_ENTER_OPCODE: u32 = crate::chip_traps_a64::A64_INSN_GENTER;
+const DEFAULT_EXIT_OPCODE: u32 = crate::chip_traps_a64::A64_INSN_GEXIT;
+
+const fn default_enter_opcode() -> u32 {
+    DEFAULT_ENTER_OPCODE
+}
+
+const fn default_exit_opcode() -> u32 {
+    DEFAULT_EXIT_OPCODE
+}
+
+const fn default_opcode_mask() -> u32 {
+    u32::MAX
+}
+
 /// Active guarded execution level.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -103,6 +118,18 @@ pub struct Aarch64GuardedExt {
     ro_ranges: Vec<RoPhysRange>,
     el0_sysreg_allowlist: BTreeSet<u32>,
     sysreg_umask: u64,
+    #[serde(default = "default_enter_opcode")]
+    enter_opcode: u32,
+    #[serde(default = "default_opcode_mask")]
+    enter_mask: u32,
+    #[serde(default = "default_exit_opcode")]
+    exit_opcode: u32,
+    #[serde(default = "default_opcode_mask")]
+    exit_mask: u32,
+    #[serde(default)]
+    trap_enter_to_host: bool,
+    #[serde(default)]
+    saved_caller_sp: u64,
 }
 
 impl Default for Aarch64GuardedExt {
@@ -136,7 +163,62 @@ impl Aarch64GuardedExt {
             ro_ranges: Vec::new(),
             el0_sysreg_allowlist: BTreeSet::new(),
             sysreg_umask: u64::MAX,
+            enter_opcode: DEFAULT_ENTER_OPCODE,
+            enter_mask: u32::MAX,
+            exit_opcode: DEFAULT_EXIT_OPCODE,
+            exit_mask: u32::MAX,
+            trap_enter_to_host: false,
+            saved_caller_sp: 0,
         }
+    }
+
+    /// Configure the `(opcode, mask)` pair recognized for guarded-mode entry and exit instructions.
+    pub fn set_opcodes(
+        &mut self,
+        enter_opcode: u32,
+        enter_mask: u32,
+        exit_opcode: u32,
+        exit_mask: u32,
+    ) {
+        self.enter_opcode = enter_opcode & enter_mask;
+        self.enter_mask = enter_mask;
+        self.exit_opcode = exit_opcode & exit_mask;
+        self.exit_mask = exit_mask;
+    }
+
+    /// Return `true` if `word` matches the configured guarded-mode entry instruction.
+    #[must_use]
+    pub const fn matches_enter_insn(&self, word: u32) -> bool {
+        (word & self.enter_mask) == self.enter_opcode
+    }
+
+    /// Return `true` if `word` matches the configured guarded-mode exit instruction.
+    #[must_use]
+    pub const fn matches_exit_insn(&self, word: u32) -> bool {
+        (word & self.exit_mask) == self.exit_opcode
+    }
+
+    /// Configure whether guarded-mode entry traps to the host as `SysExit::HostTrap`
+    /// (for accelerated monitor dispatch) instead of branching to `vbar_gl2`/`vbar_gl1`.
+    pub fn set_trap_enter_to_host(&mut self, trap: bool) {
+        self.trap_enter_to_host = trap;
+    }
+
+    /// Return `true` when guarded-mode entry traps to the host.
+    #[must_use]
+    pub const fn trap_enter_to_host(&self) -> bool {
+        self.trap_enter_to_host
+    }
+
+    /// Save the unguarded caller stack pointer before swapping to `sp_gl1`/`sp_gl2`.
+    pub fn set_saved_caller_sp(&mut self, sp: u64) {
+        self.saved_caller_sp = sp;
+    }
+
+    /// Return the saved unguarded caller stack pointer.
+    #[must_use]
+    pub const fn saved_caller_sp(&self) -> u64 {
+        self.saved_caller_sp
     }
 
     /// Return `true` if the guarded extension is enabled.
