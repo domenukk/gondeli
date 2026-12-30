@@ -13,8 +13,8 @@ use gndli_emu::{
 use gndli_sleigh::{ExecutionFidelity, UserOpId};
 
 use crate::a64_sys_dec::{
-    A64_DAIF_WR_USEROP_NAME, A64_FP_CHECK_USEROP_NAME, A64_FP_CTL_WR_USEROP_NAME, A64SysHookAction,
-    try_handle_a64_sys_hook,
+    A64_DAIF_WR_USEROP_NAME, A64_FP_CHECK_USEROP_NAME, A64_FP_CTL_WR_USEROP_NAME,
+    A64_PRIV_CHECK_USEROP_NAME, A64SysHookAction, a64_priv_meta_violates, try_handle_a64_sys_hook,
 };
 use crate::chip::Chip;
 pub(crate) use crate::chip_mmio::{MmioBridgeInjector, MmioCaptureState, MmioDispatchMode};
@@ -110,6 +110,7 @@ pub(crate) enum PendingSysOp {
         next_addr: u64,
     },
     A64FpCheck,
+    A64PrivCheck,
     PrivViolation {
         addr: u64,
         violation: PrivViolation,
@@ -276,6 +277,24 @@ impl UserOpHandler for SysUserOpHandler {
             return Ok(out);
         }
         match name {
+            n if n == A64_PRIV_CHECK_USEROP_NAME => {
+                let raw_flags = self.priv_flags.load(Ordering::Relaxed);
+                if PrivGuard::insn_priv_active(raw_flags)
+                    && a64_priv_meta_violates(
+                        args.first().map_or(0, Value::as_u64),
+                        PrivGuard::from_flags(raw_flags),
+                        priv_lvl,
+                    )
+                {
+                    let mut slot = self
+                        .pending
+                        .lock()
+                        .map_err(|_| EmuExit::HostTrap("sysop mutex poisoned".to_string()))?;
+                    *slot = Some(PendingSysOp::A64PrivCheck);
+                    return Err(EmuExit::HostTrap(SYSOP_TRAP_SENTINEL.to_string()));
+                }
+                Ok(UserOpOutcome::Continue(None))
+            }
             n if n == A64_DAIF_WR_USEROP_NAME => {
                 if self.irq_unmask_trap.load(Ordering::Acquire) && self.daif_slot.size > 0 {
                     let mut buf = [0u8; 8];
@@ -999,6 +1018,7 @@ impl Chip {
                 }
                 None
             }
+            PendingSysOp::A64PrivCheck => self.check_priv_before_step(),
             PendingSysOp::PrivViolation { addr, violation } => Some(SysExit::TrustViolation {
                 chip: self.id,
                 addr,
@@ -1020,6 +1040,7 @@ impl Chip {
     pub fn sync_mmu_mode(&mut self) {
         let priv_lvl = self.priv_level();
         self.priv_level_atomic.store(priv_lvl, Ordering::Relaxed);
+        self.sync_priv_flags();
         let mode = mmu_mode_for(priv_lvl, self.security);
         self.emu.set_mmu_mode(mode);
         if let Some(ref tr) = self.translator {
@@ -1053,47 +1074,7 @@ impl Chip {
     /// Replace the attached [`PrivGuard`] configuration.
     pub fn set_priv_guard(&mut self, guard: PrivGuard) {
         self.priv_guard = guard;
-        self.priv_flags_atomic
-            .store(guard.to_flags(), Ordering::Relaxed);
-    }
-
-    pub(crate) fn needs_insn_priv_check(&self) -> bool {
-        if !self.priv_guard.enabled {
-            return false;
-        }
-        let lvl = self.priv_level();
-        // Cortex-M33 has only two privilege levels (0 = unprivileged Thread, 1 = privileged
-        // Thread/Handler) with no EL2/EL3; `enable_cortex_m` sets `priv_level_override = Some(1)`,
-        // so without this check privileged code would single-step every instruction and bypass
-        // both `emu.run()` and `jit.run()`.
-        if self.cortex_m_rt.is_some() && !self.priv_guard.strict_all_levels && lvl >= 1 {
-            return false;
-        }
-        lvl == 0
-            || (self.priv_guard.strict_all_levels && lvl < 3)
-            || ((self.el3.is_some() || self.priv_level_override.is_some()) && lvl < 3)
-    }
-
-    pub(crate) fn check_priv_before_step(&mut self) -> Option<SysExit> {
-        let pc = self.emu.pc();
-        let ctx = self.emu.context();
-        let decoded = match self.emu.decode_at(pc, ctx) {
-            Ok(d) => d,
-            Err(_exit) => return None,
-        };
-        match self
-            .priv_guard
-            .check_decoded(self.emu.isa_info(), self.priv_level(), &decoded)
-        {
-            Ok(()) => None,
-            Err(v) => Some(SysExit::TrustViolation {
-                chip: self.id,
-                addr: pc.offset,
-                initiator: InitiatorId::Cpu(self.id),
-                security: self.security,
-                reason: v.reason,
-            }),
-        }
+        self.sync_priv_flags();
     }
 
     /// Invalidate cached TLB entries covering the 4 KiB-aligned page `vpn` across all modes

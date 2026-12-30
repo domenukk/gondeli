@@ -18,6 +18,9 @@ use gndli_sleigh::{
     SleighError, UserOpId,
 };
 
+use crate::priv_guard::PrivGuard;
+use crate::priv_tables::is_explicit_a64_priv_reg;
+
 /// Synthetic userop emitted after an AArch64 instruction modifies `DAIF`.
 pub(crate) const A64_DAIF_WR_USEROP_NAME: &str = "__gndli_a64_daif_wr";
 
@@ -39,6 +42,13 @@ pub(crate) const A64_EL3_SYS_CHECK_USEROP_NAME: &str = "__gndli_a64_el3_sys_chec
 /// Synthetic userop appended to AArch64 paging/timer `MSR`s so `ISB` skips redundant host exits.
 pub(crate) const A64_SYNC_DIRTY_USEROP_NAME: &str = "__gndli_a64_sync_dirty";
 
+/// Synthetic userop prepended to privileged AArch64 instructions so non-privileged blocks stay on JIT.
+pub(crate) const A64_PRIV_CHECK_USEROP_NAME: &str = "__gndli_a64_priv_check";
+
+const PRIV_META_TVM_BIT: u64 = 1 << 16;
+const PRIV_META_TRVM_BIT: u64 = 1 << 17;
+const PRIV_META_UNDEF_EL3_BIT: u64 = 1 << 18;
+
 /// Thin [`Decoder`] adapter intercepting AArch64 `DAIF`, `NZCV`, `CPACR_EL1`/`CPTR_EL2`, and EL3
 /// system-register access instructions.
 pub struct Aarch64SysDecoder {
@@ -53,6 +63,7 @@ pub struct Aarch64SysDecoder {
     nzcv_wr_uid: UserOpId,
     el3_sys_uid: UserOpId,
     sync_dirty_uid: UserOpId,
+    priv_chk_uid: UserOpId,
     const_space: AddressSpaceId,
     daif_vn: Option<Varnode>,
     cpacr_vn: Option<Varnode>,
@@ -86,13 +97,14 @@ impl Aarch64SysDecoder {
         let nzcv_wr_uid = intern_userop(&mut isa, A64_NZCV_WR_USEROP_NAME);
         let el3_sys_uid = intern_userop(&mut isa, A64_EL3_SYS_CHECK_USEROP_NAME);
         let sync_dirty_uid = intern_userop(&mut isa, A64_SYNC_DIRTY_USEROP_NAME);
+        let priv_chk_uid = intern_userop(&mut isa, A64_PRIV_CHECK_USEROP_NAME);
         let const_space = isa.const_space;
         let daif_vn = isa.registers.varnode_by_name("daif");
         let cpacr_vn = isa.registers.varnode_by_name("cpacr_el1");
         let cptr_vn = isa.registers.varnode_by_name("cptr_el2");
         let hcr_vn = isa.registers.varnode_by_name("hcr_el2");
         let mut h = blake3::Hasher::new();
-        h.update(b"gndli-a64-sys-dec-v6\0");
+        h.update(b"gndli-a64-sys-dec-v7\0");
         h.update(&[u8::from(allow_impdef_op1_6)]);
         h.update(&inner.spec_digest());
         let digest = *h.finalize().as_bytes();
@@ -108,6 +120,7 @@ impl Aarch64SysDecoder {
             nzcv_wr_uid,
             el3_sys_uid,
             sync_dirty_uid,
+            priv_chk_uid,
             const_space,
             daif_vn,
             cpacr_vn,
@@ -146,6 +159,147 @@ impl Aarch64SysDecoder {
             user_op: None,
         });
     }
+    fn prepend_priv_check(&self, d: &mut DecodedInst, meta: u64) {
+        d.ops.insert(
+            0,
+            PcodeInst {
+                op: PcodeOp::CallOther,
+                output: None,
+                inputs: vec![
+                    Varnode {
+                        space: self.const_space,
+                        offset: u64::from(self.priv_chk_uid.0),
+                        size: 4,
+                    },
+                    Varnode {
+                        space: self.const_space,
+                        offset: meta,
+                        size: 8,
+                    },
+                ],
+                target_space: None,
+                user_op: None,
+            },
+        );
+    }
+}
+
+fn has_a64_priv_mnemonic(mnemonic: &str) -> bool {
+    let m = mnemonic.trim();
+    if m.is_empty() {
+        return false;
+    }
+    m.eq_ignore_ascii_case("eret")
+        || m.eq_ignore_ascii_case("eretaa")
+        || m.eq_ignore_ascii_case("eretab")
+        || m.eq_ignore_ascii_case("smc")
+        || m.eq_ignore_ascii_case("hvc")
+        || m.eq_ignore_ascii_case("wfi")
+        || m.eq_ignore_ascii_case("wfe")
+        || m.eq_ignore_ascii_case("sys")
+        || m.eq_ignore_ascii_case("sysl")
+        || m.eq_ignore_ascii_case("at")
+        || m.eq_ignore_ascii_case("tlbi")
+        || m.eq_ignore_ascii_case("ic")
+        || m.eq_ignore_ascii_case("dc")
+        || m.eq_ignore_ascii_case("msr")
+        || m.eq_ignore_ascii_case("mrs")
+}
+
+fn has_explicit_a64_priv_reg(isa: &IsaInfo, d: &DecodedInst) -> bool {
+    let reg_space = isa.registers.register_space();
+    for inst in &d.ops {
+        if let Some(out) = inst.output
+            && out.space == reg_space
+            && let Some(reg) = isa.registers.exact(out)
+            && is_explicit_a64_priv_reg(&reg.name.to_ascii_lowercase())
+        {
+            return true;
+        }
+        for &inp in &inst.inputs {
+            if inp.space == reg_space
+                && let Some(reg) = isa.registers.exact(inp)
+                && is_explicit_a64_priv_reg(&reg.name.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn min_allowed_el(isa: &IsaInfo, d: &DecodedInst, allow_el0_cnt: bool) -> u8 {
+    let guard = PrivGuard {
+        allow_el0_cnt,
+        ..PrivGuard::new()
+    };
+    for el in 0..=3u8 {
+        if guard.check_decoded(isa, el, d).is_ok() {
+            return el;
+        }
+    }
+    4
+}
+
+fn a64_priv_check_meta(isa: &IsaInfo, d: &DecodedInst) -> Option<u64> {
+    if !has_a64_priv_mnemonic(&d.mnemonic) && !has_explicit_a64_priv_reg(isa, d) {
+        return None;
+    }
+    let min_no_cnt = min_allowed_el(isa, d, false);
+    let min_with_cnt = min_allowed_el(isa, d, true);
+    let tvm = PrivGuard {
+        trap_tvm: true,
+        ..PrivGuard::new()
+    }
+    .check_decoded(isa, 1, d)
+    .is_err();
+    let trvm = PrivGuard {
+        trap_trvm: true,
+        ..PrivGuard::new()
+    }
+    .check_decoded(isa, 1, d)
+    .is_err();
+    let undef_el3 = PrivGuard::new().check_decoded(isa, 3, d).is_err();
+    if min_no_cnt == 0 && !tvm && !trvm && !undef_el3 {
+        return None;
+    }
+    let mut meta = u64::from(min_no_cnt) | (u64::from(min_with_cnt) << 8);
+    if tvm {
+        meta |= PRIV_META_TVM_BIT;
+    }
+    if trvm {
+        meta |= PRIV_META_TRVM_BIT;
+    }
+    if undef_el3 {
+        meta |= PRIV_META_UNDEF_EL3_BIT;
+    }
+    Some(meta)
+}
+
+/// Evaluate packed [`A64_PRIV_CHECK_USEROP_NAME`] metadata against the active [`PrivGuard`].
+#[inline]
+#[must_use]
+pub(crate) const fn a64_priv_meta_violates(meta: u64, guard: PrivGuard, priv_lvl: u8) -> bool {
+    if !guard.enabled {
+        return false;
+    }
+    let req = if guard.allow_el0_cnt {
+        ((meta >> 8) & 0xff) as u8
+    } else {
+        (meta & 0xff) as u8
+    };
+    if priv_lvl < req {
+        return true;
+    }
+    if priv_lvl == 1 {
+        if guard.trap_tvm && (meta & PRIV_META_TVM_BIT) != 0 {
+            return true;
+        }
+        if guard.trap_trvm && (meta & PRIV_META_TRVM_BIT) != 0 {
+            return true;
+        }
+    }
+    priv_lvl == 3 && (meta & PRIV_META_UNDEF_EL3_BIT) != 0
 }
 
 fn intern_userop(isa: &mut IsaInfo, name: &str) -> UserOpId {
@@ -324,6 +478,14 @@ impl Decoder for Aarch64SysDecoder {
             return Ok(d);
         }
         let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let is_op0_3 = ((word >> 19) & 1) == 1;
+        let crn = (word >> 12) & 0xf;
+        let skip_impdef = self.allow_impdef_op1_6 && is_op0_3 && (crn == 11 || crn == 15);
+        let priv_meta = if skip_impdef {
+            None
+        } else {
+            a64_priv_check_meta(&self.isa, &d)
+        };
         if is_a64_fp_or_simd_word(word) {
             d.ops.insert(
                 0,
@@ -339,13 +501,13 @@ impl Decoder for Aarch64SysDecoder {
                     user_op: None,
                 },
             );
+            if let Some(meta) = priv_meta {
+                self.prepend_priv_check(&mut d, meta);
+            }
             return Ok(d);
         }
         // EL3-only MRS/MSR (`op0` in {2, 3}, `op1 == 6`): trap as EC=0x00 below EL3 unless
         // `allow_impdef_op1_6` is enabled and `op0 == 3` with IMPDEF `CRn` (`11` or `15`).
-        let is_op0_3 = ((word >> 19) & 1) == 1;
-        let crn = (word >> 12) & 0xf;
-        let skip_impdef = self.allow_impdef_op1_6 && is_op0_3 && (crn == 11 || crn == 15);
         if (word & 0xffd7_0000) == 0xd516_0000 && !skip_impdef {
             d.ops.insert(
                 0,
@@ -361,6 +523,9 @@ impl Decoder for Aarch64SysDecoder {
                     user_op: None,
                 },
             );
+            if let Some(meta) = priv_meta {
+                self.prepend_priv_check(&mut d, meta);
+            }
             return Ok(d);
         }
         // MRS Xt, NZCV (`0xd53b_4200 | Rt`): synchronize NZCV from separate NG/ZR/CY/OV flags.
@@ -379,11 +544,17 @@ impl Decoder for Aarch64SysDecoder {
                     user_op: None,
                 },
             );
+            if let Some(meta) = priv_meta {
+                self.prepend_priv_check(&mut d, meta);
+            }
             return Ok(d);
         }
         // MSR NZCV, Xt (`0xd51b_4200 | Rt`): unpack NZCV into NG/ZR/CY/OV flags after write.
         if (word & 0xffff_ffe0) == 0xd51b_4200 {
             self.append_callother(&mut d, self.nzcv_wr_uid, word);
+            if let Some(meta) = priv_meta {
+                self.prepend_priv_check(&mut d, meta);
+            }
             return Ok(d);
         }
         // MSR DAIFClr, #imm4 (0xd503_40ff | (imm4 << 8)) or MSR DAIF, Xt (0xd51b_4220 | Rt).
@@ -405,6 +576,9 @@ impl Decoder for Aarch64SysDecoder {
         }
         if is_a64_sync_msr(word) {
             self.append_callother(&mut d, self.sync_dirty_uid, word);
+        }
+        if let Some(meta) = priv_meta {
+            self.prepend_priv_check(&mut d, meta);
         }
         Ok(d)
     }

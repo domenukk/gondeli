@@ -234,6 +234,7 @@ pub struct CompiledIsa {
     meta: Arc<IsaMetadata>,
     hot_isa: Option<Arc<HotIsaDecoder>>,
     long_mode_field: Option<ContextFieldDef>,
+    a64_gprs: Option<crate::aarch64_quirks::Aarch64GprTable>,
     exec_only: bool,
     compiler_id: RecordedCompilerId,
     spec_digest: [u8; 32],
@@ -465,6 +466,9 @@ impl CompiledIsa {
         let long_mode_field = (meta.info.arch == ArchId::X86_64)
             .then(|| meta.info.context_field("longMode").cloned())
             .flatten();
+        let a64_gprs = (meta.info.arch == ArchId::Aarch64)
+            .then(|| crate::aarch64_quirks::Aarch64GprTable::build(&meta.info))
+            .flatten();
         let base_digest =
             compute_spec_digest(backend.backend_tag(), &backend.spec_fingerprint(), &meta)?;
         let spec_digest = finalize_spec_digest(base_digest, exec_only);
@@ -473,6 +477,7 @@ impl CompiledIsa {
             meta: Arc::new(meta),
             hot_isa,
             long_mode_field,
+            a64_gprs,
             exec_only,
             compiler_id: RecordedCompilerId::Default,
             spec_digest,
@@ -496,6 +501,7 @@ impl CompiledIsa {
             meta: Arc::new(meta),
             hot_isa: self.hot_isa.as_ref().map(Arc::clone),
             long_mode_field: self.long_mode_field.clone(),
+            a64_gprs: self.a64_gprs,
             exec_only: self.exec_only,
             compiler_id: self.compiler_id.clone(),
             spec_digest,
@@ -516,6 +522,7 @@ impl CompiledIsa {
             meta: Arc::clone(&self.meta),
             hot_isa,
             long_mode_field: self.long_mode_field.clone(),
+            a64_gprs: self.a64_gprs,
             exec_only: self.exec_only,
             compiler_id: self.compiler_id.clone(),
             spec_digest: self.spec_digest,
@@ -535,6 +542,7 @@ impl CompiledIsa {
             meta: Arc::clone(&self.meta),
             hot_isa: self.hot_isa.as_ref().map(Arc::clone),
             long_mode_field: self.long_mode_field.clone(),
+            a64_gprs: self.a64_gprs,
             exec_only: true,
             compiler_id: self.compiler_id.clone(),
             spec_digest: finalize_spec_digest(self.spec_digest, true),
@@ -599,11 +607,15 @@ impl CompiledIsa {
         let long_mode_field = (envelope.metadata.info.arch == ArchId::X86_64)
             .then(|| envelope.metadata.info.context_field("longMode").cloned())
             .flatten();
+        let a64_gprs = (envelope.metadata.info.arch == ArchId::Aarch64)
+            .then(|| crate::aarch64_quirks::Aarch64GprTable::build(&envelope.metadata.info))
+            .flatten();
         Ok(Self {
             backend,
             meta: Arc::new(envelope.metadata),
             hot_isa,
             long_mode_field,
+            a64_gprs,
             exec_only,
             compiler_id: decoded.compiler_id,
             spec_digest: envelope.spec_digest,
@@ -886,42 +898,13 @@ impl CompiledIsa {
                 raw.len,
             );
         }
-        if self.meta.info.arch == ArchId::Aarch64 && slice.len() >= 4 {
-            let word = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            // Upstream Ghidra 12.2 `AARCH64base.sinc:5726` emits `*(addrReg + 4) = Rt2_GPR64`
-            // for 64-bit `STLXP Ws, Xt1, Xt2, [Xn]` instead of `addrReg + 8`.
-            if (word & 0xffe0_8000) == 0xc820_8000 {
-                let const_sp = self.meta.info.const_space;
-                let mut add_idx_by_out: Vec<(Varnode, usize)> = Vec::new();
-                for (i, inst) in raw.ops.iter().enumerate() {
-                    if inst.op == PcodeOp::IntAdd
-                        && let Some(out) = inst.output
-                        && let Some(c) = inst.inputs.get(1)
-                        && c.space == const_sp
-                        && c.offset == 4
-                    {
-                        add_idx_by_out.push((out, i));
-                    }
-                }
-                let mut patch_indices = Vec::new();
-                for inst in &raw.ops {
-                    if inst.op == PcodeOp::Store
-                        && inst.inputs.get(2).is_some_and(|v| v.size == 8)
-                        && let Some(&ptr_vn) = inst.inputs.get(1)
-                    {
-                        for &(out, idx) in &add_idx_by_out {
-                            if out == ptr_vn {
-                                patch_indices.push(idx);
-                            }
-                        }
-                    }
-                }
-                for idx in patch_indices {
-                    if let Some(c) = raw.ops[idx].inputs.get_mut(1) {
-                        c.offset = 8;
-                    }
-                }
-            }
+        if self.meta.info.arch == ArchId::Aarch64 {
+            crate::aarch64_quirks::patch_aarch64_post_decode(
+                &mut raw.ops,
+                &self.meta.info,
+                self.a64_gprs.as_ref(),
+                slice,
+            );
         }
         if self.exec_only {
             raw.mnemonic.clear();

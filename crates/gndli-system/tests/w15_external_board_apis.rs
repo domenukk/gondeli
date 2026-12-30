@@ -767,3 +767,366 @@ fn armv7_sys_decoder_handles_banked_spsr_hyp() {
     let _exit = chip.run_instructions(2).unwrap();
     assert_eq!(chip.emu().get_reg("r0").unwrap(), 0x6000_01da);
 }
+
+#[test]
+fn a64_sys_dec_priv_hook_enables_jit_at_el1_and_traps_violations() {
+    let defs = [
+        "x0",
+        "x1",
+        "pc",
+        "sp",
+        "sctlr_el1",
+        "vbar_el2",
+        "daif",
+        "cpacr_el1",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(idx, name)| gndli_sleigh::RegisterDef {
+        name: (*name).into(),
+        offset: (idx as u64) * 8,
+        size: 8,
+    })
+    .collect();
+    let regs = gndli_sleigh::RegisterMap::new(REG, defs);
+    let isa = IsaInfo {
+        language_id: "test:a64-priv-jit".into(),
+        arch: ArchId::Aarch64,
+        endian: Endianness::Little,
+        addr_bits: 64,
+        spaces: vec![
+            SpaceDef {
+                id: RAM,
+                name: "ram".into(),
+                kind: AddressSpaceKind::Ram,
+                addr_bytes: 8,
+                wordsize: 1,
+                big_endian: false,
+                is_default: true,
+            },
+            SpaceDef {
+                id: CONST,
+                name: "const".into(),
+                kind: AddressSpaceKind::Constant,
+                addr_bytes: 8,
+                wordsize: 1,
+                big_endian: false,
+                is_default: false,
+            },
+            SpaceDef {
+                id: REG,
+                name: "register".into(),
+                kind: AddressSpaceKind::Register,
+                addr_bytes: 4,
+                wordsize: 1,
+                big_endian: false,
+                is_default: false,
+            },
+        ],
+        default_space: RAM,
+        const_space: CONST,
+        register_space: REG,
+        unique_space: REG,
+        registers: regs,
+        context_fields: Vec::new(),
+        user_ops: Vec::new(),
+        program_counter: Some("pc".into()),
+        stack_pointer: Some("sp".into()),
+        default_context: ContextState::default(),
+        noflow_mask: ContextState::default(),
+        max_inst_len: 4,
+        unique_base: 0,
+        unique_mask: 0,
+    };
+
+    struct MiniA64Dec {
+        isa: IsaInfo,
+    }
+    impl Decoder for MiniA64Dec {
+        fn isa_info(&self) -> &IsaInfo {
+            &self.isa
+        }
+        fn spec_digest(&self) -> [u8; 32] {
+            [0x42; 32]
+        }
+        fn decode(
+            &self,
+            addr: Address,
+            bytes: &[u8],
+            ctx: ContextState,
+        ) -> Result<DecodedInst, SleighError> {
+            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let x0 = self.isa.registers.varnode_by_name("x0").unwrap();
+            let sctlr = self.isa.registers.varnode_by_name("sctlr_el1").unwrap();
+            let vbar2 = self.isa.registers.varnode_by_name("vbar_el2").unwrap();
+            let (mnemonic, operands_text, ops) = match w {
+                // add x0, x0, #1
+                0x9100_0400 => (
+                    "add".to_owned(),
+                    "x0, x0, #0x1".to_owned(),
+                    vec![PcodeInst {
+                        op: PcodeOp::IntAdd,
+                        output: Some(x0),
+                        inputs: vec![
+                            x0,
+                            Varnode {
+                                space: CONST,
+                                offset: 1,
+                                size: 8,
+                            },
+                        ],
+                        target_space: None,
+                        user_op: None,
+                    }],
+                ),
+                // msr sctlr_el1, x0
+                0xd518_1000 => (
+                    "msr".to_owned(),
+                    "sctlr_el1, x0".to_owned(),
+                    vec![PcodeInst {
+                        op: PcodeOp::Copy,
+                        output: Some(sctlr),
+                        inputs: vec![x0],
+                        target_space: None,
+                        user_op: None,
+                    }],
+                ),
+                // msr vbar_el2, x0
+                0xd51c_c000 => (
+                    "msr".to_owned(),
+                    "vbar_el2, x0".to_owned(),
+                    vec![PcodeInst {
+                        op: PcodeOp::Copy,
+                        output: Some(vbar2),
+                        inputs: vec![x0],
+                        target_space: None,
+                        user_op: None,
+                    }],
+                ),
+                // b -4 (tight loop over add)
+                0x17ff_ffff => (
+                    "b".to_owned(),
+                    "-0x4".to_owned(),
+                    vec![PcodeInst {
+                        op: PcodeOp::Branch,
+                        output: None,
+                        inputs: vec![Varnode {
+                            space: RAM,
+                            offset: addr.offset.wrapping_sub(4),
+                            size: 8,
+                        }],
+                        target_space: None,
+                        user_op: None,
+                    }],
+                ),
+                _ => return Err(SleighError::NoMatch { addr, available: 4 }),
+            };
+            Ok(DecodedInst {
+                addr,
+                len: 4,
+                delay_slot_bytes: 0,
+                ops,
+                next_context: ctx,
+                context_commits: Vec::new(),
+                mnemonic,
+                operands_text,
+            })
+        }
+    }
+
+    let dec = Aarch64SysDecoder::wrap(Arc::new(MiniA64Dec { isa }));
+    let mut cfg = ChipConfig::new(ChipId(0), "a64-jit-el1");
+    cfg.use_jit = true;
+    let mut chip = Chip::new(cfg, dec).unwrap();
+    chip.set_priv_level(Some(1));
+    chip.map_ram(0x1000, 0x1000, PagePerm::RWX | PagePerm::INIT)
+        .unwrap();
+
+    // 1. Tight unprivileged loop at EL1 runs on JIT (NOT single-stepped!).
+    let mut loop_code = Vec::new();
+    for w in [0x9100_0400u32, 0x17ff_ffff] {
+        loop_code.extend_from_slice(&w.to_le_bytes());
+    }
+    chip.load_phys(0x1000, &loop_code).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1000));
+    let ex = chip.run_instructions(500).unwrap();
+    assert_eq!(ex, SysExit::QuantumLimit);
+    assert_eq!(chip.emu().get_reg("x0").unwrap(), 250);
+    #[cfg(feature = "jit")]
+    assert!(
+        chip.jit().unwrap().stats().jit_blocks_executed() > 0,
+        "expected JIT blocks to execute at EL1 with Aarch64SysDecoder"
+    );
+
+    // 2. EL1 MSR sctlr_el1 succeeds, EL1 MSR vbar_el2 traps BEFORE mutating vbar_el2.
+    let mut priv_code = Vec::new();
+    for w in [0xd518_1000u32, 0xd51c_c000] {
+        priv_code.extend_from_slice(&w.to_le_bytes());
+    }
+    chip.load_phys(0x1100, &priv_code).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1100));
+    let ic_before = chip.emu().icount();
+    let ex2 = chip.run_instructions(4).unwrap();
+    assert!(
+        matches!(ex2, SysExit::TrustViolation { addr: 0x1104, .. }),
+        "expected EL1 MSR vbar_el2 TrustViolation at 0x1104, got {ex2:?}"
+    );
+    assert_eq!(chip.emu().get_reg("sctlr_el1").unwrap(), 250);
+    assert_eq!(chip.emu().get_reg("vbar_el2").unwrap(), 0);
+    assert_eq!(chip.emu().icount(), ic_before + 1);
+
+    // 3. EL0 MSR sctlr_el1 traps BEFORE mutating sctlr_el1.
+    chip.set_priv_level(Some(0));
+    chip.emu_mut().set_reg("x0", 0x999).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1100));
+    let ex3 = chip.run_instructions(2).unwrap();
+    assert!(
+        matches!(ex3, SysExit::TrustViolation { addr: 0x1100, .. }),
+        "expected EL0 MSR sctlr_el1 TrustViolation at 0x1100, got {ex3:?}"
+    );
+    assert_eq!(chip.emu().get_reg("sctlr_el1").unwrap(), 250);
+}
+
+#[test]
+fn aarch64_vmsa_tbi0_and_tbi1_tagged_pointers() {
+    use gndli_emu::{MemFaultKind, VaAccess, VaTranslator};
+    use gndli_system::Aarch64Vmsa;
+
+    // 16 KiB granule: T0SZ=21 (43-bit), T1SZ=25 (39-bit), TG0=16K (0b10<<14), TG1=16K (0b01<<30).
+    let base_tcr: u64 = 21 | (25 << 16) | (0b10 << 14) | (0b01 << 30);
+    let tbi0: u64 = 1 << 37;
+    let tbi1: u64 = 1 << 38;
+
+    let ttbr0 = 0x1_0000u64;
+    let ttbr1 = 0x2_0000u64;
+    let l2_lo = 0x3_0000u64;
+    let l2_hi = 0x4_0000u64;
+    let l3_lo = 0x5_0000u64;
+    let l3_hi = 0x6_0000u64;
+    let target_lo_pa = 0x8_0000u64;
+    let target_hi_pa = 0x9_0000u64;
+
+    let mut mem = std::collections::BTreeMap::<u64, u64>::new();
+    // Lower VA 0x0000_0000_0000_4000 -> L1[0] -> L2[0] -> L3[1] -> target_lo_pa
+    mem.insert(ttbr0, l2_lo | 0b11);
+    mem.insert(l2_lo, l3_lo | 0b11);
+    mem.insert(l3_lo + 8, target_lo_pa | 0b11 | (1 << 10));
+    // Upper VA 0xffff_fff0_0000_4000 -> L1[7] -> L2[0] -> L3[1] -> target_hi_pa
+    mem.insert(ttbr1 + 7 * 8, l2_hi | 0b11);
+    mem.insert(l2_hi, l3_hi | 0b11);
+    mem.insert(l3_hi + 8, target_hi_pa | 0b11 | (1 << 10));
+
+    let mut read_pt = |pa: u64, buf: &mut [u8]| -> Result<(), MemFaultKind> {
+        let val = mem.get(&(pa & !7)).copied().unwrap_or(0);
+        buf.copy_from_slice(&val.to_le_bytes()[..buf.len()]);
+        Ok(())
+    };
+    let mut write_pt = |_pa: u64, _buf: &[u8]| -> Result<(), MemFaultKind> { Ok(()) };
+
+    let mut vmsa = Aarch64Vmsa::new();
+    vmsa.s1_enabled = true;
+    vmsa.ttbr0_el1 = ttbr0;
+    vmsa.ttbr1_el1 = ttbr1;
+    vmsa.check_af = false;
+    vmsa.tcr_el1 = base_tcr;
+
+    let tagged_lo = 0xab00_0000_0000_4123u64;
+    let tagged_hi = 0x5aff_fff0_0000_4456u64;
+
+    // Without TBI0/TBI1, non-canonical top byte must fail translation.
+    let tr_off = Aarch64VaTranslator::new(Arc::new(Mutex::new(vmsa.clone())));
+    assert!(
+        tr_off
+            .translate(RAM, tagged_lo, VaAccess::Read, &mut read_pt, &mut write_pt)
+            .is_err()
+    );
+    assert!(
+        tr_off
+            .translate(RAM, tagged_hi, VaAccess::Read, &mut read_pt, &mut write_pt)
+            .is_err()
+    );
+
+    // With TBI0|TBI1, top byte [63:56] is ignored (zero-filled for bit55=0, sign-extended for bit55=1).
+    vmsa.tcr_el1 = base_tcr | tbi0 | tbi1;
+    let tr_on = Aarch64VaTranslator::new(Arc::new(Mutex::new(vmsa)));
+    assert_eq!(
+        tr_on
+            .translate(RAM, tagged_lo, VaAccess::Read, &mut read_pt, &mut write_pt)
+            .map(|t| t.paddr),
+        Ok(target_lo_pa + 0x123)
+    );
+    assert_eq!(
+        tr_on
+            .translate(RAM, tagged_hi, VaAccess::Read, &mut read_pt, &mut write_pt)
+            .map(|t| t.paddr),
+        Ok(target_hi_pa + 0x456)
+    );
+}
+
+#[test]
+fn lo_acquire_and_lo_release_barriers_are_noops() {
+    let mut isa = minimal_a64_isa();
+    let uid_lo_acq = isa.user_ops.len() as u32;
+    isa.user_ops.push("LOAcquire".into());
+    let uid_lo_rel = isa.user_ops.len() as u32;
+    isa.user_ops.push("LORelease".into());
+
+    struct LoDec {
+        isa: IsaInfo,
+        uid_lo_acq: u32,
+        uid_lo_rel: u32,
+    }
+    impl Decoder for LoDec {
+        fn isa_info(&self) -> &IsaInfo {
+            &self.isa
+        }
+        fn spec_digest(&self) -> [u8; 32] {
+            [0x55; 32]
+        }
+        fn decode(
+            &self,
+            addr: Address,
+            bytes: &[u8],
+            ctx: ContextState,
+        ) -> Result<DecodedInst, SleighError> {
+            let uid = match bytes[0] {
+                1 => self.uid_lo_acq,
+                2 => self.uid_lo_rel,
+                _ => return Err(SleighError::NoMatch { addr, available: 4 }),
+            };
+            Ok(DecodedInst {
+                addr,
+                len: 4,
+                delay_slot_bytes: 0,
+                ops: vec![PcodeInst {
+                    op: PcodeOp::CallOther,
+                    output: None,
+                    inputs: Vec::new(),
+                    target_space: None,
+                    user_op: Some(UserOpId(uid)),
+                }],
+                next_context: ctx,
+                context_commits: Vec::new(),
+                mnemonic: if bytes[0] == 1 { "ldlar" } else { "stllr" }.into(),
+                operands_text: String::new(),
+            })
+        }
+    }
+
+    let mut chip = Chip::new(
+        ChipConfig::new(ChipId(0), "a64-lo"),
+        Arc::new(LoDec {
+            isa,
+            uid_lo_acq,
+            uid_lo_rel,
+        }),
+    )
+    .unwrap();
+    chip.map_ram(0x1000, 0x1000, PagePerm::RWX | PagePerm::INIT)
+        .unwrap();
+    chip.load_phys(0x1000, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+    chip.emu_mut().set_pc(Address::new(RAM, 0x1000));
+    let ex = chip.run_instructions(2).unwrap();
+    assert_eq!(ex, SysExit::QuantumLimit);
+    assert_eq!(chip.emu().icount(), 2);
+}

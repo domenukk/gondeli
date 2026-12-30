@@ -509,8 +509,22 @@ impl Aarch64Vmsa {
             ))
         })?;
         let va_bits = 64 - u32::from(txsz);
+        let tbi = if select_upper {
+            ((self.tcr_el1 >> 38) & 1) != 0
+        } else {
+            ((self.tcr_el1 >> 37) & 1) != 0
+        };
+        let eff_va = if tbi {
+            if select_upper {
+                req.vaddr | 0xff00_0000_0000_0000
+            } else {
+                req.vaddr & 0x00ff_ffff_ffff_ffff
+            }
+        } else {
+            req.vaddr
+        };
         let top_mask = !0u64 << va_bits;
-        let top = req.vaddr & top_mask;
+        let top = eff_va & top_mask;
         if (!select_upper && top != 0) || (select_upper && top != top_mask) {
             return Err(A64TranslateFault::s1(TranslationFault::s1(
                 req.vaddr,

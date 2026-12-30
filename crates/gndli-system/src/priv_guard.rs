@@ -27,6 +27,8 @@ const FLAG_STRICT_ALL: u8 = 1 << 1;
 const FLAG_TRAP_TVM: u8 = 1 << 2;
 const FLAG_TRAP_TRVM: u8 = 1 << 3;
 const FLAG_ALLOW_EL0_CNT: u8 = 1 << 4;
+/// Runtime bit set by `Chip::sync_priv_flags` when pre-instruction privilege checks are active.
+pub(crate) const FLAG_INSN_PRIV_ACTIVE: u8 = 1 << 5;
 
 /// Category of a privileged operation rejected by [`PrivGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,6 +172,13 @@ impl PrivGuard {
             trap_trvm: (flags & FLAG_TRAP_TRVM) != 0,
             allow_el0_cnt: (flags & FLAG_ALLOW_EL0_CNT) != 0,
         }
+    }
+
+    /// Return `true` when `FLAG_INSN_PRIV_ACTIVE` is set in packed `priv_flags`.
+    #[inline]
+    #[must_use]
+    pub const fn insn_priv_active(flags: u8) -> bool {
+        (flags & FLAG_INSN_PRIV_ACTIVE) != 0
     }
 
     /// Validate a single [`DecodedInst`] (mnemonic/operands plus P-Code `CallOther`, direct

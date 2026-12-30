@@ -304,9 +304,8 @@ impl Chip {
         self.priv_level_override = snap.priv_level_override;
         if self.priv_guard != snap.priv_guard {
             self.priv_guard = snap.priv_guard;
-            self.priv_flags_atomic
-                .store(snap.priv_guard.to_flags(), Ordering::Relaxed);
         }
+        self.sync_priv_flags();
         let mode_changed = prev_sec != self.security || prev_priv != self.priv_level();
         if mode_changed {
             self.sync_mmu_mode();
@@ -556,8 +555,7 @@ impl Chip {
         }
         self.priv_level_override = snap.priv_level_override;
         self.priv_guard = snap.priv_guard;
-        self.priv_flags_atomic
-            .store(snap.priv_guard.to_flags(), Ordering::Relaxed);
+        self.sync_priv_flags();
         self.sync_mmu_mode();
         if let Some(ref tr) = self.translator {
             let status = tr.paging_status();

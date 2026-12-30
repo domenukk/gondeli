@@ -176,6 +176,8 @@ impl UserOpHandler for DefaultUserOpHandler {
             | "UNLOCK"
             | "DataMemoryBarrier"
             | "DataSynchronizationBarrier"
+            | "LOAcquire"
+            | "LORelease"
             | "SpeculationBarrier"
             | "ErrorSynchronizationBarrier"
             | "ProfilingSynchronizationBarrier"

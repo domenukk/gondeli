@@ -23,6 +23,18 @@ use crate::world_taint::WorldTaintTracker;
 /// until first guest touch so multi-gigabyte PCIe/SoC regions map in `O(1)` time and memory.
 pub const LAZY_MMIO_OVERLAY_THRESHOLD: u64 = 1024 * 1024;
 
+pub(crate) struct A64FpMaskGuard {
+    pub(crate) mask: Arc<std::sync::atomic::AtomicU8>,
+    pub(crate) saved: u8,
+}
+
+impl Drop for A64FpMaskGuard {
+    fn drop(&mut self) {
+        self.mask
+            .store(self.saved, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Chip {
     /// Update this chip's nominal clock frequency in Hz (clamped to `>= 1`).
     pub fn set_clock_hz(&mut self, clock_hz: u64) {
@@ -682,5 +694,60 @@ impl Chip {
             msg,
         })?;
         Ok(res)
+    }
+
+    pub(crate) fn insn_priv_check_required(&self) -> bool {
+        if !self.priv_guard.enabled {
+            return false;
+        }
+        let lvl = self.priv_level();
+        // Cortex-M33 has only two privilege levels (0 = unprivileged Thread, 1 = privileged
+        // Thread/Handler) with no EL2/EL3; `enable_cortex_m` sets `priv_level_override = Some(1)`,
+        // so without this check privileged code would single-step every instruction and bypass
+        // both `emu.run()` and `jit.run()`.
+        if self.cortex_m_rt.is_some() && !self.priv_guard.strict_all_levels && lvl >= 1 {
+            return false;
+        }
+        lvl == 0
+            || (self.priv_guard.strict_all_levels && lvl < 3)
+            || ((self.el3.is_some() || self.priv_level_override.is_some()) && lvl < 3)
+    }
+
+    pub(crate) fn sync_priv_flags(&self) {
+        let mut flags = self.priv_guard.to_flags();
+        if self.insn_priv_check_required() {
+            flags |= crate::priv_guard::FLAG_INSN_PRIV_ACTIVE;
+        }
+        self.priv_flags_atomic
+            .store(flags, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn needs_insn_priv_check(&self) -> bool {
+        if self.has_a64_priv_hook {
+            return false;
+        }
+        self.insn_priv_check_required()
+    }
+
+    pub(crate) fn check_priv_before_step(&mut self) -> Option<crate::error::SysExit> {
+        let pc = self.emu.pc();
+        let ctx = self.emu.context();
+        let decoded = match self.emu.decode_at(pc, ctx) {
+            Ok(d) => d,
+            Err(_exit) => return None,
+        };
+        match self
+            .priv_guard
+            .check_decoded(self.emu.isa_info(), self.priv_level(), &decoded)
+        {
+            Ok(()) => None,
+            Err(v) => Some(crate::error::SysExit::TrustViolation {
+                chip: self.id,
+                addr: pc.offset,
+                initiator: InitiatorId::Cpu(self.id),
+                security: self.security,
+                reason: v.reason,
+            }),
+        }
     }
 }

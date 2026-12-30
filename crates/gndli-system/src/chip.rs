@@ -15,9 +15,10 @@ use gndli_jit::{INTERCEPT_CALLOTHER, JitConfig, JitEngine};
 use gndli_sleigh::Decoder;
 use serde::{Deserialize, Serialize};
 
-use crate::a64_sys_dec::A64_DAIF_WR_USEROP_NAME;
+use crate::a64_sys_dec::{A64_DAIF_WR_USEROP_NAME, A64_PRIV_CHECK_USEROP_NAME};
 use crate::arm_sys_dec::ARM_SYS_USEROP_NAME;
 use crate::bus::{BusError, BusRouter, Peripheral, checked_end};
+use crate::chip_fw::A64FpMaskGuard;
 use crate::chip_ops::{
     ChipUserOpOverlay, MmioBridgeInjector, MmioCaptureState, MmioDispatchMode, PendingSysOp,
     SYSOP_TRAP_SENTINEL, SharedSysUserOp, SysUserOpHandler,
@@ -29,17 +30,6 @@ use crate::fidelity::StubOverride;
 use crate::firewall_ip::VirtioDmaConfig;
 use crate::mmio_intercept::MmioTelemetry;
 use crate::mmu::{Aarch64El3, Aarch64GuardedExt, ChipTranslator, Sau, X86Smm};
-
-struct A64FpMaskGuard {
-    mask: Arc<AtomicU8>,
-    saved: u8,
-}
-
-impl Drop for A64FpMaskGuard {
-    fn drop(&mut self) {
-        self.mask.store(self.saved, Ordering::Release);
-    }
-}
 use crate::periph::GicV3;
 use crate::periph::pc_legacy::IoPortRouter;
 use crate::priv_guard::PrivGuard;
@@ -149,6 +139,7 @@ pub struct Chip {
     pub(crate) irq_regs: CachedIrqRegs,
     pub(crate) irq_unmask_trap: Arc<AtomicBool>,
     pub(crate) has_irq_unmask_hook: bool,
+    pub(crate) has_a64_priv_hook: bool,
     pub(crate) a64_fp_ctl_dirty: Arc<AtomicBool>,
     pub(crate) a64_sync_dirty: Arc<AtomicBool>,
     pub(crate) a64_fp_trap_mask: Arc<AtomicU8>,
@@ -199,11 +190,11 @@ impl Chip {
         let priv_level_atomic = Arc::new(AtomicU8::new(1));
         let priv_flags_atomic = Arc::new(AtomicU8::new(priv_guard.to_flags()));
         let irq_regs = CachedIrqRegs::from_isa(emu.isa_info());
-        let has_irq_unmask_hook = emu
-            .isa_info()
-            .user_ops
+        let user_ops = &emu.isa_info().user_ops;
+        let has_irq_unmask_hook = user_ops
             .iter()
             .any(|u| u == A64_DAIF_WR_USEROP_NAME || u == ARM_SYS_USEROP_NAME);
+        let has_a64_priv_hook = user_ops.iter().any(|u| u == A64_PRIV_CHECK_USEROP_NAME);
         let mut chip = Self {
             id: config.id,
             name: config.name,
@@ -251,6 +242,7 @@ impl Chip {
             irq_regs,
             irq_unmask_trap: Arc::new(AtomicBool::new(false)),
             has_irq_unmask_hook,
+            has_a64_priv_hook,
             a64_fp_ctl_dirty: Arc::new(AtomicBool::new(false)),
             a64_sync_dirty: Arc::new(AtomicBool::new(true)),
             a64_fp_trap_mask: Arc::new(AtomicU8::new(0)),
@@ -1109,6 +1101,7 @@ impl Chip {
                                     | PendingSysOp::CheckIrq { .. }
                                     | PendingSysOp::A64FpCtlWr { .. }
                                     | PendingSysOp::A64FpCheck
+                                    | PendingSysOp::A64PrivCheck
                             );
                             let stop = self.apply_sysop(op);
                             irq_state_dirty = true;

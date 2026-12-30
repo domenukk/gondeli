@@ -52,6 +52,8 @@ pub(crate) fn is_jit_noop_callother_for_mode(name: &str, single_vcpu: bool) -> b
                 | "UNLOCK"
                 | "DataMemoryBarrier"
                 | "DataSynchronizationBarrier"
+                | "LOAcquire"
+                | "LORelease"
                 | "SpeculationBarrier"
                 | "ErrorSynchronizationBarrier"
                 | "ProfilingSynchronizationBarrier"

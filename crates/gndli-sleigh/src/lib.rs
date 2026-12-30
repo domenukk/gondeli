@@ -22,6 +22,7 @@ pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+mod aarch64_quirks;
 pub mod asm;
 mod backend;
 pub mod cache;
