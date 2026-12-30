@@ -688,7 +688,7 @@ fn pack_brand(bytes: [u8; 16]) -> (u32, u32, u32, u32) {
 }
 
 /// Architectural size of the x86/x86-64 `FXSAVE`/`FXRSTOR` state buffer in bytes.
-const FXSAVE_AREA_BYTES: usize = 512;
+pub(crate) const FXSAVE_AREA_BYTES: usize = 512;
 /// Byte offset of `FCW` (`u16`) within the `FXSAVE` area.
 const FXSAVE_FCW_OFF: usize = 0;
 /// Byte offset of `FSW` (`u16`) within the `FXSAVE` area.
@@ -729,7 +729,7 @@ fn fxsave_xmm_count(arch: ArchId) -> usize {
     }
 }
 
-fn eval_fxsave(
+pub(crate) fn eval_fxsave(
     name: &str,
     args: &[Value],
     ctx: &mut UserOpContext<'_>,
@@ -778,7 +778,7 @@ fn eval_fxsave(
     Ok(UserOpOutcome::Continue(None))
 }
 
-fn eval_fxrstor(
+pub(crate) fn eval_fxrstor(
     name: &str,
     args: &[Value],
     ctx: &mut UserOpContext<'_>,
@@ -811,6 +811,7 @@ fn eval_fxrstor(
     if ctx.isa.registers.by_name("MXCSR").is_some() {
         let _updated = ctx.cpu.set_reg(ctx.isa, "MXCSR", u128::from(mxcsr));
     }
+    crate::overlay_avx::sync_mxcsr_to_fp(mxcsr, ctx.cpu);
     let count = fxsave_xmm_count(ctx.isa.arch);
     for (idx, reg_name) in FXSAVE_XMM_NAMES.iter().enumerate().take(count) {
         if let Some(vn) = ctx.isa.registers.varnode_by_name(reg_name) {

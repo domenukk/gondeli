@@ -9,16 +9,57 @@
 //! masked, RNE, DAZ=0, FTZ=0, cleared sticky bits) around `invoke_jit_entry` and folds all 6
 //! IEEE-754 sticky bits (including `DENORMAL`) back into `CpuState::fp.flags`.
 
+use gndli_core::ArchId;
 use gndli_sleigh::PcodeOp;
 
 use crate::pcode_opt::{
     LowerPolicy, OptOp, UniqueComponent, is_scalar_size, map_dest, map_operand,
 };
 
+/// Returns `true` when Ghidra 12.2 `x86`/`x86-64` P-Code for `(op, mnemonic)` relies on a Tier-0
+/// architectural fixup (missing 32->64 GPR zero-extension on `VCVTT{SS,SD}2SI`, bare truncation on
+/// `CVTP{S,D}2DQ`, missing `FloatTrunc` on `VCVTSD2SI`, swapped `VSQRT{SS,SD}` operands, scalar
+/// VEX upper-lane preservation, or fused FMA3) and must bail out of Tier-2 and Wasm JIT lowering.
+#[inline]
+pub(crate) fn x86_float_needs_tier0(arch: ArchId, op: PcodeOp, mnemonic: &str) -> bool {
+    if !matches!(arch, ArchId::X86 | ArchId::X86_64) {
+        return false;
+    }
+    match op {
+        PcodeOp::FloatTrunc => [
+            "VCVTTSS2SI",
+            "VCVTTSD2SI",
+            "VCVTSS2SI",
+            "VCVTSD2SI",
+            "CVTPS2DQ",
+            "CVTPD2DQ",
+        ]
+        .iter()
+        .any(|k| mnemonic.eq_ignore_ascii_case(k)),
+        PcodeOp::FloatSqrt => {
+            mnemonic.eq_ignore_ascii_case("VSQRTSS") || mnemonic.eq_ignore_ascii_case("VSQRTSD")
+        }
+        PcodeOp::FloatAdd | PcodeOp::FloatSub | PcodeOp::FloatMult => {
+            mnemonic
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("VFM"))
+                || mnemonic
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("VFNM"))
+                || ["VADDSS", "VADDSD", "VSUBSS", "VSUBSD", "VMULSS", "VMULSD"]
+                    .iter()
+                    .any(|k| mnemonic.eq_ignore_ascii_case(k))
+        }
+        PcodeOp::FloatRound => mnemonic.eq_ignore_ascii_case("VCVTSD2SI"),
+        _ => false,
+    }
+}
+
 /// Lowers a supported scalar IEEE-754 `f32`/`f64` [`gndli_sleigh::PcodeInst`] into [`OptOp::Float`]
 /// when `policy.allow_float` is enabled.
 pub(crate) fn try_lower_float_op(
     pinst: &gndli_sleigh::PcodeInst,
+    mnemonic: &str,
     isa: &gndli_sleigh::IsaInfo,
     comps: &[UniqueComponent],
     policy: LowerPolicy,
@@ -26,6 +67,9 @@ pub(crate) fn try_lower_float_op(
 ) -> Option<Result<OptOp, &'static str>> {
     if !policy.allow_float || pinst.inputs.is_empty() || pinst.inputs.len() > 2 {
         return None;
+    }
+    if x86_float_needs_tier0(isa.arch, pinst.op, mnemonic) {
+        return Some(Err("x86 float op requires Tier-0 fixup"));
     }
     let out_vn = pinst.output?;
     let lhs_vn = pinst.inputs[0];
@@ -607,5 +651,125 @@ pub(crate) fn emit_float_op(
             mask_val(b, raw, dst_size)
         }
         _ => b.ins().iconst(types::I64, 0),
+    }
+}
+
+#[cfg(all(test, feature = "cranelift", not(target_family = "wasm")))]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gndli_core::Address;
+    use gndli_emu::{EmuExit, Emulator, PagePerm, RoundingMode, Value};
+    use gndli_sleigh::LanguageRegistry;
+
+    use crate::{JitConfig, JitEngine, TierPolicy};
+
+    const CODE_ADDR: u64 = 0x10_000;
+    const PAGE_BYTES: u64 = 0x1000;
+    const DIRTY_GPR: u128 = 0xffff_ffff_1234_5678;
+    const LOOP_ITERS: u128 = 8;
+    const STEP_BUDGET: u64 = 1024;
+    const XMM_BYTES: usize = 16;
+
+    fn write_xmm(emu: &mut Emulator, name: &str, bytes: &[u8]) {
+        let vn = emu.isa_info().registers.varnode_by_name(name).expect(name);
+        let mut buf = [0u8; XMM_BYTES];
+        let n = bytes.len().min(XMM_BYTES);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        let val = Value::from_le_bytes(&buf[..vn.size as usize]).expect("xmm val");
+        emu.cpu_mut().write_varnode(vn, &val).expect("write xmm");
+    }
+
+    fn read_xmm_u32s(emu: &Emulator, name: &str) -> [u32; 4] {
+        let vn = emu.isa_info().registers.varnode_by_name(name).expect(name);
+        let val = emu.cpu().read_varnode(vn).expect(name);
+        let mut out = [0u32; 4];
+        for (dst, chunk) in out.iter_mut().zip(val.as_le_bytes().as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(*chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn x86_vcvtt_zext_and_cvt_dq_round_match_tier0_in_jit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gndli-specs/data");
+        let mut reg = LanguageRegistry::new();
+        assert!(reg.scan_processors_dir(&dir).expect("scan specs") > 0);
+        let isa = Arc::new(
+            reg.load_language("x86:LE:64:default", Some("gcc"))
+                .expect("load x86-64"),
+        );
+        let sp = isa.info().default_space;
+        // Loop re-dirties RAX/RBX every iteration so Tier-2 promotion cannot mask missing zext.
+        let code: &[u8] = &[
+            0x4c, 0x89, 0xc0, // mov rax, r8
+            0x4c, 0x89, 0xc3, // mov rbx, r8
+            0xc5, 0xfb, 0x2c, 0xc6, // vcvttsd2si eax, xmm6
+            0xc5, 0xfa, 0x2c, 0xdf, // vcvttss2si ebx, xmm7
+            0xf2, 0x0f, 0xe6, 0xc1, // cvtpd2dq xmm0, xmm1
+            0x66, 0x0f, 0x5b, 0xd3, // cvtps2dq xmm2, xmm3
+            0x48, 0x83, 0xe9, 0x01, // sub rcx, 1
+            0x75, 0xe4, // jne loop
+            0xf4, // hlt
+        ];
+        let mut pd_bytes = [0u8; XMM_BYTES];
+        pd_bytes[..8].copy_from_slice(&2.6f64.to_bits().to_le_bytes());
+        pd_bytes[8..].copy_from_slice(&(-2.6f64).to_bits().to_le_bytes());
+        let mut ps_bytes = [0u8; XMM_BYTES];
+        for (i, v) in [2.6f32, -2.6, 2.5, 3.5].iter().enumerate() {
+            ps_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let make_emu = |mode: RoundingMode| {
+            let mut emu = Emulator::from_compiled_isa(Arc::clone(&isa));
+            emu.mmu_mut()
+                .map_range(
+                    Address::new(sp, CODE_ADDR),
+                    PAGE_BYTES,
+                    PagePerm::RWX | PagePerm::INIT,
+                )
+                .expect("map");
+            emu.mmu_mut()
+                .write_bytes(Address::new(sp, CODE_ADDR), code)
+                .expect("write");
+            emu.set_pc(Address::new(sp, CODE_ADDR));
+            emu.cpu_mut().fp.rounding_mode = mode;
+            emu.set_reg("R8", DIRTY_GPR).expect("r8");
+            emu.set_reg("RCX", LOOP_ITERS).expect("rcx");
+            write_xmm(&mut emu, "XMM6", &42.6f64.to_bits().to_le_bytes());
+            write_xmm(&mut emu, "XMM7", &19.9f32.to_bits().to_le_bytes());
+            write_xmm(&mut emu, "XMM1", &pd_bytes);
+            write_xmm(&mut emu, "XMM3", &ps_bytes);
+            emu
+        };
+        let mut t0 = make_emu(RoundingMode::NearestTiesToEven);
+        assert_eq!(t0.run(STEP_BUDGET), EmuExit::Halted);
+        let mut ej = make_emu(RoundingMode::NearestTiesToEven);
+        let mut jit = JitEngine::new(JitConfig {
+            enable_t1: true,
+            enable_t2: true,
+            policy: TierPolicy::Deterministic {
+                t1_threshold: 1,
+                t2_threshold: 2,
+            },
+            ..JitConfig::default()
+        })
+        .expect("jit");
+        assert_eq!(jit.run(&mut ej, STEP_BUDGET).expect("run"), EmuExit::Halted);
+
+        let want_pd = [3u32, (-3i32) as u32, 0, 0];
+        let want_ps = [3u32, (-3i32) as u32, 2, 4];
+        for emu in [&t0, &ej] {
+            assert_eq!(emu.get_reg("RAX").expect("rax"), 42);
+            assert_eq!(emu.get_reg("RBX").expect("rbx"), 19);
+            assert_eq!(read_xmm_u32s(emu, "XMM0"), want_pd);
+            assert_eq!(read_xmm_u32s(emu, "XMM2"), want_ps);
+        }
+
+        // Also confirm `cvt{pd,ps}2dq` honor non-default `MXCSR` rounding (`TowardNegative`).
+        let mut fl = make_emu(RoundingMode::TowardNegative);
+        assert_eq!(fl.run(STEP_BUDGET), EmuExit::Halted);
+        assert_eq!(read_xmm_u32s(&fl, "XMM0"), [2u32, (-3i32) as u32, 0, 0]);
+        assert_eq!(read_xmm_u32s(&fl, "XMM2"), [2u32, (-3i32) as u32, 2, 3]);
     }
 }

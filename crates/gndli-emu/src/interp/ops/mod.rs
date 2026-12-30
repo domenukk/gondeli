@@ -8,6 +8,9 @@ use gndli_sleigh::{DecodedInst, ExecutionFidelity, PcodeInst, PcodeOp, UserOpId}
 use super::{BranchTransfer, Emulator};
 use crate::error::{EmuExit, MemFaultKind};
 use crate::float_ops::eval_float_op;
+use crate::overlay_avx::{AvxOpIo, masked_store_spec};
+use crate::overlay_avx_fp::{may_need_x86_float_fixup, try_exec_x86_float_fixup};
+use crate::overlay_avx_gather::{exec_avx_gather, gather_spec};
 use crate::overlay_handlers::{UserOpContext, UserOpOutcome};
 use crate::value::{MAX_VALUE_BYTES, Value, sign_extend_u64, validate_width};
 
@@ -301,7 +304,14 @@ impl Emulator {
                     }
                 };
                 let is_neon_addlv = matches!(name, "NEON_uaddlv" | "NEON_saddlv");
-                let masked_elem = crate::overlay_avx::masked_store_elem_bytes(name);
+                if matches!(self.info.arch, ArchId::X86 | ArchId::X86_64)
+                    && let Some(spec) = gather_spec(name)
+                {
+                    let mut io = EmuAvxIo { emu: self, addr };
+                    exec_avx_gather(spec, inst, decoded, op_idx, &mut io)?;
+                    return Ok(OpFlow::Next);
+                }
+                let masked_store = masked_store_spec(name);
                 let vex_hi_vn = inst.output.and_then(|out_vn| {
                     crate::overlay_avx::vex_zero_extend_upper_varnode(&self.info, name, out_vn)
                 });
@@ -330,13 +340,14 @@ impl Emulator {
                 match outcome {
                     UserOpOutcome::Continue(Some(val)) => {
                         if let Some(out_vn) = inst.output {
-                            if let Some(elem) = masked_elem
+                            if let Some(spec) = masked_store
                                 && let Some(next_op) = decoded.ops.get(op_idx + 1)
                                 && next_op.op == PcodeOp::Store
                                 && next_op.inputs.get(2) == Some(&out_vn)
                                 && let Some(&ptr_vn) = next_op.inputs.get(1)
                                 && let Some(space_id) = next_op.target_space
                             {
+                                let elem = spec.elem_bytes;
                                 let sp = self.space_access_info(space_id, addr, "Store")?;
                                 if sp.kind == AddressSpaceKind::Ram {
                                     let word_addr = self.read_operand(ptr_vn, addr)?.as_u64();
@@ -346,7 +357,9 @@ impl Emulator {
                                         addr: Address::new(space_id, word_addr),
                                         kind: MemFaultKind::AddressOverflow,
                                     })?;
-                                    let mask_b = args.first().map_or(&[][..], Value::as_le_bytes);
+                                    let mask_b = args
+                                        .get(spec.mask_arg_idx)
+                                        .map_or(&[][..], Value::as_le_bytes);
                                     let val_b = val.as_le_bytes();
                                     let total = (out_vn.size as usize)
                                         .min(val_b.len())
@@ -826,6 +839,16 @@ impl Emulator {
             | PcodeOp::FloatCeil
             | PcodeOp::FloatFloor
             | PcodeOp::FloatRound => {
+                if matches!(self.info.arch, ArchId::X86 | ArchId::X86_64)
+                    && may_need_x86_float_fixup(inst.op, &decoded.mnemonic)
+                {
+                    let mut io = EmuAvxIo { emu: self, addr };
+                    if let Some(next_idx) =
+                        try_exec_x86_float_fixup(decoded, op_idx, inst, &mut io)?
+                    {
+                        return Ok(OpFlow::JumpOp(next_idx));
+                    }
+                }
                 let (out, out_len) = req_out()?;
                 let mut args = Vec::with_capacity(inst.inputs.len());
                 for &vn in &inst.inputs {
@@ -1094,6 +1117,37 @@ impl Emulator {
         adjusted.write_guest_bytes(&mut raw[..n], sp.endian);
         let target = Address::new(vn.space, vn.offset);
         self.write_mmu_bytes(target, &raw[..n], vn.size)
+    }
+}
+
+struct EmuAvxIo<'a> {
+    emu: &'a mut Emulator,
+    addr: Address,
+}
+
+impl AvxOpIo for EmuAvxIo<'_> {
+    fn isa(&self) -> &gndli_sleigh::IsaInfo {
+        &self.emu.info
+    }
+    fn addr(&self) -> Address {
+        self.addr
+    }
+    fn read_vn(&mut self, vn: Varnode) -> Result<Value, EmuExit> {
+        self.emu.read_operand(vn, self.addr)
+    }
+    fn write_vn(&mut self, vn: Varnode, val: &Value) -> Result<(), EmuExit> {
+        self.emu.write_output(vn, val, self.addr)
+    }
+    fn read_mem(&mut self, addr: Address, buf: &mut [u8], size: u32) -> Result<(), EmuExit> {
+        self.emu.read_mmu_bytes(addr, buf, size, false)
+    }
+    fn fp_mut(&mut self) -> &mut crate::state::FpConfig {
+        &mut self.emu.cpu.fp
+    }
+    fn record_arch(&mut self, name: &str) {
+        self.emu
+            .fidelity
+            .record(name, ExecutionFidelity::Architectural);
     }
 }
 

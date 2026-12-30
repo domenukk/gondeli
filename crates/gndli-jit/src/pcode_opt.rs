@@ -842,9 +842,14 @@ fn lower_inst(
                 Err(reason) => return bail(reason),
             }
         }
-        let mut lowered = if let Some(res) =
-            crate::tier2_float::try_lower_float_op(pinst, isa, comps, policy, &mut min_regs)
-        {
+        let mut lowered = if let Some(res) = crate::tier2_float::try_lower_float_op(
+            pinst,
+            &dec.mnemonic,
+            isa,
+            comps,
+            policy,
+            &mut min_regs,
+        ) {
             match res {
                 Ok(op) => op,
                 Err(reason) => return bail(reason),

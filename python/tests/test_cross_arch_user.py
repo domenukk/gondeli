@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import json, os, re, shutil, struct, subprocess, sys, tempfile, unittest
+import json, math, os, re, shutil, struct, subprocess, sys, tempfile, unittest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,9 +21,11 @@ ELF_MAGIC, PT_LOAD, PT_INTERP, PIE_LOAD_BIAS = b"\x7fELF", 1, 3, 0x0040_0000
 HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 
 _WORKLOAD_C = r"""
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if defined(__x86_64__)
 #  if !defined(__AVX2__) || !defined(__BMI2__)
 #    error "expected -march=x86-64-v3 (__AVX2__ and __BMI2__)"
@@ -61,19 +63,61 @@ static uint32_t extra_mix(uint32_t seed, const uint32_t *out) {
     (void)out; return seed;
 #endif
 }
+static uint64_t f64_bits(double v) { uint64_t u = 0; memcpy(&u, &v, 8); return u; }
+__attribute__((noinline))
+static uint64_t fp_libm_hash(double x, double y) {
+    double (*volatile p_sq)(double) = sqrt;
+    double (*volatile p_sn)(double) = sin;
+    double (*volatile p_cs)(double) = cos;
+    double r = p_sq(x), t = p_sn(x) + p_cs(x), fm = 0.0;
+#if defined(__x86_64__)
+    double (*volatile p_fl)(double) = floor;
+    double (*volatile p_ce)(double) = ceil;
+    double (*volatile p_tr)(double) = trunc;
+    double (*volatile p_ri)(double) = rint;
+    double (*volatile p_fm)(double, double, double) = fma;
+    r += p_fl(y) + p_ce(y) + p_tr(y) + p_ri(y);
+    volatile double ep = 1.0 + 0x1p-52, em = 1.0 - 0x1p-52;
+    fm = p_fm(ep, em, -1.0);
+#else
+    (void)y;
+#endif
+    uint64_t h = f64_bits(r) ^ (f64_bits(t) * 0x9e3779b97f4a7c15ULL) ^ f64_bits(fm);
+#if defined(__AVX2__) && defined(__FMA__)
+    volatile double va[4] = {25.0, 16.0, 4.0, 9.0}, vb[4] = {5.0, 4.0, 2.0, 2.0};
+    volatile double tbl[4] = {1.25, 2.5, 3.75, 5.0};
+    volatile int32_t vidx[4] = {2, 1, 3, 0};
+    __m256d a = _mm256_loadu_pd((const double *)va), b = _mm256_loadu_pd((const double *)vb);
+    __m256d q = _mm256_sqrt_pd(a);
+    __m256d d = _mm256_div_pd(_mm256_sub_pd(a, b), b);
+    __m256d f = _mm256_fmadd_pd(q, b, d);
+    __m128i idx = _mm_loadu_si128((const __m128i *)vidx);
+    __m256d g = _mm256_i32gather_pd((const double *)tbl, idx, 8);
+    __m256d m = _mm256_max_pd(f, g);
+    __m256d c = _mm256_cmp_pd(q, b, _CMP_GT_OQ);
+    __m256d rd = _mm256_round_pd(m, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m128 ps = _mm256_cvtpd_ps(_mm256_add_pd(rd, _mm256_and_pd(c, g)));
+    float out_f[4];
+    _mm_storeu_ps(out_f, ps);
+    for (int i = 0; i < 4; ++i) { uint32_t u = 0; memcpy(&u, &out_f[i], 4); h = (h * 1315423911ULL) ^ u; }
+#endif
+    return h;
+}
 int main(int argc, char **argv, char **envp) {
     const size_t n = 64;
     uint32_t *a = malloc(n * 4), *b = malloc(n * 4), *c = calloc(n, 4);
     if (!a || !b || !c) return 99;
     volatile uint32_t base = 17u;
+    volatile double fx = 1.25, fy = -2.75;
     for (size_t i = 0; i < n; ++i) { a[i] = (uint32_t)(i * 11u + base); b[i] = (uint32_t)(i * 23u + 5u); }
     uint32_t sum = vec_sum(a, b, c, n), chk = c[0] ^ c[n - 1], mix = extra_mix(sum, c);
+    uint64_t fph = fp_libm_hash(fx, fy);
     free(a); free(b); free(c);
     const char *tag = getenv("GONDELI_CI_TAG");
     int env_n = 0; for (char **e = envp; e && *e; ++e) env_n++;
-    char buf[160];
-    int len = snprintf(buf, sizeof(buf), "argc=%d arg1=%s tag=%s env=%d sum=%08x chk=%08x mix=%08x",
-                       argc, argc > 1 ? argv[1] : "-", tag ? tag : "-", env_n, sum, chk, mix);
+    char buf[192];
+    int len = snprintf(buf, sizeof(buf), "argc=%d arg1=%s tag=%s env=%d sum=%08x chk=%08x mix=%08x fp=%016llx",
+                       argc, argc > 1 ? argv[1] : "-", tag ? tag : "-", env_n, sum, chk, mix, (unsigned long long)fph);
     if (len <= 0 || (size_t)len >= sizeof(buf)) return 98;
     printf("%s\n", buf);
     return 42;
@@ -128,10 +172,21 @@ def _sleigh_dir() -> Path | str:
     return ""
 
 
+def _f64_bits(v: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", v))[0]
+
+
 def _expected_stdout(use_v3_mix: bool) -> str:
     out = [(((i * 11 + 17) + (i * 23 + 5)) ^ 0x5A5A3C3C) * 3 & 0xFFFFFFFF for i in range(64)]
     total, chk = sum(out) & 0xFFFFFFFF, out[0] ^ out[-1]
     mix = total
+    x, y = 1.25, -2.75
+    r, t, fm = math.sqrt(x), math.sin(x) + math.cos(x), 0.0
+    if use_v3_mix:
+        r += math.floor(y) + math.ceil(y) + math.trunc(y) + round(y)
+        fm = -(2.0**-104)  # exact fma(1 + 2^-52, 1 - 2^-52, -1) = -2^-104
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    fph = (_f64_bits(r) ^ ((_f64_bits(t) * 0x9E3779B97F4A7C15) & mask64) ^ _f64_bits(fm)) & mask64
     if use_v3_mix:
         v0 = out[:8]
         up = [out[0], out[1], out[8], out[9], out[4], out[5], out[12], out[13]]
@@ -139,7 +194,15 @@ def _expected_stdout(use_v3_mix: bool) -> str:
         prod = total * 0x9E3779B97F4A7C15
         rotr5 = ((total >> 5) | (total << 27)) & 0xFFFFFFFF
         mix = ((total & 0xFFFFF) ^ msk ^ (prod & 0xFFFFFFFF) ^ ((prod >> 64) & 0xFFFFFFFF) ^ (total >> (out[1] & 7)) ^ rotr5) & 0xFFFFFFFF
-    return f"argc=2 arg1={ARG_TOKEN} tag={ENV_TAG} env=1 sum={total:08x} chk={chk:08x} mix={mix:08x}\n"
+        a_v, b_v, idx_v, tbl = [25.0, 16.0, 4.0, 9.0], [5.0, 4.0, 2.0, 2.0], [2, 1, 3, 0], [1.25, 2.5, 3.75, 5.0]
+        for i in range(4):
+            q = math.sqrt(a_v[i])
+            f = q * b_v[i] + (a_v[i] - b_v[i]) / b_v[i]
+            g = tbl[idx_v[i]]
+            val = float(round(max(f, g))) + (g if q > b_v[i] else 0.0)
+            u = struct.unpack("<I", struct.pack("<f", val))[0]
+            fph = ((fph * 1315423911) ^ u) & mask64
+    return f"argc=2 arg1={ARG_TOKEN} tag={ENV_TAG} env=1 sum={total:08x} chk={chk:08x} mix={mix:08x} fp={fph:016x}\n"
 
 
 def _discover_cli() -> Path | None:
@@ -207,17 +270,21 @@ def _stage_sysroot(sysroot: Path, cc: str, spec: ArchSpec, interp_guest: str) ->
     interp_dst.parent.mkdir(parents=True, exist_ok=True)
     if not interp_dst.exists():
         shutil.copyfile(interp_host, interp_dst)
-    primary: Path | None = None
-    for rel_dir in spec.guest_libc_dirs:
-        dst = sysroot / rel_dir / "libc.so.6"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if not dst.exists():
-            if primary is None:
-                shutil.copyfile(libc_host, dst)
-                primary = dst
-            else:
-                os.link(primary, dst)
-        staged.append(f"/{rel_dir}/libc.so.6")
+    for lib_name in ("libc.so.6", "libm.so.6"):
+        lib_host = libc_host if lib_name == "libc.so.6" else _find_runtime_file(cc, spec, lib_name)
+        if not lib_host:
+            raise FileNotFoundError(f"missing runtime ELF {lib_name} for {spec.name}")
+        primary: Path | None = None
+        for rel_dir in spec.guest_libc_dirs:
+            dst = sysroot / rel_dir / lib_name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                if primary is None:
+                    shutil.copyfile(lib_host, dst)
+                    primary = dst
+                else:
+                    os.link(primary, dst)
+            staged.append(f"/{rel_dir}/{lib_name}")
     return staged
 
 
@@ -270,7 +337,7 @@ class TestCrossArchLinuxUser(unittest.TestCase):
         assert cc is not None
         out = self._root / f"workload_{spec.name}_{'static' if static else 'dyn'}.elf"
         if not out.is_file():
-            cmd = [cc, *spec.cflags, *(["-static"] if static else []), str(self._src), "-o", str(out)]
+            cmd = [cc, *spec.cflags, *(["-static"] if static else []), str(self._src), "-lm", "-o", str(out)]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 self._require_or_skip(f"{' '.join(cmd)} failed (rc={proc.returncode}): {proc.stderr.strip()}")

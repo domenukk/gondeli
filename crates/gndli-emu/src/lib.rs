@@ -33,6 +33,8 @@ mod linux_user_threads;
 pub mod mem;
 mod overlay_avx;
 mod overlay_avx_alu;
+mod overlay_avx_fp;
+mod overlay_avx_gather;
 mod overlay_avx_lane;
 pub mod overlay_handlers;
 mod overlay_rvv;

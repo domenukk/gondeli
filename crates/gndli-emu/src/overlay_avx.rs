@@ -2,8 +2,8 @@
 //! Architectural x86/x86-64 AVX (128-bit), AVX2 (256-bit), SSE3/SSSE3/SSE4, F16C, `MXCSR`, and
 //! `XGETBV` (`xinuse`) `CALLOTHER` user-op dispatch and system-state helpers.
 
-use gndli_core::{ArchId, Varnode};
-use gndli_sleigh::{ExecutionFidelity, IsaInfo};
+use gndli_core::{Address, ArchId, Varnode};
+use gndli_sleigh::{DecodedInst, ExecutionFidelity, IsaInfo, PcodeInst, PcodeOp};
 
 use crate::error::EmuExit;
 use crate::overlay_avx_alu::{
@@ -11,6 +11,10 @@ use crate::overlay_avx_alu::{
     eval_pbyte_shift_inlane, eval_phadd_sub, eval_phminposuw, eval_pmaddubsw, eval_pmaddwd,
     eval_pmuldq, eval_psadbw, eval_pshift, eval_pvar_shift,
 };
+use crate::overlay_avx_fp::{
+    FpWidth, cvt_fp_to_sint_bits, eval_scalar_pcode_bin, eval_sqrt_lane, try_handle_avx_fp_userop,
+};
+use crate::overlay_avx_gather::try_handle_avx_ext_userop;
 use crate::overlay_avx_lane::{
     eval_blend_imm, eval_blend_var, eval_broadcast, eval_pack_inlane, eval_palignr_inlane,
     eval_passthrough, eval_pmovext, eval_pshuf_words_inlane, eval_pshufb_inlane,
@@ -20,9 +24,11 @@ use crate::overlay_avx_lane::{
     eval_vpermilps, eval_vpermq, eval_vpextr, eval_vpinsr, eval_vshufpd, eval_vshufps,
 };
 use crate::overlay_handlers::{UserOpContext, UserOpOutcome};
-use crate::state::RoundingMode;
-use crate::value::{MAX_VALUE_BYTES, Value};
+use crate::state::{CpuState, FpConfig, RoundingMode};
+use crate::value::{MAX_VALUE_BYTES, Value, validate_width};
 
+/// Width of one 256-bit `YMM` vector register in bytes.
+pub(crate) const YMM_LANE_BYTES: usize = 32;
 /// Width of one 128-bit `XMM` vector lane in bytes.
 pub(crate) const XMM_LANE_BYTES: usize = 16;
 /// Width of one 64-bit quadword element in bytes.
@@ -33,6 +39,8 @@ pub(crate) const DWORD_BYTES: usize = 4;
 pub(crate) const WORD_BYTES: usize = 2;
 /// Width of one byte element.
 pub(crate) const BYTE_BYTES: usize = 1;
+/// Number of bits per byte.
+pub(crate) const BITS_PER_BYTE: usize = 8;
 /// Byte sign-bit mask (`0x80`).
 pub(crate) const MSB_U8: u8 = 0x80;
 /// `MXCSR` Rounding-Control shift (`bits [14:13]`).
@@ -40,11 +48,13 @@ pub(crate) const MXCSR_RC_SHIFT: u32 = 13;
 /// `MXCSR` Rounding-Control 2-bit mask.
 pub(crate) const MXCSR_RC_MASK: u32 = 0x3;
 
-const VEX_VEC_REGS_64: u64 = 16;
-const VEX_VEC_REGS_32: u64 = 8;
+/// Number of vector registers in 64-bit mode (`XMM0..=XMM15`).
+pub(crate) const VEX_VEC_REGS_64: u64 = 16;
+/// Number of vector registers in 32-bit mode (`XMM0..=XMM7`).
+pub(crate) const VEX_VEC_REGS_32: u64 = 8;
 const DEFAULT_MXCSR: u32 = 0x1f80;
 /// Default `XCR0` enabling x87 (`bit 0`), SSE (`bit 1`), and AVX `YMM_Hi128` (`bit 2`).
-const DEFAULT_XCR0: u64 = 0x0000_0007;
+pub(crate) const DEFAULT_XCR0: u64 = 0x0000_0007;
 const MAX_XGETBV_INDEX: u32 = 1;
 const MXCSR_DAZ_BIT: u32 = 1 << 6;
 const MXCSR_FTZ_BIT: u32 = 1 << 15;
@@ -76,15 +86,138 @@ pub(crate) struct TernaryVecArgs {
     pub(crate) mask: Value,
 }
 
-/// Returns the lane width in bytes (`4` or `8`) for AVX/AVX2 masked load/store userops so
+/// Narrow I/O handle bridging `Emulator` P-Code execution into AVX FP/gather helpers without
+/// widening `interp` visibility.
+pub(crate) trait AvxOpIo {
+    /// Static ISA metadata.
+    fn isa(&self) -> &IsaInfo;
+    /// Guest address of the instruction currently executing.
+    fn addr(&self) -> Address;
+    /// Read a P-Code input varnode (register, unique, constant, or RAM).
+    fn read_vn(&mut self, vn: Varnode) -> Result<Value, EmuExit>;
+    /// Write a P-Code output varnode, logging undo entries when active.
+    fn write_vn(&mut self, vn: Varnode, val: &Value) -> Result<(), EmuExit>;
+    /// Read `buf.len()` bytes from guest RAM via `SoftMmu` (running memory hooks/fault upgrade).
+    fn read_mem(&mut self, addr: Address, buf: &mut [u8], size: u32) -> Result<(), EmuExit>;
+    /// Mutable reference to the vCPU floating-point configuration and sticky flags.
+    fn fp_mut(&mut self) -> &mut FpConfig;
+    /// Record an architectural execution-fidelity event for `name`.
+    fn record_arch(&mut self, name: &str);
+}
+
+/// Per-lane masked store descriptor for `vmaskmov*`, `vpmaskmov*`, and `maskmovdqu`.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskedStoreSpec {
+    pub(crate) elem_bytes: usize,
+    pub(crate) mask_arg_idx: usize,
+}
+
+/// Returns the lane width and mask argument index for AVX/AVX2/SSE2 masked store userops so
 /// `Emulator::exec_pcode_op` can apply per-lane store masking without touching unmasked lanes.
 #[inline]
-pub(crate) fn masked_store_elem_bytes(name: &str) -> Option<usize> {
+pub(crate) fn masked_store_spec(name: &str) -> Option<MaskedStoreSpec> {
     match name {
-        "vmaskmovps_avx" | "vmaskmovps_avx2" | "vpmaskmovd_avx2" => Some(DWORD_BYTES),
-        "vmaskmovpd_avx" | "vmaskmovpd_avx2" | "vpmaskmovq_avx2" => Some(QWORD_BYTES),
+        "vmaskmovps_avx" | "vmaskmovps_avx2" | "vpmaskmovd_avx2" => Some(MaskedStoreSpec {
+            elem_bytes: DWORD_BYTES,
+            mask_arg_idx: 0,
+        }),
+        "vmaskmovpd_avx" | "vmaskmovpd_avx2" | "vpmaskmovq_avx2" => Some(MaskedStoreSpec {
+            elem_bytes: QWORD_BYTES,
+            mask_arg_idx: 0,
+        }),
+        "maskmovdqu" => Some(MaskedStoreSpec {
+            elem_bytes: BYTE_BYTES,
+            mask_arg_idx: 1,
+        }),
         _ => None,
     }
+}
+
+/// Geometry of the architectural x86 vector register bank (`XMM0`/`YMM0`/`ZMM0`).
+#[derive(Clone, Copy)]
+pub(crate) struct VecBankLayout {
+    pub(crate) base_offset: u64,
+    pub(crate) stride: u64,
+    pub(crate) width: u64,
+    pub(crate) reg_count: u64,
+}
+
+/// Compute the vector register bank layout for `isa`, if `XMM0` is declared.
+pub(crate) fn vec_bank_layout(isa: &IsaInfo) -> Option<VecBankLayout> {
+    let xmm0 = isa.registers.varnode_by_name("XMM0")?;
+    let stride = isa
+        .registers
+        .varnode_by_name("XMM1")
+        .map_or(XMM_LANE_BYTES as u64, |x1| {
+            x1.offset
+                .saturating_sub(xmm0.offset)
+                .max(XMM_LANE_BYTES as u64)
+        });
+    let width = isa
+        .registers
+        .varnode_by_name("ZMM0")
+        .or_else(|| isa.registers.varnode_by_name("YMM0"))
+        .map_or(u64::from(xmm0.size), |v| u64::from(v.size))
+        .min(stride)
+        .min(MAX_VALUE_BYTES as u64);
+    let reg_count = if isa.arch == ArchId::X86_64 {
+        VEX_VEC_REGS_64
+    } else {
+        VEX_VEC_REGS_32
+    };
+    Some(VecBankLayout {
+        base_offset: xmm0.offset,
+        stride,
+        width,
+        reg_count,
+    })
+}
+
+/// Return the architectural vector register index (`0..reg_count`) owning `vn` when `vn` starts at
+/// the low end of a vector slot in register space.
+pub(crate) fn vec_reg_index(isa: &IsaInfo, vn: Varnode) -> Option<u64> {
+    if vn.space != isa.register_space {
+        return None;
+    }
+    let layout = vec_bank_layout(isa)?;
+    let rel = vn.offset.checked_sub(layout.base_offset)?;
+    if rel < layout.stride.saturating_mul(layout.reg_count) && rel.is_multiple_of(layout.stride) {
+        Some(rel / layout.stride)
+    } else {
+        None
+    }
+}
+
+/// Return the full enclosing `ZMM`/`YMM` register varnode for a vector-slot register `vn`.
+pub(crate) fn enclosing_vec_varnode(isa: &IsaInfo, vn: Varnode) -> Option<Varnode> {
+    let layout = vec_bank_layout(isa)?;
+    let idx = vec_reg_index(isa, vn)?;
+    Some(Varnode {
+        space: isa.register_space,
+        offset: layout.base_offset + idx * layout.stride,
+        size: layout.width as u32,
+    })
+}
+
+/// Return the upper 32-bit slice `[63:32]` when `vn` is the low 32-bit alias of an x86-64 GPR.
+pub(crate) fn gpr32_upper_varnode(isa: &IsaInfo, vn: Varnode) -> Option<Varnode> {
+    if isa.arch != ArchId::X86_64 || vn.space != isa.register_space || vn.size != DWORD_BYTES as u32
+    {
+        return None;
+    }
+    for gpr in X64_GPR_NAMES {
+        if let Some(full) = isa.registers.varnode_by_name(gpr)
+            && full.offset == vn.offset
+            && full.size == QWORD_BYTES as u32
+        {
+            return Some(Varnode {
+                space: vn.space,
+                offset: vn.offset + DWORD_BYTES as u64,
+                size: DWORD_BYTES as u32,
+            });
+        }
+    }
+    None
 }
 
 /// Returns the upper register slice to zero when a Ghidra 12.2 VEX `*_avx`/`*_avx2`/`*_f16c`
@@ -101,56 +234,19 @@ pub(crate) fn vex_zero_extend_upper_varnode(
     if !(name.ends_with("_avx") || name.ends_with("_avx2") || name.ends_with("_f16c")) {
         return None;
     }
-    if out_vn.size == XMM_LANE_BYTES as u32 || out_vn.size == (XMM_LANE_BYTES * 2) as u32 {
-        let xmm0 = isa.registers.varnode_by_name("XMM0")?;
-        let stride = isa
-            .registers
-            .varnode_by_name("XMM1")
-            .map_or(XMM_LANE_BYTES as u64, |x1| {
-                x1.offset
-                    .saturating_sub(xmm0.offset)
-                    .max(XMM_LANE_BYTES as u64)
+    if out_vn.size == XMM_LANE_BYTES as u32 || out_vn.size == YMM_LANE_BYTES as u32 {
+        let full = enclosing_vec_varnode(isa, out_vn)?;
+        if out_vn.size < full.size {
+            return Some(Varnode {
+                space: out_vn.space,
+                offset: out_vn.offset + u64::from(out_vn.size),
+                size: full.size - out_vn.size,
             });
-        let width = isa
-            .registers
-            .varnode_by_name("ZMM0")
-            .or_else(|| isa.registers.varnode_by_name("YMM0"))
-            .map_or(u64::from(xmm0.size), |v| u64::from(v.size))
-            .min(stride)
-            .min(MAX_VALUE_BYTES as u64);
-        let reg_count = if isa.arch == ArchId::X86_64 {
-            VEX_VEC_REGS_64
-        } else {
-            VEX_VEC_REGS_32
-        };
-        if out_vn.offset >= xmm0.offset {
-            let rel = out_vn.offset - xmm0.offset;
-            if rel < stride.saturating_mul(reg_count)
-                && rel.is_multiple_of(stride)
-                && u64::from(out_vn.size) < width
-            {
-                return Some(Varnode {
-                    space: out_vn.space,
-                    offset: out_vn.offset + u64::from(out_vn.size),
-                    size: (width - u64::from(out_vn.size)) as u32,
-                });
-            }
         }
         return None;
     }
-    if isa.arch == ArchId::X86_64 && out_vn.size == DWORD_BYTES as u32 && name == "vextractps_avx" {
-        for gpr in X64_GPR_NAMES {
-            if let Some(vn) = isa.registers.varnode_by_name(gpr)
-                && vn.offset == out_vn.offset
-                && vn.size == QWORD_BYTES as u32
-            {
-                return Some(Varnode {
-                    space: out_vn.space,
-                    offset: out_vn.offset + DWORD_BYTES as u64,
-                    size: DWORD_BYTES as u32,
-                });
-            }
-        }
+    if name == "vextractps_avx" {
+        return gpr32_upper_varnode(isa, out_vn);
     }
     None
 }
@@ -207,6 +303,13 @@ pub(crate) fn try_handle_x86_avx_userop(
             )))));
         }
         _ => {}
+    }
+
+    if let Some(outcome) = try_handle_avx_fp_userop(name, args, out_len, ctx) {
+        return Ok(Some(outcome));
+    }
+    if let Some(outcome) = try_handle_avx_ext_userop(name, args, out_len, ctx)? {
+        return Ok(Some(outcome));
     }
 
     let result = if let Some(stem) = avx_stem(name) {
@@ -514,13 +617,13 @@ pub(crate) fn read_reg_u32_or_zero(ctx: &UserOpContext<'_>, name: &str) -> u32 {
     }
 }
 
-fn set_opt_reg(ctx: &mut UserOpContext<'_>, name: &str, val: u64) {
+pub(crate) fn set_opt_reg(ctx: &mut UserOpContext<'_>, name: &str, val: u64) {
     if ctx.isa.registers.by_name(name).is_some() {
         let _updated = ctx.cpu.set_reg(ctx.isa, name, u128::from(val));
     }
 }
 
-fn ensure_xcr0(ctx: &mut UserOpContext<'_>) -> u64 {
+pub(crate) fn ensure_xcr0(ctx: &mut UserOpContext<'_>) -> u64 {
     let current = match ctx.cpu.get_reg(ctx.isa, "XCR0") {
         Ok(v) => v as u64,
         Err(_missing) => 0,
@@ -581,9 +684,14 @@ fn eval_xgetbv(
 
 fn apply_ldmxcsr(val: u32, ctx: &mut UserOpContext<'_>) {
     set_opt_reg(ctx, "MXCSR", u64::from(val));
-    ctx.cpu.fp.daz = (val & MXCSR_DAZ_BIT) != 0;
-    ctx.cpu.fp.ftz = (val & MXCSR_FTZ_BIT) != 0;
-    ctx.cpu.fp.rounding_mode = match (val >> MXCSR_RC_SHIFT) & MXCSR_RC_MASK {
+    sync_mxcsr_to_fp(val, ctx.cpu);
+}
+
+/// Synchronize `MXCSR` control fields (`DAZ`, `FTZ`, rounding control) into `cpu.fp`.
+pub(crate) fn sync_mxcsr_to_fp(val: u32, cpu: &mut CpuState) {
+    cpu.fp.daz = (val & MXCSR_DAZ_BIT) != 0;
+    cpu.fp.ftz = (val & MXCSR_FTZ_BIT) != 0;
+    cpu.fp.rounding_mode = match (val >> MXCSR_RC_SHIFT) & MXCSR_RC_MASK {
         1 => RoundingMode::TowardNegative,
         2 => RoundingMode::TowardPositive,
         3 => RoundingMode::TowardZero,
@@ -630,4 +738,154 @@ fn eval_ptest(
     set_opt_reg(ctx, "PF", 0);
     set_opt_reg(ctx, "SF", 0);
     UserOpOutcome::Continue(None)
+}
+
+fn read_src1_xmm(io: &mut dyn AvxOpIo, s1: Varnode) -> Result<Value, EmuExit> {
+    io.read_vn(Varnode {
+        space: io.isa().register_space,
+        offset: s1.offset,
+        size: XMM_LANE_BYTES as u32,
+    })
+}
+
+fn write_zmm_scalar(
+    io: &mut dyn AvxOpIo,
+    zmm_dst: Varnode,
+    src1_xmm: Value,
+    elem: usize,
+    low: u64,
+) -> Result<(), EmuExit> {
+    let mut xmm = src1_xmm.zext(XMM_LANE_BYTES as u8);
+    write_lane_u64(xmm.as_le_bytes_mut(), 0, elem, low);
+    let full = enclosing_vec_varnode(io.isa(), zmm_dst).unwrap_or(zmm_dst);
+    let len = validate_width(full.size as usize)
+        .map_err(|e| EmuExit::HostTrap(format!("{}: {e}", io.addr())))?;
+    io.write_vn(full, &xmm.zext(len))
+}
+
+/// Fix Ghidra 12.2 `VSQRT{SS,SD}` swapped source operands (`x86-64.sla` reads `SRC1` instead of `SRC2`).
+pub(crate) fn try_exec_vsqrt_scalar(
+    dec: &DecodedInst,
+    i: usize,
+    inst: &PcodeInst,
+    io: &mut dyn AvxOpIo,
+) -> Result<Option<usize>, EmuExit> {
+    let isa = io.isa();
+    let Some(&s1) = inst.inputs.first() else {
+        return Ok(None);
+    };
+    let Some(prev) = i.checked_sub(1).and_then(|k| dec.ops.get(k)) else {
+        return Ok(None);
+    };
+    let Some(copy_vn) = prev.output else {
+        return Ok(None);
+    };
+    let Some(zext) = dec.ops.get(i + 2) else {
+        return Ok(None);
+    };
+    let Some(zmm) = zext.output else {
+        return Ok(None);
+    };
+    if vec_reg_index(isa, s1).is_none()
+        || prev.op != PcodeOp::Copy
+        || copy_vn.space != isa.unique_space
+        || copy_vn.size != XMM_LANE_BYTES as u32
+        || zext.op != PcodeOp::IntZExt
+        || zmm.space != isa.register_space
+    {
+        return Ok(None);
+    }
+    let src1_xmm = read_src1_xmm(io, s1)?;
+    let s2_vn = Varnode {
+        space: copy_vn.space,
+        offset: copy_vn.offset,
+        size: s1.size,
+    };
+    let res = eval_sqrt_lane(io.read_vn(s2_vn)?.as_u64(), s1.size as u8, io.fp_mut());
+    write_zmm_scalar(io, zmm, src1_xmm, s1.size as usize, res)?;
+    Ok(Some(dec.ops.len()))
+}
+
+/// Fix Ghidra 12.2 scalar `V{ADD,SUB,MUL}{SS,SD}` zeroing `XMM_dst[127:32/64]` instead of copying `SRC1`.
+pub(crate) fn try_exec_scalar_vex(
+    dec: &DecodedInst,
+    i: usize,
+    inst: &PcodeInst,
+    io: &mut dyn AvxOpIo,
+) -> Result<Option<usize>, EmuExit> {
+    let isa = io.isa();
+    let Some(&s1) = inst.inputs.first() else {
+        return Ok(None);
+    };
+    let Some(&s2) = inst.inputs.get(1) else {
+        return Ok(None);
+    };
+    let Some(tmp) = inst.output else {
+        return Ok(None);
+    };
+    let Some(zext) = dec.ops.get(i + 1) else {
+        return Ok(None);
+    };
+    let Some(zmm) = zext.output else {
+        return Ok(None);
+    };
+    if vec_reg_index(isa, s1).is_none()
+        || tmp.space != isa.unique_space
+        || zext.op != PcodeOp::IntZExt
+        || zext.inputs.first() != Some(&tmp)
+        || zmm.space != isa.register_space
+    {
+        return Ok(None);
+    }
+    let w = if s1.size as usize == DWORD_BYTES {
+        FpWidth::F32
+    } else {
+        FpWidth::F64
+    };
+    let src1_xmm = read_src1_xmm(io, s1)?;
+    let a = io.read_vn(s1)?.as_u64();
+    let b = io.read_vn(s2)?.as_u64();
+    let res = eval_scalar_pcode_bin(inst.op, a, b, w, io.fp_mut());
+    write_zmm_scalar(io, zmm, src1_xmm, s1.size as usize, res)?;
+    Ok(Some(dec.ops.len()))
+}
+
+/// Fix Ghidra 12.2 `VCVTSD2SI r64` (missing `FloatTrunc`), `VCVT*2SI r32` upper-32 zeroing,
+/// and Intel indefinite integer sentinel (`0x8000_0000` / `0x8000_0000_0000_0000`) on overflow.
+pub(crate) fn try_exec_cvt_int(
+    dec: &DecodedInst,
+    i: usize,
+    inst: &PcodeInst,
+    truncate: bool,
+    io: &mut dyn AvxOpIo,
+) -> Result<Option<usize>, EmuExit> {
+    let Some(out) = inst.output else {
+        return Ok(None);
+    };
+    let Some(&src_vn) = inst.inputs.first() else {
+        return Ok(None);
+    };
+    let sb = src_vn.size as usize;
+    let db = out.size as usize;
+    let is_last = i + 1 == dec.ops.len();
+    if inst.op == PcodeOp::FloatRound
+        && (!is_last || out.space != io.isa().register_space || sb != QWORD_BYTES)
+    {
+        return Ok(None);
+    }
+    if (sb != DWORD_BYTES && sb != QWORD_BYTES) || (db != DWORD_BYTES && db != QWORD_BYTES) {
+        return Ok(None);
+    }
+    let src = io.read_vn(src_vn)?.as_u64();
+    let sw = if sb == DWORD_BYTES {
+        FpWidth::F32
+    } else {
+        FpWidth::F64
+    };
+    let res = cvt_fp_to_sint_bits(src, sw, db, truncate, io.fp_mut());
+    io.write_vn(out, &Value::from_u64(res, db as u8))?;
+    if is_last && let Some(hi) = gpr32_upper_varnode(io.isa(), out) {
+        io.write_vn(hi, &Value::zero(DWORD_BYTES as u8))?;
+    }
+    Ok(Some(i + 1))
 }
