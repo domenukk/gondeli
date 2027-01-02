@@ -513,9 +513,49 @@ const PPC64_TOC_REG: &str = "r2";
 /// PPC64 ELFv2 global-entry register.
 const PPC64_ENTRY_REG: &str = "r12";
 
+/// Maximum nested `#!` shebang script interpreter hops (`ELOOP` beyond this).
+const MAX_SHEBANG_DEPTH: usize = 4;
+const ELOOP: i64 = -40;
+
 impl LinuxUserEnv {
+    /// Resolve an `execve` target (including recursive `#!` shebang scripts) returning
+    /// `(elf_bytes, rewritten_argv)`.
+    pub(crate) fn resolve_exec_target(
+        &self,
+        initial_path: &str,
+        initial_argv: Vec<String>,
+    ) -> Result<(Vec<u8>, Vec<String>), i64> {
+        let mut cur_path = initial_path.to_string();
+        let mut cur_argv = if initial_argv.is_empty() {
+            vec![cur_path.clone()]
+        } else {
+            initial_argv
+        };
+        for _ in 0..=MAX_SHEBANG_DEPTH {
+            let bytes = self.resolve_exec_image(&cur_path)?;
+            if !crate::linux_user_proc::is_shebang_script(&bytes) {
+                return Ok((bytes, cur_argv));
+            }
+            let Some((interp, opt_arg)) = crate::linux_user_proc::parse_shebang(&bytes) else {
+                return Err(ENOEXEC);
+            };
+            let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
+            next_argv.push(interp.clone());
+            if let Some(arg) = opt_arg {
+                next_argv.push(arg);
+            }
+            next_argv.push(cur_path);
+            if cur_argv.len() > 1 {
+                next_argv.extend(cur_argv.into_iter().skip(1));
+            }
+            cur_path = interp;
+            cur_argv = next_argv;
+        }
+        Err(ELOOP)
+    }
+
     /// Resolve an `execve` target: registered in-memory images first, then guest files /
-    /// the confined sysroot (when configured). Errors are negated errnos (`ENOENT`, ...).
+    /// `CowVfs` / the confined sysroot (when configured). Errors are negated errnos.
     pub(crate) fn resolve_exec_image(&self, path: &str) -> Result<Vec<u8>, i64> {
         if let Some(image) = self.procs.exec_images.get(path) {
             return Ok(image.clone());
@@ -606,6 +646,35 @@ impl LinuxUserEnv {
         isa: &IsaInfo,
         req: &ElfExecRequest<'_>,
     ) -> Result<ElfLoadReport, ElfLoadError> {
+        if crate::linux_user_proc::is_shebang_script(req.image) {
+            let Some((interp_path, opt_arg)) = crate::linux_user_proc::parse_shebang(req.image)
+            else {
+                return Err(ElfLoadError::BadMainImage { errno: ENOEXEC });
+            };
+            let script_path = req.argv.first().copied().unwrap_or("/script");
+            let mut argv_owned: Vec<String> = Vec::with_capacity(req.argv.len() + 2);
+            argv_owned.push(interp_path.clone());
+            if let Some(arg) = opt_arg {
+                argv_owned.push(arg);
+            }
+            argv_owned.push(script_path.to_string());
+            for a in req.argv.iter().skip(1) {
+                argv_owned.push((*a).to_string());
+            }
+            let (resolved_bytes, final_argv) =
+                self.resolve_exec_target(&interp_path, argv_owned)
+                    .map_err(|errno| ElfLoadError::InterpreterUnavailable {
+                        path: interp_path,
+                        errno,
+                    })?;
+            let argv_refs: Vec<&str> = final_argv.iter().map(String::as_str).collect();
+            let sub_req = ElfExecRequest {
+                image: &resolved_bytes,
+                argv: &argv_refs,
+                envp: req.envp,
+            };
+            return self.load_elf_executable(cpu, mmu, isa, &sub_req);
+        }
         let space = isa.default_space;
         let main_info = validate_elf_for_isa(req.image, isa)
             .map_err(|errno| ElfLoadError::BadMainImage { errno })?;
@@ -619,6 +688,13 @@ impl LinuxUserEnv {
             None => None,
             Some(path) => Some(self.place_interpreter(mmu, isa, path, &main_plan)?),
         };
+        let total_new_pages = main_plan.page_perms.len()
+            + interp.as_ref().map_or(0, |p| p.plan.page_perms.len())
+            + (EXEC_STACK_SIZE as usize / PAGE_SIZE);
+        let needed_bytes = (total_new_pages as u64).saturating_mul(PAGE_SIZE as u64);
+        if self.check_ram_budget(mmu, needed_bytes).is_err() {
+            return Err(ElfLoadError::BadMainImage { errno: ENOMEM });
+        }
         let map_err =
             |errno: i64| ElfLoadError::Map(format!("segment mapping failed (errno {errno})"));
         apply_elf_plan(&main_plan, req.image, mmu, space).map_err(map_err)?;

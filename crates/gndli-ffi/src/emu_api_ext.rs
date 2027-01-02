@@ -234,6 +234,23 @@ pub unsafe extern "C" fn gndli_emu_set_userop_hook(
     })
 }
 
+/// Configure canonical Safe Mode, rootfs tarball, mock networking, resource limits, and Lua hooks.
+///
+/// # Safety
+/// `opts_json` must be a valid NUL-terminated UTF-8 JSON object string.
+// SAFETY: Exported symbol name is unique to the `gndli_` C ABI namespace.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gndli_emu_set_safe_mode_json(
+    handle: u64,
+    opts_json: *const c_char,
+) -> i32 {
+    ffi_try(|| {
+        // SAFETY: Caller guarantees `opts_json` is a valid C string if non-null.
+        let (text, _a, _l) = unsafe { read_required_cstr(opts_json, "opts_json") }?;
+        with_emu(handle, |e| e.set_safe_mode_json(text))
+    })
+}
+
 /// Configure inline sanitizers (`msan_uninit`, `asan_heap`, `shadow_call_stack`, etc.) via JSON.
 ///
 /// # Safety

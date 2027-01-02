@@ -634,3 +634,359 @@ impl ParallelMttcg {
         })
     }
 }
+
+/// Disposition returned by [`MttcgHostHooks::on_host_trap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub enum MttcgTrapDisposition {
+    /// Continue executing the remaining budget of the trapping chip in the current round.
+    Continue,
+    /// Stop the entire parallel batch after the current round barrier completes.
+    StopCluster,
+}
+
+/// Bitmask of peer slot indices (relative to the `chip_ids` slice passed to
+/// [`run_machine_chips_parallel`]) requiring a TLB flush before their next slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub struct MttcgTlbShootdownMask(pub u64);
+
+/// Structured outcome returned by [`MttcgHostHooks::on_host_trap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub struct MttcgTrapOutcome {
+    /// Whether execution should continue or stop the cluster batch.
+    pub disposition: MttcgTrapDisposition,
+    /// Peer slots requiring a TLB flush before their next instruction slice.
+    pub tlb_shootdown: MttcgTlbShootdownMask,
+}
+
+/// Generic host callbacks invoked concurrently by [`run_machine_chips_parallel`] worker threads.
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub trait MttcgHostHooks: Send + Sync {
+    /// Poll timers, IPIs, and interrupt controller lines for `chip_id` before running a slice.
+    fn poll_irqs(&self, chip_id: ChipId, chip: &mut Chip) -> Result<(), SysError>;
+
+    /// Service a `SysExit::HostTrap` directly on the trapping worker thread.
+    fn on_host_trap(
+        &self,
+        chip_id: ChipId,
+        chip: &mut Chip,
+        reason: &str,
+    ) -> Result<MttcgTrapOutcome, SysError>;
+
+    /// Optional callback invoked after each round's slice completes for `chip_id`.
+    fn on_round_end(
+        &self,
+        _chip_id: ChipId,
+        _chip: &mut Chip,
+        _executed: u64,
+    ) -> Result<(), SysError> {
+        Ok(())
+    }
+
+    /// Return `true` when an offline secondary core should be woken by the caller between batches.
+    fn has_pending_wakeups(&self) -> bool {
+        false
+    }
+}
+
+/// Summary returned by [`run_machine_chips_parallel`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub struct MachineParallelReport {
+    /// Barrier-synchronized rounds executed before stopping or exhausting `rounds`.
+    pub rounds_executed: u64,
+    /// Retired instructions per participating chip during this batch.
+    pub per_chip_insns: BTreeMap<ChipId, u64>,
+    /// Final [`SysExit`] status per participating chip.
+    pub per_chip_exit: BTreeMap<ChipId, SysExit>,
+    /// `true` when every participating chip ended in `WFI`/`WFE` wait state.
+    pub all_waiting_for_irq: bool,
+    /// `true` when a hook requested [`MttcgTrapDisposition::StopCluster`], a wakeup became
+    /// pending, or any chip returned a terminal exit.
+    pub stop_requested: bool,
+}
+
+const MAX_PARALLEL_MACHINE_CHIPS: usize = 64;
+
+struct MachineWorkerSlot<'a> {
+    slot_idx: usize,
+    id: ChipId,
+    chip: &'a mut Chip,
+}
+
+struct MachineWorkerOutcome {
+    id: ChipId,
+    result: Result<MachineWorkerStats, SysError>,
+}
+
+struct MachineWorkerStats {
+    insns: u64,
+    exit: SysExit,
+    rounds: u64,
+}
+
+struct SharedParallelCtrl<'a> {
+    barrier: &'a AbortableBarrier,
+    stop: &'a std::sync::atomic::AtomicBool,
+    all_wfi_flag: &'a std::sync::atomic::AtomicBool,
+    waiting_mask: &'a AtomicU64,
+    flush_epochs: &'a [AtomicU64],
+    full_mask: u64,
+}
+
+fn flush_peer_tlb_epochs(flush_epochs: &[AtomicU64], self_slot: usize, mask: u64) {
+    for (idx, epoch) in flush_epochs.iter().enumerate() {
+        if idx != self_slot && (mask & (1u64 << idx)) != 0 {
+            let _prev = epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+fn run_single_parallel_round(
+    slot_idx: usize,
+    id: ChipId,
+    chip: &mut Chip,
+    budget: u64,
+    hooks: &dyn MttcgHostHooks,
+    ctrl: &SharedParallelCtrl<'_>,
+    seen_flush_epoch: &mut u64,
+) -> Result<SysExit, SysError> {
+    let cur_epoch = ctrl.flush_epochs[slot_idx].load(Ordering::Acquire);
+    if cur_epoch != *seen_flush_epoch {
+        *seen_flush_epoch = cur_epoch;
+        chip.flush_all_tlbs()?;
+    }
+    let _smc = chip.sync_shared_ram_smc()?;
+    chip.poll_peripheral_irqs()?;
+    hooks.poll_irqs(id, chip)?;
+    if chip.is_halted() {
+        return Ok(SysExit::Halted);
+    }
+    if chip.is_waiting_for_irq() {
+        return Ok(SysExit::QuantumLimit);
+    }
+    let mut rem = budget;
+    let mut last_exit = SysExit::QuantumLimit;
+    while rem > 0 && !ctrl.stop.load(Ordering::Acquire) {
+        let before = chip.emu().icount();
+        let exit = chip.run_instructions(rem)?;
+        let delta = chip.emu().icount().saturating_sub(before).max(1);
+        rem = rem.saturating_sub(delta);
+        match exit {
+            SysExit::HostTrap { reason, .. } => {
+                let outcome = hooks.on_host_trap(id, chip, &reason)?;
+                if outcome.tlb_shootdown.0 != 0 {
+                    flush_peer_tlb_epochs(ctrl.flush_epochs, slot_idx, outcome.tlb_shootdown.0);
+                }
+                if outcome.disposition == MttcgTrapDisposition::StopCluster {
+                    ctrl.stop.store(true, Ordering::Release);
+                    last_exit = SysExit::QuantumLimit;
+                    break;
+                }
+                let latest = ctrl.flush_epochs[slot_idx].load(Ordering::Acquire);
+                if latest != *seen_flush_epoch {
+                    *seen_flush_epoch = latest;
+                    chip.flush_all_tlbs()?;
+                }
+            }
+            SysExit::QuantumLimit => {
+                hooks.poll_irqs(id, chip)?;
+                last_exit = SysExit::QuantumLimit;
+                if chip.is_waiting_for_irq() || rem > 0 {
+                    break;
+                }
+            }
+            other => {
+                last_exit = other;
+                ctrl.stop.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+    Ok(last_exit)
+}
+
+/// Execute the selected `chip_ids` inside `machine` concurrently across `std::thread::scope` OS
+/// threads for up to `rounds` barrier-synchronized rounds of `insns_per_round` instructions each,
+/// without removing chips from `machine`.
+///
+/// Supports up to `64` participating chips, concurrent `SysExit::HostTrap` dispatch on trapping
+/// workers, atomic cross-chip TLB shootdown epochs, early exit on all-`WFI` (so the caller can
+/// advance shared timers), and early exit when [`MttcgHostHooks::has_pending_wakeups`] triggers.
+// PUBLIC-SDK: re-exported by `gndli_system` for external multi-chip parallel runners.
+pub fn run_machine_chips_parallel(
+    machine: &mut crate::machine::Machine,
+    coordinator: &Arc<MttcgCoordinator>,
+    chip_ids: &[ChipId],
+    rounds: u64,
+    insns_per_round: u64,
+    hooks: &dyn MttcgHostHooks,
+) -> Result<MachineParallelReport, SysError> {
+    use std::sync::atomic::AtomicBool;
+
+    if chip_ids.is_empty() || rounds == 0 {
+        return Ok(MachineParallelReport::default());
+    }
+    if chip_ids.len() > MAX_PARALLEL_MACHINE_CHIPS {
+        return Err(SysError::InvalidConfig(format!(
+            "run_machine_chips_parallel supports at most {MAX_PARALLEL_MACHINE_CHIPS} chips, got {}",
+            chip_ids.len()
+        )));
+    }
+    let mut slot_by_id = BTreeMap::new();
+    for (idx, &id) in chip_ids.iter().enumerate() {
+        if !machine.chips.contains_key(&id) {
+            return Err(SysError::UnknownChip(id));
+        }
+        if slot_by_id.insert(id, idx).is_some() {
+            return Err(SysError::InvalidConfig(format!(
+                "duplicate chip {id} in run_machine_chips_parallel"
+            )));
+        }
+    }
+    let n = chip_ids.len();
+    let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let budget = insns_per_round.max(1);
+    let barrier = AbortableBarrier::new(n);
+    let stop = AtomicBool::new(false);
+    let all_wfi_flag = AtomicBool::new(false);
+    let waiting_mask = AtomicU64::new(0);
+    let flush_epochs: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+    let ctrl = SharedParallelCtrl {
+        barrier: &barrier,
+        stop: &stop,
+        all_wfi_flag: &all_wfi_flag,
+        waiting_mask: &waiting_mask,
+        flush_epochs: &flush_epochs,
+        full_mask,
+    };
+
+    let mut work: Vec<MachineWorkerSlot<'_>> = machine
+        .chips
+        .iter_mut()
+        .filter_map(|(&id, chip)| {
+            slot_by_id
+                .get(&id)
+                .map(|&slot_idx| MachineWorkerSlot { slot_idx, id, chip })
+        })
+        .collect();
+    let mut outcomes = Vec::with_capacity(n);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n);
+        for slot in work.drain(..) {
+            let coord = Arc::clone(coordinator);
+            let ctrl_ref = &ctrl;
+            handles.push(scope.spawn(move || {
+                let mut guard = BarrierAbortGuard {
+                    barrier: ctrl_ref.barrier,
+                    armed: true,
+                };
+                let mut err = coord.preregister_sync_core(u32::from(slot.id.0)).err();
+                let start_ic = slot.chip.emu().icount();
+                let mut last_exit = SysExit::QuantumLimit;
+                let mut seen_epoch = 0u64;
+                let mut rounds_done = 0u64;
+                for _ in 0..rounds {
+                    if !ctrl_ref.barrier.wait() {
+                        break;
+                    }
+                    if slot.slot_idx == 0 {
+                        ctrl_ref.waiting_mask.store(0, Ordering::Relaxed);
+                    }
+                    if !ctrl_ref.barrier.wait() {
+                        break;
+                    }
+                    if ctrl_ref.stop.load(Ordering::Acquire)
+                        || ctrl_ref.all_wfi_flag.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    let round_start = slot.chip.emu().icount();
+                    if err.is_none() && matches!(last_exit, SysExit::QuantumLimit) {
+                        match run_single_parallel_round(
+                            slot.slot_idx,
+                            slot.id,
+                            slot.chip,
+                            budget,
+                            hooks,
+                            ctrl_ref,
+                            &mut seen_epoch,
+                        ) {
+                            Ok(ex) => last_exit = ex,
+                            Err(e) => {
+                                err = Some(e);
+                                ctrl_ref.stop.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    let round_delta = slot.chip.emu().icount().saturating_sub(round_start);
+                    if err.is_none()
+                        && let Err(e) = hooks.on_round_end(slot.id, slot.chip, round_delta)
+                    {
+                        err = Some(e);
+                        ctrl_ref.stop.store(true, Ordering::Release);
+                    }
+                    if slot.chip.is_waiting_for_irq() || slot.chip.is_halted() {
+                        let _prev = ctrl_ref
+                            .waiting_mask
+                            .fetch_or(1u64 << slot.slot_idx, Ordering::AcqRel);
+                    }
+                    rounds_done = rounds_done.saturating_add(1);
+                    if !ctrl_ref.barrier.wait() {
+                        break;
+                    }
+                    if slot.slot_idx == 0 {
+                        if ctrl_ref.waiting_mask.load(Ordering::Acquire) == ctrl_ref.full_mask {
+                            ctrl_ref.all_wfi_flag.store(true, Ordering::Release);
+                        }
+                        if hooks.has_pending_wakeups() {
+                            ctrl_ref.stop.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                guard.armed = false;
+                let insns = slot.chip.emu().icount().saturating_sub(start_ic);
+                MachineWorkerOutcome {
+                    id: slot.id,
+                    result: match err {
+                        Some(e) => Err(e),
+                        None => Ok(MachineWorkerStats {
+                            insns,
+                            exit: last_exit,
+                            rounds: rounds_done,
+                        }),
+                    },
+                }
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(out) => outcomes.push(out),
+                Err(_panic) => {
+                    return Err(SysError::InvalidConfig(
+                        "parallel machine worker thread panicked".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut report = MachineParallelReport {
+        rounds_executed: 0,
+        per_chip_insns: BTreeMap::new(),
+        per_chip_exit: BTreeMap::new(),
+        all_waiting_for_irq: all_wfi_flag.load(Ordering::Acquire),
+        stop_requested: stop.load(Ordering::Acquire),
+    };
+    for out in outcomes {
+        let stats = out.result?;
+        report.rounds_executed = report.rounds_executed.max(stats.rounds);
+        let _p1 = report.per_chip_insns.insert(out.id, stats.insns);
+        let _p2 = report.per_chip_exit.insert(out.id, stats.exit);
+    }
+    Ok(report)
+}

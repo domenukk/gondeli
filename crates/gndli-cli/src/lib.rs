@@ -259,18 +259,55 @@ fn run_inner<W: Write, E: Write>(
     }
     if let CliCommand::Run(ref r) = parsed
         && r.sandbox.is_secure()
-        && (r.host_fs || r.sysroot.is_some() || r.rw_sysroot.is_some())
+        && let Err(cli_err) = commands_run::validate_run_safe_policy(r)
     {
-        let cli_err = CliError::runtime(
-            "sandbox violation: host filesystem sysroot access is denied in --secure mode",
-        );
         report_error(&cli_err, json_errors, err);
         return cli_err.exit_code();
+    }
+    if let CliCommand::Sys(ref s) = parsed
+        && s.sandbox.is_secure()
+    {
+        let sys_err = if s.jit {
+            Some(CliError::runtime(
+                "sandbox violation: JIT execution (--jit) is forbidden in --secure mode",
+            ))
+        } else if !s.plugins.is_empty() {
+            s.sandbox
+                .check_dynamic_plugins()
+                .err()
+                .map(|err| CliError::runtime(err.to_string()))
+        } else if s.gdb.is_some() {
+            Some(CliError::runtime(
+                "sandbox violation: --gdb TCP listener is forbidden in --secure mode",
+            ))
+        } else if s.workbench_ws.is_some() {
+            Some(CliError::runtime(
+                "sandbox violation: --workbench-ws is forbidden in --secure mode",
+            ))
+        } else if s.tap.is_some() {
+            Some(CliError::runtime(
+                "sandbox violation: host TAP interface (--tap) is forbidden in --secure mode",
+            ))
+        } else if s.slirp {
+            Some(CliError::runtime(
+                "sandbox violation: host SLIRP network egress (--slirp) is forbidden in --secure mode",
+            ))
+        } else if s.share_9p.is_some() {
+            Some(CliError::runtime(
+                "sandbox violation: host 9p share (--share-9p) is forbidden in --secure mode",
+            ))
+        } else {
+            None
+        };
+        if let Some(cli_err) = sys_err {
+            report_error(&cli_err, json_errors, err);
+            return cli_err.exit_code();
+        }
     }
     let secure_lua_obs = match &parsed {
         CliCommand::Emu(e) if e.sandbox.is_secure() => Some((&e.obs, true)),
         CliCommand::Sys(s) if s.sandbox.is_secure() => Some((&s.obs, true)),
-        CliCommand::Run(r) if r.sandbox.is_secure() => Some((&r.obs, false)),
+        CliCommand::Run(r) if r.sandbox.is_secure() => Some((&r.obs, true)),
         CliCommand::World(crate::args_world::WorldCommand::Run(w)) if w.sandbox.is_secure() => {
             Some((&w.obs, false))
         }
@@ -278,7 +315,7 @@ fn run_inner<W: Write, E: Write>(
         _ => None,
     };
     if let Some((obs, supports_lua)) = secure_lua_obs {
-        if (obs.lua_script.is_some() || obs.lua_dir.is_some())
+        if (obs.has_lua() || obs.lua_dir.is_some())
             && let Err(cli_err) = obs::check_lua_sandbox_policy(
                 obs.lua_dir.is_some(),
                 gndli_agent::SandboxMode::Secure,
@@ -288,9 +325,9 @@ fn run_inner<W: Write, E: Write>(
             return cli_err.exit_code();
         }
         if supports_lua
-            && let Some(ref script) = obs.lua_script
+            && let Some(label) = obs.lua_label()
             && let Err(cli_err) = commands_v2::check_lua_cli_allowed(
-                script,
+                &label,
                 obs.lua_dir.is_some(),
                 gndli_agent::SandboxMode::Secure,
             )

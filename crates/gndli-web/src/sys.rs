@@ -540,6 +540,13 @@ impl Workbench {
             let mut cmdline = cmdline_override
                 .unwrap_or_else(|| board.default_cmdline())
                 .to_string();
+            if initrd.is_some()
+                && cmdline_override.is_none()
+                && !cmdline.contains("rdinit=")
+                && !cmdline.is_empty()
+            {
+                cmdline.push_str(" rdinit=/init");
+            }
             if board == SysBoard::X86_64Pc {
                 let mmio_args = virtio_mmio_cmdline_args(&machine);
                 if !mmio_args.is_empty() {
@@ -667,7 +674,6 @@ impl Workbench {
             .unwrap_or(DEFAULT_SYS_RUN_INSNS)
             .clamp(1, MAX_WEB_SYS_INSNS);
 
-        let has_io_ports = self.sys_state.board == Some(SysBoard::X86_64Pc);
         let step = {
             let machine = self
                 .sys_state
@@ -683,23 +689,6 @@ impl Workbench {
                     insns: after.saturating_sub(before),
                     halted: machine.is_halted(),
                     waiting_for_irq: machine.is_waiting_for_irq(),
-                }
-            } else if has_io_ports {
-                // `x86_64_pc` needs internal `tick_io_ports`; invoke `run_quanta` once per slice
-                // so `build_report` computes `state_digest` at most once instead of per quantum.
-                let q_ps = machine.time().quantum_ps();
-                let clock_hz = machine
-                    .chip(ChipId(0))
-                    .map_or(FALLBACK_CPU_CLOCK_HZ, |c| c.clock_hz());
-                let per_q = VirtualTimeDomain::ps_to_cycles(q_ps, clock_hz).max(1);
-                let eff_q = quanta.min(max_insns.div_ceil(per_q).max(1));
-                let report = machine.run_quanta(eff_q)?;
-                let after = machine.chip(ChipId(0)).map_or(before, |c| c.emu().icount());
-                SysStepOutcome {
-                    exit: report.exit.to_string(),
-                    insns: after.saturating_sub(before),
-                    halted: report.halted,
-                    waiting_for_irq: report.waiting_for_irq,
                 }
             } else {
                 // Drive the single-chip quantum loop directly via public helpers to avoid
@@ -731,6 +720,7 @@ impl Workbench {
                         chip.bus_mut()
                             .tick_all(now)
                             .map_err(gndli_system::SysError::Bus)?;
+                        chip.tick_platform(now);
                     }
                     if machine.is_halted() {
                         last_exit = "halted".to_string();
@@ -745,13 +735,12 @@ impl Workbench {
                     total_delta = total_delta.saturating_add(rep_after.saturating_sub(rep_before));
                     let _next = machine.time_mut().advance_quantum();
                     let halted_now = machine.is_halted();
-                    let waiting_now = machine.is_waiting_for_irq();
                     last_exit = if halted_now {
                         "halted".to_string()
                     } else {
                         exit.to_string()
                     };
-                    if halted_now || waiting_now || !matches!(exit, SysExit::QuantumLimit) {
+                    if halted_now || !matches!(exit, SysExit::QuantumLimit) {
                         break;
                     }
                 }

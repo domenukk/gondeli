@@ -14,6 +14,8 @@ pub(super) fn is_input_file_flag(cmd: &CliCommand, flag: &str) -> bool {
             | "--kernel"
             | "--initrd"
             | "--dtb"
+            | "--rootfs"
+            | "--lua"
             | "--lua-script"
             | "--lua-path"
             | "--from-snapshot"
@@ -204,7 +206,9 @@ const VALUE_FLAG_GROUPS: &[&[&str]] = &[
     &["--oracle-case", "--prune-older-than"],
     &["--oracle-timeout-ms", "--sysroot", "--rw-sysroot"],
     &["--gdb-source", "--hook", "--max-prefix", "--max-gadgets"],
-    &["--manifest", "--lua-dir"],
+    &["--manifest", "--lua-dir", "--lua", "--rootfs", "--net"],
+    &["--max-steps", "--max-ram-mb", "--max-vfs-mb", "--max-fds"],
+    &["--max-procs", "--max-output-bytes", "--tap", "--share-9p"],
 ];
 
 fn flag_takes_value(flag: &str) -> bool {
@@ -212,6 +216,9 @@ fn flag_takes_value(flag: &str) -> bool {
 }
 
 pub(crate) fn flag_takes_value_for(subcmd: Option<&str>, flag: &str) -> bool {
+    if subcmd == Some("run") && flag == "--os" {
+        return true;
+    }
     if subcmd == Some("objdump") {
         // `-C` is boolean `--demangle` on `objdump`, whereas it takes a directory on `project vcs`.
         if flag == "-C" {

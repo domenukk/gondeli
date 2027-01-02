@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 mod access;
 mod dirty;
+mod huge;
 mod mapping;
 mod shared_ram;
 mod shared_ram_codec;
@@ -32,13 +33,21 @@ mod tlb;
 mod translate;
 
 pub use dirty::{DirtyLog, DirtyRestoreReport};
+pub use huge::{
+    FastHugeHit, FastHugeWriteHit, FastPageDataHit, FastPageWriteHit, HUGE_PAGE_SHIFT,
+    HUGE_PAGE_SIZE, HUGE_SUBPAGES, SECTION_PAGE_SHIFT, SECTION_PAGE_SIZE,
+};
+use huge::{HugeHalf, PageView};
 use mapping::{checked_end, classify_read_fault};
 pub use shared_ram::{
     SharedCasResult, SharedDirectPage, SharedRamAttachment, SharedRamDirectGuard, SharedRamEpochs,
     SharedRamRegion, SharedRamSnapshot,
 };
-pub use tlb::WasmTlbPage;
+pub use shared_ram_codec::{
+    SharedRamChunk, SharedRamChunkRecord, SharedRamPagePayload, SharedRamRestoreBuilder,
+};
 use tlb::{ReadTlbEntry, TlbMeta, WriteTlbEntry};
+pub use tlb::{SharedVaTlbHit, WasmTlbPage};
 
 pub use translate::{
     MTE_GRANULE_SHIFT, MTE_GRANULE_SIZE, PhysReadCallback, PhysWriteCallback, VaAccess,
@@ -183,7 +192,26 @@ struct L1Chunk {
     uniform_and: Box<[u8]>,
     /// Conservative bitwise OR of all 4096 `perm` bytes per page slot.
     uniform_or: Box<[u8]>,
-    /// Number of `Some(_)` pages in this chunk.
+    /// Optional contiguous `2 MiB` backing per half (`0`: `0..512`, `1`: `512..1024`).
+    halves: [HugeHalf; 2],
+    /// Count of `4 KiB` overlay entries inside each `1 MiB` quarter while its half is active.
+    quarter_overlays: [u16; 4],
+    /// Count of sub-pages with `READ_WATCH | WRITE_WATCH` per `1 MiB` quarter.
+    quarter_watch: [u16; 4],
+    /// Count of sub-pages with `IN_CODE_CACHE` per `1 MiB` quarter.
+    quarter_code: [u16; 4],
+    /// Count of sub-pages with non-uniform permissions (`and != or`) per `1 MiB` quarter.
+    quarter_mixed: [u16; 4],
+    /// Count of sub-pages uniformly satisfying `MAP | READ` per `1 MiB` quarter.
+    quarter_ro_ok: [u16; 4],
+    /// Count of sub-pages uniformly satisfying `MAP | WRITE` per `1 MiB` quarter.
+    quarter_wr_ok: [u16; 4],
+    /// Count of sub-pages uniformly satisfying `INIT` per `1 MiB` quarter.
+    quarter_init_ok: [u16; 4],
+    /// Optional byte-exact `IN_CODE_CACHE` permission side-table for `HugeHalf`-backed code pages
+    /// so `mark_code_range` preserves contiguous `2 MiB`/`1 MiB` hugepage read eligibility.
+    code_perms: Option<Box<FastMap<u16, Box<[u8; PAGE_SIZE]>>>>,
+    /// Number of mapped `4 KiB` pages in this chunk (including both `halves` and `pages`).
     present: u16,
 }
 
@@ -193,6 +221,15 @@ impl L1Chunk {
             pages: vec![None; L1_ENTRIES].into_boxed_slice(),
             uniform_and: vec![0u8; L1_ENTRIES].into_boxed_slice(),
             uniform_or: vec![0u8; L1_ENTRIES].into_boxed_slice(),
+            halves: [HugeHalf::None, HugeHalf::None],
+            quarter_overlays: [0; 4],
+            quarter_watch: [0; 4],
+            quarter_code: [0; 4],
+            quarter_mixed: [0; 4],
+            quarter_ro_ok: [0; 4],
+            quarter_wr_ok: [0; 4],
+            quarter_init_ok: [0; 4],
+            code_perms: None,
             present: 0,
         }
     }
@@ -208,10 +245,27 @@ impl L1Chunk {
         and: u8,
         or: u8,
     ) -> Option<Arc<PageData>> {
+        let was_mapped = self.is_mapped(idx);
+        let old_and = self.uniform_and[idx];
+        let old_or = self.uniform_or[idx];
+        let h = idx >> 9;
+        let q = idx >> 8;
         let prev = std::mem::replace(&mut self.pages[idx], page);
+        if let Some(map) = self.code_perms.as_mut() {
+            let _rem = map.remove(&(idx as u16));
+        }
+        if self.halves[h].is_active() {
+            match (prev.is_some(), self.pages[idx].is_some()) {
+                (false, true) => self.quarter_overlays[q] += 1,
+                (true, false) => self.quarter_overlays[q] -= 1,
+                _ => {}
+            }
+        }
         self.uniform_and[idx] = and;
         self.uniform_or[idx] = or;
-        match (prev.is_some(), self.pages[idx].is_some()) {
+        self.update_quarter_perm_counters(idx, old_and, old_or, and, or);
+        let now_mapped = self.is_mapped(idx);
+        match (was_mapped, now_mapped) {
             (false, true) => self.present += 1,
             (true, false) => self.present -= 1,
             _ => {}
@@ -235,12 +289,20 @@ impl Default for SpaceMem {
 }
 
 impl SpaceMem {
+    #[inline]
     fn get_page_slot(&self, pfn: u64) -> Option<(&Arc<PageData>, u8, u8)> {
         let l1 = pfn >> L1_SHIFT;
         let l2 = (pfn & L1_MASK) as usize;
         let chunk = self.chunks.get(&l1)?;
         let page = chunk.pages[l2].as_ref()?;
         Some((page, chunk.uniform_and[l2], chunk.uniform_or[l2]))
+    }
+
+    #[inline]
+    fn get_page_view(&self, pfn: u64) -> Option<PageView<'_>> {
+        let l1 = pfn >> L1_SHIFT;
+        let l2 = (pfn & L1_MASK) as usize;
+        self.chunks.get(&l1)?.page_view(l2)
     }
 
     fn page_count(&self) -> usize {
@@ -382,6 +444,8 @@ pub struct SoftMmu {
     shared_retired_smc_epoch: u64,
     seen_shared_smc_epoch: u64,
     mark_shared_code_on_fetch: bool,
+    hugepage_backing: bool,
+    last_phys_fault_va: Option<Address>,
 }
 
 impl std::fmt::Debug for SoftMmu {
@@ -430,6 +494,8 @@ impl Clone for SoftMmu {
             shared_retired_smc_epoch: self.shared_retired_smc_epoch,
             seen_shared_smc_epoch: self.seen_shared_smc_epoch,
             mark_shared_code_on_fetch: false,
+            hugepage_backing: self.hugepage_backing,
+            last_phys_fault_va: None,
         }
     }
 }
@@ -483,6 +549,8 @@ impl SoftMmu {
             shared_retired_smc_epoch: 0,
             seen_shared_smc_epoch: 0,
             mark_shared_code_on_fetch: false,
+            hugepage_backing: false,
+            last_phys_fault_va: None,
         })
     }
 
@@ -526,6 +594,21 @@ impl SoftMmu {
         self.check_uninit
     }
 
+    /// Return whether subsequent aligned `2 MiB` [`Self::map_range`]-style RAM mappings are backed
+    /// by contiguous `HugeHalf` blocks (enabling `2 MiB` / `1 MiB` inline JIT TLB entries).
+    #[must_use]
+    pub const fn hugepage_backing(&self) -> bool {
+        self.hugepage_backing
+    }
+
+    /// Opt in to contiguous `2 MiB` `HugeHalf` RAM backing for future mappings (default `false`).
+    ///
+    /// Off by default: per-`4 KiB` `PageData` overlays keep SoftMMU read/fetch TLB entries holding
+    /// direct page references, which measured faster for full-system boot than hugepage backing.
+    pub fn set_hugepage_backing(&mut self, enabled: bool) {
+        self.hugepage_backing = enabled;
+    }
+
     /// Enable or disable MSan-lite uninitialized-byte checking.
     pub fn set_check_uninit(&mut self, enabled: bool) {
         if self.check_uninit != enabled {
@@ -556,6 +639,7 @@ impl SoftMmu {
         let eff = enabled && self.translator.is_some();
         if self.paging_enabled != eff {
             self.paging_enabled = eff;
+            self.last_phys_fault_va = None;
             self.flush_tlb_all();
         }
     }
@@ -564,11 +648,36 @@ impl SoftMmu {
     pub fn set_translator(&mut self, translator: Option<Arc<dyn VaTranslator>>) {
         self.paging_enabled = translator.as_ref().is_some_and(|t| t.is_enabled());
         self.translator = translator;
+        self.last_phys_fault_va = None;
         self.flush_tlb_all();
+    }
+
+    /// Return the original virtual [`Address`] when the most recent paged [`Self::read_bytes`],
+    /// [`Self::write_bytes`], or [`Self::fetch_bytes_mut`] failed *after* VA translation on a
+    /// physical backing address, or `None` for VA page-table translation faults and unpaged runs.
+    #[inline]
+    #[must_use]
+    pub const fn last_phys_fault_va(&self) -> Option<Address> {
+        self.last_phys_fault_va
+    }
+
+    /// Return `true` when the most recent paged memory fault occurred post-translation on a
+    /// physical backing address rather than during VA page-table translation.
+    #[inline]
+    #[must_use]
+    pub const fn last_fault_is_phys(&self) -> bool {
+        self.last_phys_fault_va.is_some()
+    }
+
+    /// Clear any recorded post-translation physical fault origin.
+    #[inline]
+    pub const fn clear_last_phys_fault(&mut self) {
+        self.last_phys_fault_va = None;
     }
 
     /// Flush both read and write TLBs and bump [`Self::tlb_epoch`] (alias for [`Self::flush_tlb_all`]).
     pub fn flush_all_tlbs(&mut self) {
+        self.last_phys_fault_va = None;
         self.flush_tlb_all();
     }
 
@@ -677,6 +786,7 @@ impl SoftMmu {
         self.mte_tags = snap.mte_tags.clone();
         self.dirty_log.clear();
         self.smc_events.clear();
+        self.last_phys_fault_va = None;
         self.flush_tlb_all();
     }
 
@@ -703,6 +813,198 @@ impl SoftMmu {
         }
         if flush {
             self.flush_tlb_all();
+        }
+    }
+}
+
+/// Host BLAKE3-checksummed snapshot file I/O (host targets only).
+#[cfg(not(target_arch = "wasm32"))]
+mod snapshot_file {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gndli_core::{AddressSpaceId, MmuMode};
+
+    use super::{
+        L1_ENTRIES, L1_MASK, L1_SHIFT, L1Chunk, MemSnapshot, PAGE_SIZE, PageData, PagePerm,
+        SNAP_MAGIC, SNAP_VERSION, SerializedSnapshot, SerializedSnapshotV1, SoftMmu, SpaceMem,
+    };
+    use crate::error::EmuError;
+
+    const SNAP_VERSION_V3: u32 = 3;
+    const MTE_TAG_MAX: u8 = 0x0f;
+    const MTE_ENTRY_BYTES: usize = 11;
+    const MAX_SNAPSHOT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_SNAPSHOT_MTE_TAGS: usize = 1_048_576;
+
+    fn codec_err(msg: impl core::fmt::Display) -> EmuError {
+        EmuError::Codec(msg.to_string())
+    }
+
+    impl SoftMmu {
+        /// Save a BLAKE3-checksummed snapshot to disk (host targets only).
+        pub fn save_snapshot_file(snap: &MemSnapshot, path: &Path) -> Result<(), EmuError> {
+            if snap.mte_tags.len() > MAX_SNAPSHOT_MTE_TAGS {
+                return Err(EmuError::Codec(format!(
+                    "MTE tag count {} exceeds limit {MAX_SNAPSHOT_MTE_TAGS}",
+                    snap.mte_tags.len()
+                )));
+            }
+            let mut pages = Vec::with_capacity(snap.page_count());
+            for (&space, sm) in &snap.spaces {
+                let mut l1_keys: Vec<u64> = sm.chunks.keys().copied().collect();
+                l1_keys.sort_unstable();
+                for l1 in l1_keys {
+                    let chunk = &sm.chunks[&l1];
+                    for l2 in 0..L1_ENTRIES {
+                        if let Some(view) = chunk.page_view(l2) {
+                            let pfn = (l1 << L1_SHIFT) | (l2 as u64);
+                            pages.push((space, pfn, view.data.to_vec(), view.perm.to_vec()));
+                        }
+                    }
+                }
+            }
+            let wire = SerializedSnapshot {
+                check_uninit: snap.check_uninit,
+                strict_wx: snap.strict_wx,
+                mmu_mode: snap.mmu_mode.raw(),
+                pages,
+            };
+            let mut payload =
+                postcard::to_allocvec(&wire).map_err(|err| EmuError::Codec(err.to_string()))?;
+            let tag_count = u32::try_from(snap.mte_tags.len())
+                .map_err(|err| EmuError::Codec(err.to_string()))?;
+            payload.reserve(5 + snap.mte_tags.len() * MTE_ENTRY_BYTES);
+            payload.push(u8::from(snap.mte_enabled));
+            payload.extend_from_slice(&tag_count.to_le_bytes());
+            for (&(space, granule), &tag) in &snap.mte_tags {
+                payload.extend_from_slice(&space.0.to_le_bytes());
+                payload.extend_from_slice(&granule.to_le_bytes());
+                payload.push(tag & MTE_TAG_MAX);
+            }
+            let mut out = Vec::with_capacity(8 + 4 + 8 + payload.len() + 32);
+            out.extend_from_slice(SNAP_MAGIC);
+            out.extend_from_slice(&SNAP_VERSION_V3.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&payload);
+            let tag = blake3::hash(&out);
+            out.extend_from_slice(tag.as_bytes());
+            fs::write(path, out)?;
+            Ok(())
+        }
+
+        /// Load and verify a BLAKE3-checksummed snapshot from disk (host targets only).
+        ///
+        /// Preserves backwards-compatible reads of v1 and v2 snapshots (defaulting `mte_enabled` to
+        /// `false` and `mte_tags` to empty) while restoring bounded MTE tag state from v3 snapshots.
+        pub fn load_snapshot_file(path: &Path) -> Result<MemSnapshot, EmuError> {
+            let file_len = fs::metadata(path)?.len();
+            if file_len > MAX_SNAPSHOT_FILE_BYTES {
+                return Err(codec_err(format!("snapshot size {file_len} exceeds limit")));
+            }
+            let raw = fs::read(path)?;
+            if raw.len() < 52 || &raw[0..8] != SNAP_MAGIC {
+                return Err(codec_err("snapshot file truncated or invalid magic"));
+            }
+            let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            if version != 1 && version != SNAP_VERSION && version != SNAP_VERSION_V3 {
+                return Err(codec_err(format!("unsupported snapshot version {version}")));
+            }
+            let payload_len = u64::from_le_bytes([
+                raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+            ]);
+            let expected_total = 20usize
+                .checked_add(usize::try_from(payload_len).map_err(codec_err)?)
+                .and_then(|v| v.checked_add(32))
+                .ok_or_else(|| codec_err("snapshot length overflow"))?;
+            if raw.len() != expected_total {
+                return Err(codec_err("snapshot length mismatch"));
+            }
+            let body = &raw[..raw.len() - 32];
+            if blake3::hash(body).as_bytes() != &raw[raw.len() - 32..] {
+                return Err(codec_err("snapshot BLAKE3 checksum mismatch"));
+            }
+            let (check_uninit, strict_wx, mmu_mode, pages, after_base) = if version == 1 {
+                let (w, t): (SerializedSnapshotV1, &[u8]) =
+                    postcard::take_from_bytes(&body[20..]).map_err(codec_err)?;
+                (w.check_uninit, w.strict_wx, MmuMode::USER, w.pages, t)
+            } else {
+                let (w, t): (SerializedSnapshot, &[u8]) =
+                    postcard::take_from_bytes(&body[20..]).map_err(codec_err)?;
+                let mode = MmuMode::new(w.mmu_mode).map_err(codec_err)?;
+                (w.check_uninit, w.strict_wx, mode, w.pages, t)
+            };
+            let mut mte_tags: BTreeMap<(AddressSpaceId, u64), u8> = BTreeMap::new();
+            let mte_enabled = if version == SNAP_VERSION_V3 {
+                if after_base.len() < 5 {
+                    return Err(codec_err("truncated v3 MTE section"));
+                }
+                let enabled = match after_base[0] {
+                    0 => false,
+                    1 => true,
+                    b => return Err(codec_err(format!("invalid v3 mte_enabled flag {b}"))),
+                };
+                let count = u32::from_le_bytes([
+                    after_base[1],
+                    after_base[2],
+                    after_base[3],
+                    after_base[4],
+                ]) as usize;
+                if count > MAX_SNAPSHOT_MTE_TAGS {
+                    return Err(codec_err(format!(
+                        "snapshot MTE tag count {count} exceeds limit {MAX_SNAPSHOT_MTE_TAGS}"
+                    )));
+                }
+                let expected_mte = count
+                    .checked_mul(MTE_ENTRY_BYTES)
+                    .and_then(|n| n.checked_add(5))
+                    .ok_or_else(|| codec_err("v3 MTE section length overflow"))?;
+                if after_base.len() != expected_mte {
+                    return Err(codec_err("v3 MTE section length mismatch"));
+                }
+                let (entries, _) = after_base[5..].as_chunks::<MTE_ENTRY_BYTES>();
+                for e in entries {
+                    let sp = AddressSpaceId(u16::from_le_bytes([e[0], e[1]]));
+                    let gran = u64::from_le_bytes([e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9]]);
+                    if e[10] > MTE_TAG_MAX {
+                        return Err(codec_err(format!("invalid MTE granule tag {}", e[10])));
+                    }
+                    let _prev = mte_tags.insert((sp, gran), e[10]);
+                }
+                enabled
+            } else if !after_base.is_empty() {
+                return Err(codec_err("unexpected trailing bytes in snapshot payload"));
+            } else {
+                false
+            };
+            let mut spaces: BTreeMap<AddressSpaceId, SpaceMem> = BTreeMap::new();
+            for (space, pfn, data, perm) in pages {
+                if data.len() != PAGE_SIZE || perm.len() != PAGE_SIZE {
+                    return Err(codec_err("snapshot page has invalid size"));
+                }
+                let mut page = PageData::new_uniform(PagePerm::empty());
+                page.data.copy_from_slice(&data);
+                page.perm.copy_from_slice(&perm);
+                let (and, or) = page.perm_summary();
+                let sm = spaces.entry(space).or_default();
+                let chunk = Arc::make_mut(
+                    sm.chunks
+                        .entry(pfn >> L1_SHIFT)
+                        .or_insert_with(|| Arc::new(L1Chunk::new_empty())),
+                );
+                chunk.set_page((pfn & L1_MASK) as usize, Some(Arc::new(page)), and, or);
+            }
+            Ok(MemSnapshot {
+                spaces,
+                check_uninit,
+                strict_wx,
+                paging_enabled: false,
+                mmu_mode,
+                mte_enabled,
+                mte_tags,
+            })
         }
     }
 }

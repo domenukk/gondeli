@@ -232,6 +232,19 @@ impl BusRouter {
         self.fabric_firewall.as_ref()
     }
 
+    /// Return `true` if the local or shared firewall configures any PC-range, alignment,
+    /// or access-width rule.
+    #[must_use]
+    pub fn has_pc_or_width_firewall_rules(&self) -> bool {
+        self.firewall
+            .as_ref()
+            .is_some_and(BusFirewall::has_pc_or_width_rules)
+            || self
+                .fabric_firewall
+                .as_ref()
+                .is_some_and(SharedFabricFirewall::has_pc_or_width_rules)
+    }
+
     /// Borrow the [`FidelityRecorder`].
     #[must_use]
     pub const fn fidelity(&self) -> &FidelityRecorder {
@@ -474,8 +487,9 @@ impl BusRouter {
         Err(BusError::Unmapped { addr: txn.addr })
     }
 
-    /// Single-lookup fast path for JIT MMIO reads: returns `None` without running firewalls when
-    /// `[txn.addr, txn.addr + buf.len())` is not fully covered by a mapped peripheral.
+    /// Single-lookup fast path for JIT MMIO reads: returns `None` without mutating firewall audit
+    /// logs when `[txn.addr, txn.addr + buf.len())` is unmapped or denied by a firewall (so the
+    /// slow path records the denial once and delivers the exact architectural trap).
     #[cfg(any(feature = "jit", feature = "wasm-jit"))]
     pub(crate) fn try_read_mapped(
         &mut self,
@@ -485,8 +499,8 @@ impl BusRouter {
         let len = buf.len() as u64;
         let idx = self.find_mapping_idx(txn.addr, len)?;
         self.last_hit_idx = idx;
-        if let Err(err) = self.check_firewalls(txn) {
-            return Some(Err(err));
+        if !self.check_firewalls_allow_only(txn) {
+            return None;
         }
         Some(self.dispatch_mapped_read(idx, txn, len, buf))
     }
@@ -511,8 +525,9 @@ impl BusRouter {
         Err(BusError::Unmapped { addr: txn.addr })
     }
 
-    /// Single-lookup fast path for JIT MMIO writes: returns `None` without running firewalls when
-    /// `[txn.addr, txn.addr + data.len())` is not fully covered by a mapped peripheral.
+    /// Single-lookup fast path for JIT MMIO writes: returns `None` without mutating firewall audit
+    /// logs when `[txn.addr, txn.addr + data.len())` is unmapped or denied by a firewall (so the
+    /// slow path records the denial once and delivers the exact architectural trap).
     #[cfg(any(feature = "jit", feature = "wasm-jit"))]
     pub(crate) fn try_write_mapped(
         &mut self,
@@ -522,8 +537,8 @@ impl BusRouter {
         let len = data.len() as u64;
         let idx = self.find_mapping_idx(txn.addr, len)?;
         self.last_hit_idx = idx;
-        if let Err(err) = self.check_firewalls(txn) {
-            return Some(Err(err));
+        if !self.check_firewalls_allow_only(txn) {
+            return None;
         }
         Some(self.dispatch_mapped_write(idx, txn, len, data))
     }
@@ -658,6 +673,33 @@ impl BusRouter {
             mapping.device.restore(data)?;
         }
         Ok(())
+    }
+
+    #[cfg(any(feature = "jit", feature = "wasm-jit"))]
+    fn check_firewalls_allow_only(&mut self, txn: &BusTxn) -> bool {
+        if let Some(fw) = &self.firewall
+            && fw.check_ro(txn).is_err()
+        {
+            return false;
+        }
+        if let Some(fw) = &self.fabric_firewall
+            && fw.check_ro(txn).is_err()
+        {
+            return false;
+        }
+        if let Some(fw) = &mut self.firewall
+            && fw.logs_allows()
+            && fw.check(txn).is_err()
+        {
+            return false;
+        }
+        if let Some(fw) = &self.fabric_firewall
+            && fw.logs_allows()
+            && fw.check(txn).is_err()
+        {
+            return false;
+        }
+        true
     }
 
     fn check_firewalls(&mut self, txn: &BusTxn) -> Result<(), BusError> {

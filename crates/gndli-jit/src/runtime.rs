@@ -8,17 +8,19 @@
 #![cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 
 use std::collections::BTreeMap;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use cit::ChainTargetTable;
 use cit::{
-    BranchPatchKind, ChainTargetTable, CodePointerHandle64, CodePointerTable64,
-    DEFAULT_FLUSH_HIGH_WATER_BPS, DirectChainEdge, ExecutableSlabSlot, HostPcMap, JitPageArena,
-    PatchableHookSite, PendingBranchPatch, QsbrDomain, ReverseChainList, SlabPoolClass,
-    TrapSiteRecord, WxPatchMode, enable_hook_site, patch_branches_batched_with_qsbr,
+    BranchPatchKind, CodePointerHandle64, CodePointerTable64, DEFAULT_FLUSH_HIGH_WATER_BPS,
+    ExecutableSlabSlot, HostPcMap, JitPageArena, PatchableHookSite, QsbrDomain, ReverseChainList,
+    SlabPoolClass, TrapSiteRecord, WxPatchMode,
 };
 use gndli_core::{FastMap, FastSet, new_fast_map, new_fast_set};
-use gndli_sleigh::ContextState;
 
 use crate::abi::{BlockKey, JitEntryFn, JitStats};
 use crate::error::JitError;
@@ -80,6 +82,8 @@ pub struct CompiledBlock {
     pub extra_ranges: Vec<(u64, u64)>,
     /// `true` when non-empty trap sites were buffered/registered for this slot in `HostPcMap`.
     pub(crate) has_pc_map_entry: bool,
+    /// Pinned-GPR calling convention discriminant compiled into this block.
+    pub(crate) pinned_abi: crate::pinned_abi::PinnedAbiId,
 }
 
 impl CompiledBlock {
@@ -154,23 +158,31 @@ pub struct JitCodeCache {
     pub(crate) pending_pc_map: Mutex<Vec<PendingPcEntry>>,
     pub(crate) cpt: CodePointerTable64,
     pub(crate) chains: ReverseChainList<ChainKey>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) macos_chains: crate::runtime_macos::MacOsChainRegistry<
+        ExecutableSlabSlot,
+        crate::runtime_macos::MapJitPatcher,
+    >,
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) chain_table: Arc<ChainTargetTable>,
     pub(crate) blocks: FastMap<BlockKey, CompiledBlock>,
     pub(crate) page_index: BTreeMap<u64, FastSet<BlockKey>>,
     pub(crate) rx_to_key: FastMap<usize, BlockKey>,
     pub(crate) pending_incoming: FastMap<BlockKey, Vec<(BlockKey, usize)>>,
+    pub(crate) deferred_incoming: Vec<PendingEdge>,
     pub(crate) exit_ctx_xor: FastMap<(BlockKey, usize), u32>,
     pub(crate) cross_ctx_targets: FastSet<BlockKey>,
     pub(crate) hit_counts: FastMap<BlockKey, u64>,
     pub(crate) breakpoints: FastSet<u64>,
     pub(crate) bp_trampoline: Option<ExecutableSlabSlot>,
+    pub(crate) pinned_exit_tramps: FastMap<crate::pinned_abi::PinnedGprAbi, ExecutableSlabSlot>,
     max_regs_bytes: usize,
     max_unique_bytes: usize,
     epoch: u64,
     inv_epoch: u64,
     insert_counter: u32,
     single_exec_certified: AtomicBool,
-    enable_chaining: bool,
+    pub(crate) enable_chaining: bool,
     enable_perf_map: bool,
     flush_high_water_bps: u32,
 }
@@ -281,17 +293,24 @@ impl JitCodeCache {
             fallback_pc_map,
             cpt: CodePointerTable64::new(DEFAULT_CPT_CAPACITY),
             chains: ReverseChainList::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            macos_chains: crate::runtime_macos::MacOsChainRegistry::new(
+                crate::runtime_macos::MapJitPatcher,
+            ),
             // Direct-only chaining leaves the indirect table empty; reserve 0 slots until wired.
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             chain_table: Arc::new(ChainTargetTable::new(0, 0)),
             blocks: new_fast_map(),
             page_index: BTreeMap::new(),
             rx_to_key: new_fast_map(),
             pending_incoming: new_fast_map(),
+            deferred_incoming: Vec::new(),
             exit_ctx_xor: new_fast_map(),
             cross_ctx_targets: new_fast_set(),
             hit_counts: new_fast_map(),
             breakpoints: new_fast_set(),
             bp_trampoline,
+            pinned_exit_tramps: new_fast_map(),
             max_regs_bytes: 0,
             max_unique_bytes: 0,
             epoch: 1,
@@ -513,14 +532,36 @@ impl JitCodeCache {
     where
         F: FnMut(&mut [u8], *const u8) -> Result<R, JitError>,
     {
+        let (slot, val, _flushed) =
+            self.alloc_slot_checked(len, tier, class, stats, |dst, rx, _fl| init(dst, rx))?;
+        Ok((slot, val))
+    }
+
+    /// Variant of [`Self::alloc_slot`] that pre-flushes on CPT saturation and tells `init` whether
+    /// an arena/CPT flush occurred so compile-time pre-linked direct exits stay strictly sound.
+    pub(crate) fn alloc_slot_checked<F, R>(
+        &mut self,
+        len: usize,
+        tier: ExecTier,
+        class: SlabPoolClass,
+        stats: &mut JitStats,
+        mut init: F,
+    ) -> Result<(ExecutableSlabSlot, R, bool), JitError>
+    where
+        F: FnMut(&mut [u8], *const u8, bool) -> Result<R, JitError>,
+    {
         self.bind_current_thread();
-        let _flushed = self.maybe_flush(stats)?;
+        let mut flushed = self.maybe_flush(stats)?;
+        if self.cpt.len() >= DEFAULT_CPT_CAPACITY {
+            self.flush_all(stats)?;
+            flushed = true;
+        }
         let kind = tier_function_kind(tier);
         let mut out: Option<R> = None;
         let first = self
             .arena
             .try_alloc_exec_with_class(len, kind, class, |dst, rx| {
-                let val = init(dst, rx)?;
+                let val = init(dst, rx, flushed)?;
                 out = Some(val);
                 Ok::<(), JitError>(())
             });
@@ -529,7 +570,7 @@ impl JitCodeCache {
                 let val = out.ok_or_else(|| {
                     JitError::Internal("slot initializer returned Ok without result".to_string())
                 })?;
-                Ok((slot, val))
+                Ok((slot, val, flushed))
             }
             Err(cit::InitError::Init(err)) => Err(err),
             Err(cit::InitError::Alloc(_first_err)) => {
@@ -538,7 +579,7 @@ impl JitCodeCache {
                 let second = self
                     .arena
                     .try_alloc_exec_with_class(len, kind, class, |dst, rx| {
-                        let val = init(dst, rx)?;
+                        let val = init(dst, rx, true)?;
                         retry_out = Some(val);
                         Ok::<(), JitError>(())
                     });
@@ -549,7 +590,7 @@ impl JitCodeCache {
                                 "slot retry initializer returned Ok without result".to_string(),
                             )
                         })?;
-                        Ok((slot, val))
+                        Ok((slot, val, true))
                     }
                     Err(cit::InitError::Init(err)) => Err(err),
                     Err(cit::InitError::Alloc(err)) => Err(JitError::Arena(err.to_string())),
@@ -572,7 +613,15 @@ impl JitCodeCache {
         spec: InsertBlockSpec,
         stats: &mut JitStats,
     ) -> Result<bool, JitError> {
-        Ok(self.insert_block_internal(spec, stats, true)?.promoted)
+        Ok(self
+            .insert_block_internal(
+                spec,
+                crate::pinned_abi::PinnedAbiId::None,
+                stats,
+                true,
+                false,
+            )?
+            .promoted)
     }
 
     /// Inserts or promotes a block without bumping `inv_epoch` on replacement (caller must refresh
@@ -581,16 +630,19 @@ impl JitCodeCache {
     pub(crate) fn insert_block_detailed(
         &mut self,
         spec: InsertBlockSpec,
+        pinned_abi: crate::pinned_abi::PinnedAbiId,
         stats: &mut JitStats,
     ) -> Result<InsertBlockOutcome, JitError> {
-        self.insert_block_internal(spec, stats, false)
+        self.insert_block_internal(spec, pinned_abi, stats, false, true)
     }
 
     fn insert_block_internal(
         &mut self,
         spec: InsertBlockSpec,
+        pinned_abi: crate::pinned_abi::PinnedAbiId,
         stats: &mut JitStats,
         bump_inv_on_replace: bool,
+        defer_incoming: bool,
     ) -> Result<InsertBlockOutcome, JitError> {
         self.bind_current_thread();
         let kind = tier_function_kind(spec.tier);
@@ -632,22 +684,29 @@ impl JitCodeCache {
         // the host supports live W^X hook-site patching.
         let mut hook_armed = false;
         if self.breakpoints.contains(&spec.key.pc)
-            && let (Some(site), Some(tramp)) = (spec.hook_site, &self.bp_trampoline)
+            && let (Some(site), Some(tramp_rx)) = (
+                spec.hook_site,
+                self.bp_trampoline.as_ref().map(|t| t.as_ptr().addr()),
+            )
         {
-            match enable_hook_site(&spec.slot, site, tramp.as_ptr().addr(), Some(&self.qsbr)) {
-                Ok(_out) => {
+            match crate::runtime_macos::patch_enable_hook(self, &spec.slot, site, tramp_rx) {
+                Ok(crate::runtime_macos::HookArmOutcome::Armed) => {
                     hook_armed = true;
                 }
+                Ok(crate::runtime_macos::HookArmOutcome::FallbackToInvalidate) => {}
                 Err(err) => {
                     if has_pc_map_entry && !self.take_pending_pc_map(new_rx) {
                         self.remove_pc_map_slot_now(new_rx);
                     }
                     let _revoked = self.cpt.revoke_handle(new_handle);
-                    return Err(JitError::Chain(err.to_string()));
+                    return Err(err);
                 }
             }
         }
 
+        if self.blocks.contains_key(&spec.key) && !self.deferred_incoming.is_empty() {
+            self.flush_deferred_links(stats);
+        }
         let prev = self.blocks.remove(&spec.key);
         let mut promoted = false;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
@@ -676,23 +735,22 @@ impl JitCodeCache {
             // changes tier, unchain cross-context edges and re-queue only same-context or
             // matching-tier callers so `T1 -> T1` and `T2 -> T2` IBTC guards stay exact.
             let had_cross_ctx = old.tier != spec.tier && self.cross_ctx_targets.remove(&spec.key);
-            let must_unchain_cross_tier =
-                old.tier != spec.tier && (had_cross_ctx || !ALLOW_MIXED_TIER_CHAIN);
+            let abi_changed = old.pinned_abi != pinned_abi;
+            let must_unchain_cross_tier = abi_changed
+                || (old.tier != spec.tier && (had_cross_ctx || !ALLOW_MIXED_TIER_CHAIN));
             if must_unchain_cross_tier {
-                let (_report, sources) = self
-                    .chains
-                    .unchain_targets_returning_sources_with_qsbr(&[old_ck], Some(&self.qsbr))
-                    .map_err(|uerr| JitError::Chain(uerr.to_string()))?;
-                for src_rx in sources.direct_source_addrs {
+                let sources = crate::runtime_macos::unchain_targets_sources(self, &[old_ck])?;
+                for src_rx in sources {
                     if let Some(pred_key) = self.rx_to_key.get(&src_rx).copied()
                         && let Some(pred) = self.blocks.get_mut(&pred_key)
                     {
                         for (exit_idx, exit) in pred.chain_exits.iter_mut().enumerate() {
                             if exit.linked_target == Some(spec.key) {
                                 exit.linked_target = None;
-                                if pred.tier == spec.tier
-                                    || (ALLOW_MIXED_TIER_CHAIN
-                                        && pred_key.ctx_lo == spec.key.ctx_lo)
+                                if pred.pinned_abi == pinned_abi
+                                    && (pred.tier == spec.tier
+                                        || (ALLOW_MIXED_TIER_CHAIN
+                                            && pred_key.ctx_lo == spec.key.ctx_lo))
                                 {
                                     let list = self.pending_incoming.entry(spec.key).or_default();
                                     if !list.contains(&(pred_key, exit_idx)) {
@@ -704,24 +762,10 @@ impl JitCodeCache {
                     }
                 }
             } else {
-                // Retarget incoming edges B@old -> B@new; on failure fall back to unchaining.
-                let _retarget = match self.chains.retarget_edges_with_qsbr(
-                    &old_ck,
-                    new_ck,
-                    new_rx,
-                    Some(&self.qsbr),
-                ) {
-                    Ok(report) => report,
-                    Err(_err) => self
-                        .chains
-                        .unchain_target_with_qsbr(&old_ck, Some(&self.qsbr))
-                        .map_err(|uerr| JitError::Chain(uerr.to_string()))?,
-                };
+                crate::runtime_macos::retarget_or_unchain_target(self, old_ck, new_ck, new_rx)?;
             }
             // Remove old block's outgoing edges (including any self-edge migrated onto `new_ck`).
-            let _removed_out = self
-                .chains
-                .remove_outgoing_edges(&[old_rx], &self.chain_table, &[]);
+            crate::runtime_macos::remove_outgoing_sources(self, &[old_rx]);
             self.remove_pending_from(old.key, &old.chain_exits);
             self.rx_to_key.remove(&old_rx);
             self.remove_block_pages(old.key, old.byte_len, &old.extra_ranges);
@@ -762,9 +806,14 @@ impl JitCodeCache {
             chain_version: next_version,
             extra_ranges: spec.extra_ranges,
             has_pc_map_entry,
+            pinned_abi,
         };
         self.blocks.insert(key, compiled);
-        self.link_incoming(key, stats);
+        if defer_incoming && spec.tier == ExecTier::Tier1 {
+            self.queue_incoming_deferred(key, stats);
+        } else {
+            self.link_incoming(key, stats);
+        }
         self.insert_counter = self.insert_counter.wrapping_add(1);
         if (self.insert_counter & 127) == 0 {
             let _reclaimed = self.qsbr.try_reclaim();
@@ -789,7 +838,12 @@ impl JitCodeCache {
     }
 
     #[inline]
-    fn resolve_exit_key(&self, src_key: BlockKey, exit_idx: usize, target_pc: u64) -> BlockKey {
+    pub(crate) fn resolve_exit_key(
+        &self,
+        src_key: BlockKey,
+        exit_idx: usize,
+        target_pc: u64,
+    ) -> BlockKey {
         let xor = self
             .exit_ctx_xor
             .get(&(src_key, exit_idx))
@@ -825,6 +879,8 @@ impl JitCodeCache {
             // (`T1 -> T1` and `T2 -> T2`), both of which guard their inline IBTC on
             // `IBTC_CTX_W0 == entry_ctx_w0`.
             if let Some(dst) = self.blocks.get(&dst_key)
+                && dst.pinned_abi == src.pinned_abi
+                && (!self.breakpoints.contains(&dst_key.pc) || dst.hook_armed)
                 && (dst.tier == src_tier || (ALLOW_MIXED_TIER_CHAIN && dst.tier > src_tier))
                 && (!cross_ctx
                     || (src_tier == dst.tier
@@ -886,6 +942,9 @@ impl JitCodeCache {
         let Some(dst) = self.blocks.get(&dst_key) else {
             return;
         };
+        if self.breakpoints.contains(&dst_key.pc) && !dst.hook_armed {
+            return;
+        }
         let dst_tier = dst.tier;
         let dst_ck = ChainKey {
             block: dst_key,
@@ -904,6 +963,7 @@ impl JitCodeCache {
             let expected_dst = self.resolve_exit_key(src_key, exit_idx, exit.target_pc);
             let cross_ctx = expected_dst.ctx_lo != src_key.ctx_lo;
             if exit.linked_target.is_some()
+                || src.pinned_abi != dst.pinned_abi
                 || expected_dst != dst_key
                 || (!cross_ctx && !src_key.same_execution_domain(dst_key))
             {
@@ -941,62 +1001,8 @@ impl JitCodeCache {
         self.apply_edges(edges, stats);
     }
 
-    fn apply_edges(&mut self, edges: Vec<PendingEdge>, stats: &mut JitStats) {
-        if edges.is_empty() || !Self::supports_live_patching() {
-            return;
-        }
-        if edges.len() >= 2 {
-            let patches: Vec<PendingBranchPatch> = edges
-                .iter()
-                .map(|e| PendingBranchPatch {
-                    source_slot: e.src_slot.clone(),
-                    patch_offset: e.patch_offset,
-                    kind: e.kind,
-                    target_rx_addr: e.dst_rx,
-                })
-                .collect();
-            if patch_branches_batched_with_qsbr(&patches, Some(&self.qsbr)).is_ok() {
-                for edge in edges {
-                    self.record_linked_exit(edge, stats);
-                }
-                return;
-            }
-        }
-        for edge in edges {
-            if edge
-                .src_slot
-                .patch_branch_atomic_with_qsbr(
-                    edge.patch_offset,
-                    edge.kind,
-                    edge.dst_rx,
-                    &self.qsbr,
-                )
-                .is_ok()
-            {
-                self.record_linked_exit(edge, stats);
-            }
-        }
-    }
-
-    fn record_linked_exit(&mut self, edge: PendingEdge, stats: &mut JitStats) {
-        if edge.src_key.ctx_lo != edge.dst_ck.block.ctx_lo {
-            self.cross_ctx_targets.insert(edge.dst_ck.block);
-        }
-        self.chains.register_direct_edge(
-            edge.dst_ck,
-            DirectChainEdge {
-                source_slot: edge.src_slot,
-                patch_offset: edge.patch_offset,
-                kind: edge.kind,
-                fallback_rx_addr: edge.fallback_rx_addr,
-            },
-        );
-        if let Some(src_mut) = self.blocks.get_mut(&edge.src_key)
-            && let Some(exit_mut) = src_mut.chain_exits.get_mut(edge.exit_idx)
-        {
-            exit_mut.linked_target = Some(edge.dst_ck.block);
-        }
-        stats.chain_links = stats.chain_links.saturating_add(1);
+    pub(crate) fn apply_edges(&mut self, edges: Vec<PendingEdge>, stats: &mut JitStats) {
+        crate::runtime_macos::apply_direct_edges(self, edges, stats);
     }
 
     pub(crate) fn remove_pending_from(&mut self, src_key: BlockKey, exits: &[ChainExit]) {
@@ -1028,6 +1034,7 @@ impl JitCodeCache {
         self.bump_inv_epoch();
         self.hit_counts.clear();
         self.cross_ctx_targets.clear();
+        self.deferred_incoming.clear();
         match self.pending_pc_map.get_mut() {
             Ok(g) => g.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
@@ -1040,6 +1047,7 @@ impl JitCodeCache {
         self.page_index.clear();
         self.rx_to_key.clear();
         self.pending_incoming.clear();
+        self.deferred_incoming.clear();
         self.exit_ctx_xor.clear();
         self.max_regs_bytes = 0;
         self.max_unique_bytes = 0;
@@ -1054,6 +1062,8 @@ impl JitCodeCache {
 
         let slots: Vec<ExecutableSlabSlot> = all_blocks.into_values().map(|b| b.slot).collect();
         let retired = slots.len();
+        let qsbr_ref = self.qsbr.clone();
+        crate::runtime_macos::flush_macos_chains(self, &qsbr_ref)?;
         let (_unchain, _flush) = self
             .arena
             .code_cache_flush_chained(&self.chains, slots, &self.qsbr, self.pc_map.as_ref())
@@ -1094,26 +1104,6 @@ impl JitCodeCache {
     pub fn link_if_present(&mut self, src_key: BlockKey, stats: &mut JitStats) {
         self.link_outgoing(src_key, stats);
     }
-
-    /// Returns whether `pc` is currently in the breakpoint set.
-    #[inline]
-    #[must_use]
-    pub fn has_breakpoint(&self, pc: u64) -> bool {
-        self.breakpoints.contains(&pc)
-    }
-
-    /// Looks up the current compiled block for `(pc, ctx, spec_digest)`.
-    #[inline]
-    #[must_use]
-    pub fn lookup(
-        &self,
-        pc: u64,
-        ctx: ContextState,
-        spec_digest: &[u8; 32],
-    ) -> Option<&CompiledBlock> {
-        let key = BlockKey::new(pc, ctx, spec_digest);
-        self.blocks.get(&key)
-    }
 }
 
 impl Drop for JitCodeCache {
@@ -1125,11 +1115,16 @@ impl Drop for JitCodeCache {
         self.page_index.clear();
         self.rx_to_key.clear();
         self.pending_incoming.clear();
+        self.deferred_incoming.clear();
         self.exit_ctx_xor.clear();
         self.hit_counts.clear();
         match self.pending_pc_map.get_mut() {
             Ok(g) => g.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
+        }
+        let qsbr_ref = self.qsbr.clone();
+        if let Err(err) = crate::runtime_macos::flush_macos_chains(self, &qsbr_ref) {
+            drop(err);
         }
         if let Err(err) = self.arena.code_cache_flush_chained(
             &self.chains,
@@ -1146,6 +1141,7 @@ impl Drop for JitCodeCache {
             fallback.clear();
         }
         drop(self.bp_trampoline.take());
+        self.pinned_exit_tramps.clear();
     }
 }
 
@@ -1178,13 +1174,13 @@ pub struct InsertBlockSpec {
     pub extra_ranges: Vec<(u64, u64)>,
 }
 
-struct PendingEdge {
-    src_key: BlockKey,
-    src_slot: ExecutableSlabSlot,
-    exit_idx: usize,
-    kind: BranchPatchKind,
-    patch_offset: usize,
-    fallback_rx_addr: usize,
-    dst_ck: ChainKey,
-    dst_rx: usize,
+pub(crate) struct PendingEdge {
+    pub(crate) src_key: BlockKey,
+    pub(crate) src_slot: ExecutableSlabSlot,
+    pub(crate) exit_idx: usize,
+    pub(crate) kind: BranchPatchKind,
+    pub(crate) patch_offset: usize,
+    pub(crate) fallback_rx_addr: usize,
+    pub(crate) dst_ck: ChainKey,
+    pub(crate) dst_rx: usize,
 }

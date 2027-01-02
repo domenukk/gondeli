@@ -578,7 +578,53 @@ pub(crate) fn fold_unique_constants(ops: &mut [OptOp], has_intra_branch: bool) {
                     kill_unique(off, 16, &mut consts);
                 }
             }
-            OptOp::Branch { .. } => {}
+            OptOp::VecInt { dst, scalar, .. } => {
+                if let Some(s) = scalar.as_mut() {
+                    *s = subst(*s, &consts);
+                }
+                match *dst {
+                    crate::pcode_opt::VecIntDest::Vec(crate::pcode_opt::VecLoc::Unique(off)) => {
+                        kill_unique(off, 16, &mut consts);
+                    }
+                    crate::pcode_opt::VecIntDest::Scalar(OptDest::Unique { offset, size }) => {
+                        kill_unique(offset, size, &mut consts);
+                    }
+                    _ => {}
+                }
+            }
+            OptOp::VecMem {
+                is_store,
+                addr,
+                lo,
+                hi,
+            } => {
+                *addr = subst(*addr, &consts);
+                if !*is_store {
+                    if let crate::pcode_opt::VecLoc::Unique(off) = *lo {
+                        kill_unique(off, 16, &mut consts);
+                    }
+                    if let Some(crate::pcode_opt::VecLoc::Unique(off)) = *hi {
+                        kill_unique(off, 16, &mut consts);
+                    }
+                }
+            }
+            OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+                if let Some(v) = val.as_mut() {
+                    *v = subst(*v, &consts);
+                }
+                if let Some(OptDest::Unique { offset, size }) = *dst {
+                    kill_unique(offset, size, &mut consts);
+                }
+            }
+            OptOp::RvvOp { scalar, .. } => {
+                if let Some(s) = scalar.as_mut() {
+                    *s = subst(*s, &consts);
+                }
+            }
+            OptOp::AvxGather { base_addr, .. } => {
+                *base_addr = subst(*base_addr, &consts);
+            }
+            OptOp::CallOtherInline { .. } | OptOp::Branch { .. } => {}
         }
     }
 }
@@ -606,6 +652,12 @@ pub(crate) fn collect_undo_slots(
                 | OptOp::UDiv128 { .. }
                 | OptOp::SDiv128 { .. }
                 | OptOp::BailIfNonZero { .. }
+                | OptOp::CallOtherInline { .. }
+                | OptOp::CsrAccess { .. }
+                | OptOp::FastSysreg { .. }
+                | OptOp::RvvOp { .. }
+                | OptOp::VecMem { .. }
+                | OptOp::AvxGather { .. }
         ) || matches!(*op, OptOp::Float { op: fop, .. } if crate::tier2_float::float_may_bail(fop))
             || matches!(*op, OptOp::FloatExt { kind, .. } if kind.may_bail(true))
             || matches!(*op, OptOp::VecFloat { kind, flavor, .. } if kind.may_bail(flavor, true))
@@ -616,35 +668,7 @@ pub(crate) fn collect_undo_slots(
     let mut slots: Vec<UndoSlot> = Vec::new();
     let _has_intra = has_intra_branch;
     for op in &ops[..limit] {
-        let dests: [Option<OptDest>; 2] = match *op {
-            OptOp::Alu { dst, .. }
-            | OptOp::SubPiece { dst, .. }
-            | OptOp::LoadRam { dst, .. }
-            | OptOp::LoadSpace { dst, .. }
-            | OptOp::DivRem { dst, .. }
-            | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. }
-            | OptOp::FloatExt { dst, .. } => [Some(dst), None],
-            OptOp::VecFloat {
-                dst: crate::pcode_opt::VecLoc::Reg(off),
-                ..
-            } => [
-                Some(OptDest::Reg {
-                    offset: off,
-                    size: 8,
-                }),
-                Some(OptDest::Reg {
-                    offset: off + 8,
-                    size: 8,
-                }),
-            ],
-            OptOp::LoadRamPair { dst_lo, dst_hi, .. } => [Some(dst_lo), Some(dst_hi)],
-            OptOp::UDiv128 { dst_q, dst_r, .. } | OptOp::SDiv128 { dst_q, dst_r, .. } => {
-                [Some(dst_q), Some(dst_r)]
-            }
-            _ => [None, None],
-        };
-        for dest in dests.into_iter().flatten() {
+        for dest in crate::pcode_types::opt_op_dests(*op).into_iter().flatten() {
             if let OptDest::Reg { offset, size } = dest
                 && !slots
                     .iter()
@@ -1033,6 +1057,12 @@ pub(crate) fn redirect_dest(op: &mut OptOp, discard_off: u32) {
                 size: dst.size(),
             };
         }
+        OptOp::CsrAccess { dst: Some(dst), .. } | OptOp::FastSysreg { dst: Some(dst), .. } => {
+            *dst = OptDest::Unique {
+                offset: discard_off,
+                size: dst.size(),
+            };
+        }
         _ => {}
     }
 }
@@ -1048,17 +1078,32 @@ pub(crate) fn rescan_coalesced_ops(ops: &[OptOp], strict_fp: bool) -> (usize, bo
             | OptOp::StoreRamPair { .. }
             | OptOp::StoreRamQuad { .. }
             | OptOp::StoreRamSpan { .. }
-            | OptOp::ZeroCacheLine { .. } => {
+            | OptOp::ZeroCacheLine { .. }
+            | OptOp::CsrAccess { val: Some(_), .. }
+            | OptOp::FastSysreg { val: Some(_), .. }
+            | OptOp::RvvOp {
+                kind: crate::pcode_opt::RvvOpKind::Vse { .. },
+                ..
+            }
+            | OptOp::VecMem { is_store: true, .. } => {
                 store_count += 1;
                 may_fault_any = true;
             }
             OptOp::LoadRam { .. }
             | OptOp::LoadRamPair { .. }
             | OptOp::LoadSpace { .. }
+            | OptOp::VecMem {
+                is_store: false, ..
+            }
             | OptOp::DivRem { .. }
             | OptOp::UDiv128 { .. }
             | OptOp::SDiv128 { .. }
-            | OptOp::BailIfNonZero { .. } => {
+            | OptOp::BailIfNonZero { .. }
+            | OptOp::CallOtherInline { .. }
+            | OptOp::CsrAccess { val: None, .. }
+            | OptOp::FastSysreg { val: None, .. }
+            | OptOp::RvvOp { .. }
+            | OptOp::AvxGather { .. } => {
                 has_mem_after_store |= store_count > 0;
                 may_fault_any = true;
             }

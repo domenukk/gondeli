@@ -59,7 +59,6 @@ GATE_P_PLUS_BASELINE_BY_FILE: tuple[tuple[str, str], ...] = (
     ("crates/gndli-decomp/src/calls.rs", "infer_proto_from_lifted"),
     ("crates/gndli-decomp/src/slice.rs", "slice_function slice_lifted_function"),
     ("crates/gndli-emu/src/alloc_wire/mod.rs", "DEFAULT_STACK_REDZONE"),
-    ("crates/gndli-emu/src/mem/translate.rs", "MTE_GRANULE_SIZE"),
     ("crates/gndli-emu/src/sanitizer.rs", "MsanLite"),
     ("crates/gndli-emu/src/sanitizer_filter.rs", "SpanEntry SpanIndex"),
     ("crates/gndli-emu/src/ttd.rs", "DEFAULT_CHECKPOINT_INTERVAL"),
@@ -91,7 +90,7 @@ GATE_P_PLUS_BASELINE_BY_FILE: tuple[tuple[str, str], ...] = (
     ("crates/gndli-loader/src/fw_containers/fwsg_mbn.rs", "FwsgSegmentSpec encode_fwsg_v1"),
     (
         "crates/gndli-loader/src/fw_containers/hex_srec_uf2.rs",
-        "UF2_FLAG_EXTENSION_TAGS UF2_FLAG_MD5_PRESENT",
+        "UF2_FLAG_MD5_PRESENT",
     ),
     ("crates/gndli-loader/src/migrate.rs", "apply_migration"),
     (

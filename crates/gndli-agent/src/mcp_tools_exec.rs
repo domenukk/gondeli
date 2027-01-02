@@ -399,6 +399,21 @@ pub(crate) fn tool_sys_boot(
         num_cpus: args.num_cpus,
         exec_mode: args.exec_mode.clone(),
         chip_id: args.chip_id,
+        max_steps: args.max_steps.or_else(|| {
+            eff_sandbox
+                .is_secure()
+                .then_some(crate::session_sys_safe::DEFAULT_SECURE_SYS_MAX_STEPS)
+        }),
+        timeout_ms: args.timeout_ms.or_else(|| {
+            eff_sandbox
+                .is_secure()
+                .then_some(crate::session_sys_safe::DEFAULT_SECURE_SYS_TIMEOUT_MS)
+        }),
+        max_ram_mb: args.max_ram_mb,
+        record_ttd: args.record_ttd.unwrap_or(false),
+        tap: args.tap.clone(),
+        slirp: args.slirp.unwrap_or(false),
+        share_9p: args.share_9p.clone(),
     };
     let san_cfg = gndli_system::sys_sanitizers::SysSanitizerConfig::from_flags(
         args.kasan.unwrap_or(false),
@@ -412,16 +427,25 @@ pub(crate) fn tool_sys_boot(
         fuel: args.lua_fuel,
         memfs: args.lua_memfs.unwrap_or(false),
     };
+    #[cfg(feature = "lua")]
+    if let Some(script) = load_optional_mcp_lua(session, &lua_input, eff_sandbox)? {
+        let outcome = if san_cfg.any_enabled() {
+            session.sys_boot_with_lua_and_sanitizers(req, &script, san_cfg)?
+        } else {
+            session.sys_boot_with_lua(req, &script)?
+        };
+        return Ok(SysBootToolResponse::WithLua(Box::new(outcome)));
+    }
+    #[cfg(not(feature = "lua"))]
+    ensure_no_mcp_lua_without_feature(&lua_input, eff_sandbox)?;
     if san_cfg.any_enabled() {
-        let has_lua = lua_input.script.is_some_and(|s| !s.trim().is_empty())
-            || lua_input.path.is_some_and(|s| !s.trim().is_empty());
         let has_attack = req
             .attack
             .as_deref()
             .is_some_and(|a| !a.trim().is_empty() && !a.trim().eq_ignore_ascii_case("none"));
-        if has_lua || has_attack {
+        if has_attack {
             return Err(AgentError::InvalidArgument(
-                "kernel sanitizers (`kasan`/`kmsan`/`ktsan`/`kmemleak`) cannot be combined with Lua scripts or `attack` modes in `sys_boot`".to_string(),
+                "kernel sanitizers (`kasan`/`kmsan`/`ktsan`/`kmemleak`) cannot be combined with `attack` modes in `sys_boot`".to_string(),
             ));
         }
         let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
@@ -432,13 +456,6 @@ pub(crate) fn tool_sys_boot(
             },
         )));
     }
-    #[cfg(feature = "lua")]
-    if let Some(script) = load_optional_mcp_lua(session, &lua_input, eff_sandbox)? {
-        let outcome = session.sys_boot_with_lua(req, &script)?;
-        return Ok(SysBootToolResponse::WithLua(Box::new(outcome)));
-    }
-    #[cfg(not(feature = "lua"))]
-    ensure_no_mcp_lua_without_feature(&lua_input, eff_sandbox)?;
     let summary = session.sys_boot(req)?;
     Ok(SysBootToolResponse::Summary(Box::new(summary)))
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Integration tests for `gndli_assemble` and 4-way source-level C11 ABI export parity (`146`).
+//! Integration tests for `gndli_assemble` and 4-way source-level C11 ABI export parity (`147`).
 
 use std::collections::BTreeSet;
 use std::ffi::c_char;
@@ -213,7 +213,7 @@ fn assemble_rejects_null_utf8_overlap_and_bad_inputs() {
 }
 
 #[test]
-fn four_way_source_export_parity_is_146() {
+fn four_way_source_export_parity_is_147() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut no_mangle_syms = BTreeSet::new();
     for entry in std::fs::read_dir(manifest.join("src")).expect("src dir") {
@@ -271,6 +271,6 @@ fn four_way_source_export_parity_is_146() {
         }
     }
 
-    assert_eq!(no_mangle_syms.len(), 146);
+    assert_eq!(no_mangle_syms.len(), 147);
     assert_eq!(no_mangle_syms, lib_reexports);
 }

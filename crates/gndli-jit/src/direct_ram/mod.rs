@@ -8,19 +8,27 @@
 //! store-to-load forwarding eliminate redundant TLB lookups and allow read-modify-write ops
 //! (such as `add [rip+disp], rax` and `inc [rip+disp]`) to avoid trailing-load bailouts.
 
+pub(crate) mod a64_neon_int;
+mod a64_neon_mem;
 pub(crate) mod fp_callother;
 pub(crate) mod pair_coalesce;
 mod rv_fp_callother;
+pub(crate) mod rvv_callother;
 pub(crate) mod simd_callother;
 mod simd_callother_ext;
 pub(crate) mod span_coalesce;
 pub(crate) mod swar_coalesce;
 mod swar_pack;
+pub mod sysreg_fast;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wide16;
+mod x86_avx_callother;
+mod x86_avx_extra;
+pub(crate) mod x86_avx_int;
 mod x86_fp_callother;
 mod x86_fp_lower;
+pub(crate) mod x86_gather_lower;
 
 #[cfg(test)]
 pub(crate) use pair_coalesce::coalesce_adjacent_ram_pairs;

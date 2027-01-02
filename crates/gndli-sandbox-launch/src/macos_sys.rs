@@ -20,10 +20,14 @@ use crate::launch_env::{
 use crate::policy::SandboxPolicy;
 use crate::seatbelt::{SANDBOX_EXEC_PATH, generate_sbpl, sandbox_exec_args};
 
+/// Darwin `RLIMIT_CPU` resource identifier (`<sys/resource.h>`).
+const RLIMIT_CPU_RESOURCE: c_int = 0;
 /// Darwin `RLIMIT_CORE` resource identifier (`<sys/resource.h>`).
 const RLIMIT_CORE_RESOURCE: c_int = 4;
 /// Darwin `RLIMIT_NOFILE` resource identifier (`<sys/resource.h>`).
 const RLIMIT_NOFILE_RESOURCE: c_int = 8;
+/// Darwin `RLIM_INFINITY` sentinel.
+const RLIM_INFINITY_U64: u64 = u64::MAX;
 /// Lowest file descriptor marked close-on-exec before exec (`3`, preserving stdio `0..=2`).
 const FIRST_NON_STDIO_FD: c_int = 3;
 /// Default upper fd bound used when `getrlimit(RLIMIT_NOFILE)` fails.
@@ -54,15 +58,40 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
 
-/// Irreversibly set `RLIMIT_CORE` soft and hard limits to zero.
-fn disable_core_dumps() -> io::Result<()> {
-    let zero = Rlimit {
+/// Irreversibly lower `RLIMIT_CORE` to zero and enforce optional `RLIMIT_CPU` / `RLIMIT_NOFILE`.
+fn apply_rlimits(policy: &SandboxPolicy) -> io::Result<()> {
+    set_rlimit_capped(RLIMIT_CORE_RESOURCE, 0)?;
+    if let Some(secs) = policy.max_cpu_secs {
+        set_rlimit_capped(RLIMIT_CPU_RESOURCE, secs)?;
+    }
+    if let Some(nofile) = policy.max_nofile {
+        set_rlimit_capped(RLIMIT_NOFILE_RESOURCE, nofile)?;
+    }
+    Ok(())
+}
+
+fn set_rlimit_capped(resource: c_int, desired: u64) -> io::Result<()> {
+    let mut current = Rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: `&zero` points to a valid, initialized `struct rlimit` for the call's duration.
-    let rc = unsafe { setrlimit(RLIMIT_CORE_RESOURCE, &zero) };
-    if rc == 0 {
+    // SAFETY: `&mut current` points to valid writable `struct rlimit` storage.
+    let rc = unsafe { getrlimit(resource, &mut current) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let capped = if current.rlim_max == RLIM_INFINITY_U64 {
+        desired
+    } else {
+        desired.min(current.rlim_max)
+    };
+    let next = Rlimit {
+        rlim_cur: capped,
+        rlim_max: capped,
+    };
+    // SAFETY: `&next` points to a valid initialized `struct rlimit` for the call's duration.
+    let set_rc = unsafe { setrlimit(resource, &next) };
+    if set_rc == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -190,9 +219,9 @@ pub(crate) fn exec_seatbelt(spec: &LaunchSpec) -> SandboxError {
     if let Some(dir) = chdir {
         cmd.current_dir(dir);
     }
-    if let Err(source) = disable_core_dumps() {
+    if let Err(source) = apply_rlimits(&spec.policy) {
         return SandboxError::PlatformSandbox {
-            mechanism: "setrlimit(RLIMIT_CORE)",
+            mechanism: "setrlimit",
             source,
         };
     }

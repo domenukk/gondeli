@@ -6,6 +6,8 @@ use core::mem::offset_of;
 
 use gndli_sleigh::ContextState;
 
+pub use crate::pinned_abi::{PINNED_GPR_COUNT, PinnedAbiId};
+
 /// Sentinel `tag` indicating an empty/invalid [`NativeTlbEntry`].
 ///
 /// Because valid page tags have their low 12 bits cleared (`addr & !0xFFF`), `u64::MAX` can never
@@ -21,11 +23,148 @@ pub const GUEST_PAGE_OFFSET_MASK: u64 = GUEST_PAGE_SIZE - 1;
 /// Mask selecting the guest page-aligned base address (`!0xFFF`).
 pub const GUEST_PAGE_TAG_MASK: u64 = !GUEST_PAGE_OFFSET_MASK;
 
+/// Guest `2 MiB` hugepage shift (`21` bits).
+pub const HUGE_PAGE_SHIFT: u32 = 21;
+
+/// Guest `2 MiB` hugepage size in bytes (`2_097_152`).
+pub const HUGE_PAGE_SIZE: u64 = 1u64 << HUGE_PAGE_SHIFT;
+
+/// Mask of the guest `2 MiB` hugepage offset bits (`0x1F_FFFF`).
+// PUBLIC-SDK: Shared hugepage/privilege ABI constant re-exported for `gndli-system`.
+pub const HUGE_PAGE_OFFSET_MASK: u64 = HUGE_PAGE_SIZE - 1;
+
+/// Mask selecting the `2 MiB`-aligned guest virtual base address (`!0x1F_FFFF`).
+// PUBLIC-SDK: Shared hugepage/privilege ABI constant re-exported for `gndli-system`.
+pub const HUGE_PAGE_TAG_MASK: u64 = !HUGE_PAGE_OFFSET_MASK;
+
+/// Guest ARM32 `1 MiB` section shift (`20` bits).
+pub const SECTION_PAGE_SHIFT: u32 = 20;
+
+/// Guest ARM32 `1 MiB` section size in bytes (`1_048_576`).
+pub const SECTION_PAGE_SIZE: u64 = 1u64 << SECTION_PAGE_SHIFT;
+
+/// Default number of entries in each split (`read` / `write` / `read+write`) hugepage inline TLB
+/// bank (power of two; `128 * 2 MiB = 256 MiB` direct reach, `128 * 3 * 16 B = 6 KiB` per mode).
+pub const DEFAULT_HUGE_TLB_ENTRIES: usize = 128;
+
+/// Number of entries in the fixed-size circular inline Return Address Stack (power of two;
+/// `32 * 16 B = 512 B`, 8 L1d cache lines).
+pub const RAS_ENTRIES: usize = 32;
+
+/// Bitmask wrapping circular inline RAS indices (`RAS_ENTRIES - 1`).
+pub const RAS_MASK: u32 = (RAS_ENTRIES as u32) - 1;
+
+/// Sentinel `return_pc` indicating an empty/invalid [`RasEntry`].
+pub const RAS_INVALID_PC: u64 = u64::MAX;
+
+/// Number of architecture-mapped `u64` fast system-register slots in [`FastSysregState`].
+pub const FAST_SYSREG_SLOTS: usize = 16;
+
 /// Default number of entries in each split (read / write / read+write) native inline TLB bank
-/// (power of two). With up to 2 active `MmuMode` banks (`2 * 3 * 512 * 16 B = 48 KiB`), the
-/// entire partitioned TLB stays strictly within `48 KiB` (L1d-friendly) while covering 2 MiB per
-/// mode for pointer-chasing workloads.
-pub const DEFAULT_TLB_ENTRIES: usize = 512;
+/// (power of two). With up to 2 active `MmuMode` banks (`2 * 3 * 1024 * 16 B = 96 KiB`, `48 KiB`
+/// per active mode), covers `4 MiB` of 4 KiB pages per mode for pointer-chasing and OS workloads.
+pub const DEFAULT_TLB_ENTRIES: usize = 1024;
+
+/// One circular inline Return Address Stack slot pairing an expected guest return PC with its
+/// resolved native entry address in the active execution domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RasEntry {
+    /// Expected guest return PC (`RAS_INVALID_PC` when empty).
+    pub return_pc: u64,
+    /// Raw executable entry address for `return_pc` (`0` when empty/unresolved).
+    pub entry_ptr: usize,
+}
+
+impl RasEntry {
+    /// Empty sentinel RAS slot that can never match a valid inserted return PC.
+    pub const EMPTY: Self = Self {
+        return_pc: RAS_INVALID_PC,
+        entry_ptr: 0,
+    };
+}
+
+impl Default for RasEntry {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Byte offsets and stride of [`RasEntry`].
+pub mod ras_off {
+    use super::{RasEntry, offset_of};
+
+    /// Offset of `return_pc`.
+    pub const RETURN_PC: usize = offset_of!(RasEntry, return_pc);
+    /// Offset of `entry_ptr`.
+    pub const ENTRY_PTR: usize = offset_of!(RasEntry, entry_ptr);
+    /// Total byte stride of one [`RasEntry`].
+    pub const SIZE: usize = core::mem::size_of::<RasEntry>();
+    /// Log2 byte stride of one [`RasEntry`].
+    pub const ENTRY_SHIFT: u8 = SIZE.trailing_zeros() as u8;
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(ras_off::RETURN_PC == 0);
+    assert!(ras_off::ENTRY_PTR == 8);
+    assert!(ras_off::SIZE == 16);
+    assert!(ras_off::ENTRY_SHIFT == 4);
+    assert!(RAS_ENTRIES.is_power_of_two());
+};
+
+/// Inline-accessible system-register and deterministic timer state passed via
+/// `ShadowJitFrame::fast_sysregs_ptr` whenever `INTERCEPT_CALLOTHER` is clear and no privilege
+/// trap applies.
+///
+/// Architectural slot assignments inside [`Self::regs`] are owned by the sysreg fast-path
+/// lowering (`direct_ram/sysreg_fast.rs` and `gndli-system`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FastSysregState {
+    /// Capability bitmask of inline-eligible sysreg/timer ops (`0` = all disabled/trapped).
+    pub enable_mask: u64,
+    /// Base instruction/timer tick counter (`emu.icount()`) at JIT slice entry.
+    pub base_counter_ticks: u64,
+    /// Virtual timer offset (`CNTVOFF_EL2`, subtracted from physical ticks for `CNTVCT_EL0`).
+    pub cntvoff: u64,
+    /// Architectural counter frequency (`CNTFRQ_EL0` / RISC-V timebase Hz).
+    pub cntfrq: u64,
+    /// Bitmask of `regs[i]` slots written inline by JIT code (synced back on JIT exit).
+    pub dirty_mask: u64,
+    /// Architecture-mapped fast system register slots (`0..FAST_SYSREG_SLOTS`).
+    pub regs: [u64; FAST_SYSREG_SLOTS],
+}
+
+/// Byte offsets of fields inside [`FastSysregState`], verified via `core::mem::offset_of!`.
+pub mod fast_sysreg_off {
+    use super::{FastSysregState, offset_of};
+
+    /// Offset of `enable_mask`.
+    pub const ENABLE_MASK: usize = offset_of!(FastSysregState, enable_mask);
+    /// Offset of `base_counter_ticks`.
+    pub const BASE_COUNTER_TICKS: usize = offset_of!(FastSysregState, base_counter_ticks);
+    /// Offset of `cntvoff`.
+    pub const CNTVOFF: usize = offset_of!(FastSysregState, cntvoff);
+    /// Offset of `cntfrq`.
+    pub const CNTFRQ: usize = offset_of!(FastSysregState, cntfrq);
+    /// Offset of `dirty_mask`.
+    pub const DIRTY_MASK: usize = offset_of!(FastSysregState, dirty_mask);
+    /// Offset of `regs` array (`regs[i]` sits at `REGS + i * 8`).
+    pub const REGS: usize = offset_of!(FastSysregState, regs);
+    /// Total byte size of [`FastSysregState`].
+    pub const SIZE: usize = core::mem::size_of::<FastSysregState>();
+}
+
+const _: () = {
+    assert!(fast_sysreg_off::ENABLE_MASK == 0);
+    assert!(fast_sysreg_off::BASE_COUNTER_TICKS == 8);
+    assert!(fast_sysreg_off::CNTVOFF == 16);
+    assert!(fast_sysreg_off::CNTFRQ == 24);
+    assert!(fast_sysreg_off::DIRTY_MASK == 32);
+    assert!(fast_sysreg_off::REGS == 40);
+    assert!(fast_sysreg_off::SIZE == 40 + FAST_SYSREG_SLOTS * 8);
+};
 
 /// Intercept-mask bit disabling inline JIT lowering/elision of side-effect-free `CALLOTHER`
 /// barriers, hints, and `DC_ZVA`.
@@ -37,6 +176,19 @@ pub const DEFAULT_TLB_ENTRIES: usize = 512;
 /// keys stay isolated. Clearing `INTERCEPT_CALLOTHER` restores inline lowering for newly compiled
 /// blocks without flushing the code cache.
 pub const INTERCEPT_CALLOTHER: u16 = 1 << 0;
+
+/// Intercept-mask bit disabling JIT elision of synthetic AArch64 FP/SIMD access-trap guards
+/// (`__gndli_a64_fp_check`).
+///
+/// Systems using `Aarch64SysDecoder` set this bit whenever `CPACR_EL1`/`CPTR_EL2` currently traps
+/// FP/SIMD at the active exception level, and clear it when FP/SIMD is unrestricted so vector,
+/// crypto, and wide load/store instructions lower directly to native JIT IR.
+pub const INTERCEPT_A64_FP_CHECK: u16 = 1 << 1;
+
+/// `intercept_mask` bit automatically toggled when [`FastSysregState`] mirroring is enabled on
+/// [`crate::JitEngine`], isolating [`CompactBlockKey`]/`IbtcDomain` and gating
+/// `LowerPolicy::allow_fast_sysregs`.
+pub const ENABLE_FAST_SYSREGS: u16 = 1 << 3;
 
 /// Number of entries in the direct-mapped `BitExact` shadow-page inline TLB (power of two).
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -305,6 +457,33 @@ pub(crate) type MemStoreSpanFn =
 pub(crate) type UDiv128Fn =
     unsafe extern "C" fn(ctx: *mut JitContext, lo: u64, hi: u64, div: u64) -> u64;
 
+/// In-place `CALLOTHER` instruction trampoline returning `0` to continue inside the compiled
+/// block or non-zero when the block must exit immediately with `ctx.exit_reason`.
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub(crate) type CallOtherInlineFn = unsafe extern "C" fn(
+    ctx: *mut JitContext,
+    inst_pc: u64,
+    fallthrough_pc: u64,
+    retired_before: u64,
+) -> u32;
+
+/// In-place CSR address-space read helper addressed by direct byte offset (no double `wordsize`
+/// scaling); sets `ctx.exit_reason` on watchpoint, fault, or fallback bailout.
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub(crate) type CsrReadFn =
+    unsafe extern "C" fn(ctx: *mut JitContext, space_id: u32, byte_offset: u64, size: u32) -> u64;
+
+/// In-place CSR address-space write helper addressed by direct byte offset; returns
+/// [`STORE_STATUS_OK`], [`STORE_STATUS_SMC`], or [`STORE_STATUS_ABORT`].
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub(crate) type CsrWriteFn = unsafe extern "C" fn(
+    ctx: *mut JitContext,
+    space_id: u32,
+    byte_offset: u64,
+    value: u64,
+    size: u32,
+) -> u32;
+
 /// Extended `#[repr(C)]` invocation frame wrapping [`JitContext`] at offset `0` with packed
 /// `BitExact` shadow pointers and wide-store slow-path helpers, keeping the public [`JitContext`]
 /// layout strictly unchanged.
@@ -325,12 +504,67 @@ pub struct ShadowJitFrame {
     pub(crate) store_span: MemStoreSpanFn,
     pub(crate) udiv128: UDiv128Fn,
     pub(crate) sdiv128: UDiv128Fn,
+    pub(crate) callother_inline: CallOtherInlineFn,
+    pub(crate) csr_read: CsrReadFn,
+    pub(crate) csr_write: CsrWriteFn,
+    pub(crate) rvv_ptr: *mut core::ffi::c_void,
     pub(crate) pa_helpers: *const core::ffi::c_void,
     pub(crate) helper_ret: u64,
     pub(crate) pair_hi: u64,
     pub(crate) ibtc_ptr: *const core::ffi::c_void,
     pub(crate) t1_ibtc_ptr: *const core::ffi::c_void,
     pub(crate) ibtc_ctx_w0: u32,
+    pub(crate) ras_top: u32,
+    pub(crate) ras_ptr: *mut RasEntry,
+    pub(crate) ras_sites_ptr: *const usize,
+    pub(crate) ras_mask: u32,
+    pub(crate) pinned_abi_id: u8,
+    pub(crate) pinned_reg_width: u8,
+    pub(crate) huge_tlb_shift: u8,
+    pub(crate) pad_abi: u8,
+    pub(crate) pinned_reg_offsets: [u32; PINNED_GPR_COUNT],
+    pub(crate) pad_pinned: u32,
+    pub(crate) pinned_exit_tramp: usize,
+    pub(crate) huge_tlb_read: *const NativeTlbEntry,
+    pub(crate) huge_tlb_write: *const NativeTlbEntry,
+    pub(crate) huge_tlb_rw: *const NativeTlbEntry,
+    pub(crate) huge_tlb_mask: u64,
+    pub(crate) fast_sysregs_ptr: *mut FastSysregState,
+    pub(crate) base_counter_ticks: u64,
+    pub(crate) counter_end_ticks: u64,
+}
+
+/// Optional per-invocation runtime extensions forwarded from [`crate::JitEngine`] into
+/// `invoke_jit_frame` to populate the trailing fields of [`ShadowJitFrame`].
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JitFrameExt {
+    pub(crate) ras_ptr: *mut RasEntry,
+    pub(crate) ras_sites_ptr: *const usize,
+    pub(crate) ras_mask: u32,
+    pub(crate) ras_top: u32,
+    pub(crate) pinned_abi_id: u8,
+    pub(crate) pinned_reg_width: u8,
+    pub(crate) pinned_reg_offsets: [u32; PINNED_GPR_COUNT],
+    pub(crate) pinned_exit_tramp: usize,
+    pub(crate) fast_sysregs_ptr: *mut FastSysregState,
+}
+
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+impl Default for JitFrameExt {
+    fn default() -> Self {
+        Self {
+            ras_ptr: core::ptr::null_mut(),
+            ras_sites_ptr: core::ptr::null(),
+            ras_mask: 0,
+            ras_top: 0,
+            pinned_abi_id: PinnedAbiId::None as u8,
+            pinned_reg_width: 0,
+            pinned_reg_offsets: [0; PINNED_GPR_COUNT],
+            pinned_exit_tramp: 0,
+            fast_sysregs_ptr: core::ptr::null_mut(),
+        }
+    }
 }
 
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -401,6 +635,37 @@ impl ShadowJitFrame {
             unsafe { mark_bailout(ctx) };
             0
         }
+        unsafe extern "C" fn bail_callother_inline(
+            ctx: *mut JitContext,
+            inst_pc: u64,
+            _: u64,
+            _: u64,
+        ) -> u32 {
+            // SAFETY: JIT passes a valid `ShadowJitFrame`/`JitContext` pointer.
+            unsafe {
+                if !ctx.is_null() {
+                    (*ctx).next_pc = inst_pc;
+                    (*ctx).exit_reason = JitExitReason::BailoutToInterp as u32;
+                }
+            }
+            JitExitReason::BailoutToInterp as u32
+        }
+        unsafe extern "C" fn bail_csr_read(ctx: *mut JitContext, _: u32, _: u64, _: u32) -> u64 {
+            // SAFETY: JIT passes a valid `ShadowJitFrame`/`JitContext` pointer.
+            unsafe { mark_bailout(ctx) };
+            0
+        }
+        unsafe extern "C" fn bail_csr_write(
+            ctx: *mut JitContext,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: u32,
+        ) -> u32 {
+            // SAFETY: JIT passes a valid `ShadowJitFrame`/`JitContext` pointer.
+            unsafe { mark_bailout(ctx) };
+            STORE_STATUS_ABORT
+        }
         Self {
             ctx,
             reg_shadow_bits: core::ptr::null_mut(),
@@ -414,12 +679,34 @@ impl ShadowJitFrame {
             store_span: bail_store_span,
             udiv128: bail_udiv128,
             sdiv128: bail_udiv128,
+            callother_inline: bail_callother_inline,
+            csr_read: bail_csr_read,
+            csr_write: bail_csr_write,
+            rvv_ptr: core::ptr::null_mut(),
             pa_helpers: core::ptr::null(),
             helper_ret: 0,
             pair_hi: 0,
             ibtc_ptr: core::ptr::null(),
             t1_ibtc_ptr: core::ptr::null(),
             ibtc_ctx_w0: 0,
+            ras_top: 0,
+            ras_ptr: core::ptr::null_mut(),
+            ras_sites_ptr: core::ptr::null(),
+            ras_mask: 0,
+            pinned_abi_id: PinnedAbiId::None as u8,
+            pinned_reg_width: 0,
+            huge_tlb_shift: HUGE_PAGE_SHIFT as u8,
+            pad_abi: 0,
+            pinned_reg_offsets: [0; PINNED_GPR_COUNT],
+            pad_pinned: 0,
+            pinned_exit_tramp: 0,
+            huge_tlb_read: core::ptr::null(),
+            huge_tlb_write: core::ptr::null(),
+            huge_tlb_rw: core::ptr::null(),
+            huge_tlb_mask: 0,
+            fast_sysregs_ptr: core::ptr::null_mut(),
+            base_counter_ticks: 0,
+            counter_end_ticks: 0,
         }
     }
 
@@ -431,45 +718,86 @@ impl ShadowJitFrame {
     }
 }
 
-#[cfg(all(
-    feature = "cit-runtime",
-    not(target_family = "wasm"),
-    any(target_arch = "x86_64", feature = "cranelift")
-))]
-pub(crate) mod shadow_frame_off {
+/// Byte offsets of extended runtime fields inside [`ShadowJitFrame`] (wrapping [`JitContext`]
+/// at byte offset `0`), verified via `core::mem::offset_of!`.
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub mod shadow_frame_off {
     use super::{ShadowJitFrame, offset_of};
 
-    #[cfg(feature = "cranelift")]
-    pub(crate) const REG_SHADOW_BITS: usize = offset_of!(ShadowJitFrame, reg_shadow_bits);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const SHADOW_TLB: usize = offset_of!(ShadowJitFrame, shadow_tlb);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const SHADOW_LOAD: usize = offset_of!(ShadowJitFrame, shadow_load);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const SHADOW_STORE: usize = offset_of!(ShadowJitFrame, shadow_store);
-    pub(crate) const STORE_PAIR: usize = offset_of!(ShadowJitFrame, store_pair);
-    pub(crate) const ZERO_CACHE_LINE: usize = offset_of!(ShadowJitFrame, zero_cache_line);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const LOAD_PAIR: usize = offset_of!(ShadowJitFrame, load_pair);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const STORE_QUAD: usize = offset_of!(ShadowJitFrame, store_quad);
-    pub(crate) const STORE_SPAN: usize = offset_of!(ShadowJitFrame, store_span);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const UDIV128: usize = offset_of!(ShadowJitFrame, udiv128);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const SDIV128: usize = offset_of!(ShadowJitFrame, sdiv128);
-    #[cfg(all(feature = "cranelift", target_arch = "x86_64", unix))]
-    pub(crate) const PA_HELPERS: usize = offset_of!(ShadowJitFrame, pa_helpers);
-    #[cfg(all(target_arch = "x86_64", unix))]
-    pub(crate) const HELPER_RET: usize = offset_of!(ShadowJitFrame, helper_ret);
-    #[cfg(any(feature = "cranelift", all(target_arch = "x86_64", unix)))]
-    pub(crate) const PAIR_HI: usize = offset_of!(ShadowJitFrame, pair_hi);
-    #[cfg(feature = "cranelift")]
-    pub(crate) const IBTC_PTR: usize = offset_of!(ShadowJitFrame, ibtc_ptr);
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) const T1_IBTC_PTR: usize = offset_of!(ShadowJitFrame, t1_ibtc_ptr);
-    #[cfg(any(feature = "cranelift", target_arch = "x86_64"))]
-    pub(crate) const IBTC_CTX_W0: usize = offset_of!(ShadowJitFrame, ibtc_ctx_w0);
+    /// Offset of `reg_shadow_bits`.
+    pub const REG_SHADOW_BITS: usize = offset_of!(ShadowJitFrame, reg_shadow_bits);
+    /// Offset of `shadow_tlb`.
+    pub const SHADOW_TLB: usize = offset_of!(ShadowJitFrame, shadow_tlb);
+    /// Offset of `shadow_load`.
+    pub const SHADOW_LOAD: usize = offset_of!(ShadowJitFrame, shadow_load);
+    /// Offset of `shadow_store`.
+    pub const SHADOW_STORE: usize = offset_of!(ShadowJitFrame, shadow_store);
+    /// Offset of `store_pair`.
+    pub const STORE_PAIR: usize = offset_of!(ShadowJitFrame, store_pair);
+    /// Offset of `zero_cache_line`.
+    pub const ZERO_CACHE_LINE: usize = offset_of!(ShadowJitFrame, zero_cache_line);
+    /// Offset of `load_pair`.
+    pub const LOAD_PAIR: usize = offset_of!(ShadowJitFrame, load_pair);
+    /// Offset of `store_quad`.
+    pub const STORE_QUAD: usize = offset_of!(ShadowJitFrame, store_quad);
+    /// Offset of `store_span`.
+    pub const STORE_SPAN: usize = offset_of!(ShadowJitFrame, store_span);
+    /// Offset of `udiv128`.
+    pub const UDIV128: usize = offset_of!(ShadowJitFrame, udiv128);
+    /// Offset of `sdiv128`.
+    pub const SDIV128: usize = offset_of!(ShadowJitFrame, sdiv128);
+    /// Offset of `callother_inline`.
+    pub const CALLOTHER_INLINE: usize = offset_of!(ShadowJitFrame, callother_inline);
+    /// Offset of `csr_read`.
+    pub const CSR_READ: usize = offset_of!(ShadowJitFrame, csr_read);
+    /// Offset of `csr_write`.
+    pub const CSR_WRITE: usize = offset_of!(ShadowJitFrame, csr_write);
+    /// Offset of `rvv_ptr`.
+    pub const RVV_PTR: usize = offset_of!(ShadowJitFrame, rvv_ptr);
+    /// Offset of `pa_helpers`.
+    pub const PA_HELPERS: usize = offset_of!(ShadowJitFrame, pa_helpers);
+    /// Offset of `helper_ret`.
+    pub const HELPER_RET: usize = offset_of!(ShadowJitFrame, helper_ret);
+    /// Offset of `pair_hi`.
+    pub const PAIR_HI: usize = offset_of!(ShadowJitFrame, pair_hi);
+    /// Offset of `ibtc_ptr`.
+    pub const IBTC_PTR: usize = offset_of!(ShadowJitFrame, ibtc_ptr);
+    /// Offset of `t1_ibtc_ptr`.
+    pub const T1_IBTC_PTR: usize = offset_of!(ShadowJitFrame, t1_ibtc_ptr);
+    /// Offset of `ibtc_ctx_w0`.
+    pub const IBTC_CTX_W0: usize = offset_of!(ShadowJitFrame, ibtc_ctx_w0);
+    /// Offset of `ras_top`.
+    pub const RAS_TOP: usize = offset_of!(ShadowJitFrame, ras_top);
+    /// Offset of `ras_ptr`.
+    pub const RAS_PTR: usize = offset_of!(ShadowJitFrame, ras_ptr);
+    /// Offset of `ras_sites_ptr`.
+    pub const RAS_SITES_PTR: usize = offset_of!(ShadowJitFrame, ras_sites_ptr);
+    /// Offset of `ras_mask`.
+    pub const RAS_MASK: usize = offset_of!(ShadowJitFrame, ras_mask);
+    /// Offset of `pinned_abi_id`.
+    pub const PINNED_ABI_ID: usize = offset_of!(ShadowJitFrame, pinned_abi_id);
+    /// Offset of `pinned_reg_width`.
+    pub const PINNED_REG_WIDTH: usize = offset_of!(ShadowJitFrame, pinned_reg_width);
+    /// Offset of `huge_tlb_shift`.
+    pub const HUGE_TLB_SHIFT: usize = offset_of!(ShadowJitFrame, huge_tlb_shift);
+    /// Offset of `pinned_reg_offsets`.
+    pub const PINNED_REG_OFFSETS: usize = offset_of!(ShadowJitFrame, pinned_reg_offsets);
+    /// Offset of `pinned_exit_tramp`.
+    pub const PINNED_EXIT_TRAMP: usize = offset_of!(ShadowJitFrame, pinned_exit_tramp);
+    /// Offset of `huge_tlb_read`.
+    pub const HUGE_TLB_READ: usize = offset_of!(ShadowJitFrame, huge_tlb_read);
+    /// Offset of `huge_tlb_write`.
+    pub const HUGE_TLB_WRITE: usize = offset_of!(ShadowJitFrame, huge_tlb_write);
+    /// Offset of `huge_tlb_rw`.
+    pub const HUGE_TLB_RW: usize = offset_of!(ShadowJitFrame, huge_tlb_rw);
+    /// Offset of `huge_tlb_mask`.
+    pub const HUGE_TLB_MASK: usize = offset_of!(ShadowJitFrame, huge_tlb_mask);
+    /// Offset of `fast_sysregs_ptr`.
+    pub const FAST_SYSREGS_PTR: usize = offset_of!(ShadowJitFrame, fast_sysregs_ptr);
+    /// Offset of `base_counter_ticks`.
+    pub const BASE_COUNTER_TICKS: usize = offset_of!(ShadowJitFrame, base_counter_ticks);
+    /// Offset of `counter_end_ticks`.
+    pub const COUNTER_END_TICKS: usize = offset_of!(ShadowJitFrame, counter_end_ticks);
 }
 
 /// Byte offsets of fields inside [`JitContext`], verified via `core::mem::offset_of!`.
@@ -725,6 +1053,20 @@ pub trait JitMmioHook {
 
     /// Attempt to write `size` (`1 | 2 | 4 | 8`) little-endian bytes from `value` to physical MMIO `addr`.
     fn try_write(&mut self, addr: u64, value: u64, size: u32) -> bool;
+
+    /// PC-aware variant of [`Self::try_read`] supplying the guest instruction `pc` that initiated
+    /// the MMIO load (for PC-range bus firewalls / MPUs). Defaults to [`Self::try_read`].
+    #[inline]
+    fn try_read_at_pc(&mut self, _pc: u64, addr: u64, size: u32) -> Option<u64> {
+        self.try_read(addr, size)
+    }
+
+    /// PC-aware variant of [`Self::try_write`] supplying the guest instruction `pc` that initiated
+    /// the MMIO store (for PC-range bus firewalls / MPUs). Defaults to [`Self::try_write`].
+    #[inline]
+    fn try_write_at_pc(&mut self, _pc: u64, addr: u64, value: u64, size: u32) -> bool {
+        self.try_write(addr, value, size)
+    }
 
     /// Returns `true` when this hook observes every guest RAM load and store (suppressing inline
     /// native TLB population and cooperative direct-RAM fast paths so JIT helpers invoke

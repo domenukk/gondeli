@@ -14,7 +14,8 @@ use gndli_sleigh::{ContextState, DecodedInst, IsaInfo, PcodeOp};
 
 use crate::error::JitError;
 use crate::pcode_opt::{
-    LowerPolicy, OptBlock, OptOptions, optimize_block, optimize_decoded_with_policy,
+    LowerPolicy, OptBlock, OptInstKind, OptOp, OptOptions, optimize_block,
+    optimize_decoded_with_policy,
 };
 
 use super::emit::EmitInternalOpts;
@@ -327,9 +328,15 @@ fn compile_traced_unit(
             allow_wide_store: emit_opts.enable_tlb,
             allow_tier2_ext: true,
             allow_float: fp_allowed,
-            allow_fp_ext: false,
+            allow_fp_ext: fp_allowed,
             allow_fma: false,
             strict_fp,
+            allow_callother_inline: false,
+            allow_csr_inline: false,
+            allow_rvv_inline: false,
+            allow_avx_gather: false,
+            elide_a64_fp_check: false,
+            allow_fast_sysregs: false,
         }
     } else {
         LowerPolicy::default()
@@ -337,7 +344,23 @@ fn compile_traced_unit(
     let mut opt_blocks = Vec::with_capacity(traced.len());
     for (idx, blk) in traced.iter().enumerate() {
         let span = blk.end.wrapping_sub(blk.start) & addr_mask;
-        let opt = optimize_decoded_with_policy(&blk.insts, start_ctx, span, isa, opt_cfg, policy);
+        let mut opt =
+            optimize_decoded_with_policy(&blk.insts, start_ctx, span, isa, opt_cfg, policy);
+        // If `allow_fp_ext` packed a scalar-compatible SSE/NEON instruction into an unsupported
+        // `VecFloat`/`FloatExt` op, fall back to `allow_fp_ext: false` when that keeps more
+        // leading supported instructions.
+        if policy.allow_fp_ext && opt.as_ref().is_some_and(has_unsupported_vec_or_fp_ext) {
+            let fb_policy = LowerPolicy {
+                allow_fp_ext: false,
+                ..policy
+            };
+            if let Some(fb) =
+                optimize_decoded_with_policy(&blk.insts, start_ctx, span, isa, opt_cfg, fb_policy)
+                && count_leading_supported(&fb) > opt.as_ref().map_or(0, count_leading_supported)
+            {
+                opt = Some(fb);
+            }
+        }
         let Some(opt) = opt else {
             if idx == 0 {
                 return Err(JitError::UnsupportedBlock {
@@ -370,6 +393,29 @@ fn compile_traced_unit(
     };
     let built = build_wasm_unit_module(&selected, emit_opts, internal)?;
     Ok((meta, built))
+}
+
+fn has_unsupported_vec_or_fp_ext(opt: &OptBlock) -> bool {
+    opt.insts.iter().any(|inst| {
+        let OptInstKind::Ops { ops, .. } = &inst.kind else {
+            return false;
+        };
+        ops.iter().any(|op| {
+            matches!(op, OptOp::VecFloat { .. })
+                || matches!(
+                    op,
+                    OptOp::FloatExt { kind, b, .. }
+                        if !(super::float::is_float_ext_supported(*kind) && b.is_some())
+                )
+        })
+    })
+}
+
+fn count_leading_supported(opt: &OptBlock) -> usize {
+    opt.insts
+        .iter()
+        .take_while(|i| is_inst_supported(&i.kind))
+        .count()
 }
 
 fn select_opt_blocks(

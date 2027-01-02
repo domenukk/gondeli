@@ -1889,6 +1889,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
+ "flate2",
  "gndli-core",
  "gndli-lift",
  "gndli-loader",
@@ -1897,6 +1898,7 @@ dependencies = [
  "rustc_apfloat",
  "serde",
  "serde_json",
+ "tar",
  "thiserror 2.0.24",
 ]
 
@@ -1928,6 +1930,7 @@ dependencies = [
 name = "gndli-jit"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "cit",
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1936,7 +1939,10 @@ dependencies = [
  "gndli-emu",
  "gndli-lift",
  "gndli-sleigh",
+ "postcard",
+ "serde",
  "thiserror 2.0.24",
+ "tracing",
 ]
 
 [[package]]
@@ -2039,6 +2045,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
+ "flate2",
  "gdbstub",
  "gndli-core",
  "gndli-emu",
@@ -3518,6 +3525,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

@@ -312,10 +312,10 @@ extern "C" fn wasm_helper_mem_load(ctx_base: i32, addr: i64, size: i32) -> i64 {
             }
             // Fast path 3: direct single-scalar MMIO hook (e.g. `ChipFastMmio`).
             if let Some(mmio_ptr) = host.mmio {
-                // SAFETY: `mmio_ptr` is exclusively borrowed for this slice; `try_read` does not
-                // block on `SharedRamRegion` locks.
+                // SAFETY: `mmio_ptr` is exclusively borrowed for this slice; `try_read_at_pc`
+                // does not block on `SharedRamRegion` locks.
                 let mmio = unsafe { &mut *mmio_ptr };
-                if let Some(val) = mmio.try_read(guest_addr, sz as u32) {
+                if let Some(val) = mmio.try_read_at_pc(ctx.next_pc, guest_addr, sz as u32) {
                     ctx.exit_reason = 0;
                     return val as i64;
                 }
@@ -399,12 +399,15 @@ extern "C" fn wasm_helper_mem_store(ctx_base: i32, addr: i64, val: i64, size: i3
             }
             // Fast path 3: direct single-scalar MMIO write (guards released so DMA can lock RAM).
             if host.mmio.is_some() {
+                let init_pc = ctx.next_pc;
                 let handled = with_shared_released(host, |h| {
                     let Some(mmio_ptr) = h.mmio else {
                         return false;
                     };
                     // SAFETY: `mmio_ptr` is exclusively borrowed for this slice.
-                    unsafe { (*mmio_ptr).try_write(guest_addr, val as u64, sz as u32) }
+                    unsafe {
+                        (*mmio_ptr).try_write_at_pc(init_pc, guest_addr, val as u64, sz as u32)
+                    }
                 });
                 if handled {
                     return STORE_STATUS_OK as i32;

@@ -13,7 +13,7 @@ in this file by `crates/gndli-cli/tests/cli_v2_tests.rs`.
 | `--json` | Emit structured JSON output (and JSON error envelopes on stderr). |
 | `--format table\|json\|jsonl\|sarif` | Global output format selector (subcommand-specific `--format` on `decompile` and `query` remains accepted after the subcommand). |
 | `--secure[=true\|false]` | Strictly typed `SandboxMode` (`Secure` vs `Standard`). Only `true` and `false` are accepted (`--secure=false` alone yields `Standard`; any other value or a trailing `--secure=false` downgrading an earlier `--secure` exits `2`). |
-| `--secure-os[=true\|false]` | Strictly typed, monotonic OS-enforced isolation on Linux. Prefers `bubblewrap` (`bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session`, empty read-only `/usr/local`, read-only explicit inputs, `0o700`-staged `--out` files and directories), and falls back to the sibling/PATH pure-Rust `gndli-sandbox-launch` (Landlock + seccomp-BPF with `--no-net --no-rwx` and `0o700`-staged `--out`) when `bwrap` is unavailable. Implies `--secure`. Fails closed if neither backend is available, on non-Linux hosts, or when enforcement fails (never silently downgrades). |
+| `--secure-os[=true\|false]` | Strictly typed, monotonic OS-enforced isolation across Linux, macOS, Windows, and OpenBSD. On Linux, prefers `bubblewrap` (`bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session`, empty read-only `/usr/local`, read-only explicit inputs including `--rootfs` and `--lua`, `0o700`-staged `--out` files and directories), and falls back to the sibling/PATH pure-Rust `gndli-sandbox-launch` (Landlock + seccomp-BPF + `RLIMIT_*`). On macOS (`sandbox-exec` Seatbelt `(deny default)`), Windows (AppContainer + Job Object memory/CPU limits + restricted token), and OpenBSD (`unveil` + `pledge` + `RLIMIT_*`), invokes `gndli-sandbox-launch` directly. Implies `--secure`. Fails closed if no backend is available or when enforcement fails (never silently downgrades). |
 | `--no-decompile[=true\|false]` | Strictly typed, monotonic `DecompilePolicy`. When enabled, rejects `decompile` (C/Rust/`export-c`/`export-rs`), `verify --recomp`, and `project vcs diff-rev --c/--rs`, strips `decompiled_c_zlib` from `project index query`, advertises `"decompile":"forbidden"` via `gndli web` (`/gndli-config.json` and `X-Gndli-Decompile`), and hides/rejects MCP `decomp`, `decompile`, `export_c`, `export_rs`, `source_overlay`, `export` (`c`/`rs`), `verify` (`recomp`), and `source` (`overlay`), while allowing `run`, `emu`, `sys`, `world`, `rehost`, `fuzz`, `rewrite`, `patch`, `diff`, `query`, `disasm`, `ir`/`pcode`, `inspect`, and `export` (`sarif`). |
 
 ### Exit Codes
@@ -46,13 +46,14 @@ When `--secure` (or `--secure=true`) is active on any CLI subcommand or MCP serv
 - **Implicit XDG spec discovery** (`$XDG_DATA_HOME/gndli/specs`) is skipped; pass `--sleigh-dir` or set `GONDELI_SLEIGH_DIR` / `GONDELI_GHIDRA_SLA_DIR` explicitly.
 - **Non-regular and symlinked inputs** (devices such as `/dev/zero`, FIFOs, sockets, directories, and symlinks) are rejected.
 
-#### `gndli-sandbox-launch` (Linux Landlock + seccomp-BPF)
+#### `gndli-sandbox-launch` (Multi-OS Process Sandbox)
 
-Standalone pure-Rust launcher (Linux `x86_64` and `aarch64`) used as the `--secure-os` fallback when `bwrap` is absent, or directly to confine a subprocess without user namespaces:
+Standalone pure-Rust launcher used by `--secure-os` across Linux (Landlock + seccomp-BPF + `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*`), macOS (Seatbelt `(deny default)` + `RLIMIT_*`), Windows (AppContainer + Job Object memory/time limits + restricted token), and OpenBSD (`unveil` + `pledge` + `RLIMIT_*`):
 
 ```text
 gndli-sandbox-launch [--ro <path>]... [--rw <path>]... [--no-net] [--no-rwx]
-                     [--require-landlock] [--chdir <dir>] [--setenv <KEY=VAL>]...
+                     [--require-landlock] [--max-as-mb <MB>] [--max-cpu-secs <SECS>]
+                     [--max-nofile <N>] [--chdir <dir>] [--setenv <KEY=VAL>]...
                      -- <program> [args...]
 gndli-sandbox-launch --probe
 ```
@@ -156,16 +157,18 @@ gndli emu <binary> [--entry HEX] [--max-insns N] [--jit[=BOOL]] [--gdb HOST:PORT
 Boot a full-system board preset (`aarch64_virt`, `aarch64_virt_el2`, `arm_virt`, `riscv64_virt`, `cortex_m33_tz`, `dual_chip_soc`, `x86_64_pc`).
 
 ```text
-gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb HOST:PORT]
-          [--gdb-source DIR] [--el2[=BOOL]] [--smp N] [--exec-mode el1|el2]
+gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--max-steps N] [--timeout-ms MS]
+          [--max-ram-mb MB] [--jit[=BOOL]] [--gdb HOST:PORT] [--gdb-source DIR]
+          [--el2[=BOOL]] [--smp N] [--exec-mode el1|el2]
           [--kernel PATH] [--initrd PATH] [--cmdline STR] [--dtb PATH]
+          [--tap IFACE] [--slirp[=BOOL]] [--share-9p DIR[:ro|:rw]]
           [--plugin PATH[@HEX_ADDR]]... [--workbench-ws HOST:PORT]
-          [--interactive[=BOOL]] [--display WxH] [--simplefb[=BOOL]]
+          [--interactive[=BOOL]] [--display WxH] [--simplefb[=BOOL]] [--record-ttd[=BOOL]]
           [--kasan[=BOOL]] [--kmsan[=BOOL]] [--ktsan[=BOOL]] [--kmemleak[=BOOL]]
           [--attack none|glitch|rowhammer|weakmem|spectre|dma-toctou|stale-iotlb|revizor]
-          [--lua-script PATH | --lua-path PATH] [--lua-fuel N] [--lua-memfs[=BOOL] | --lua-dir DIR]
+          [--lua FILE | --lua-script FILE|INLINE | --lua-path PATH] [--lua-fuel N] [--lua-memfs[=BOOL] | --lua-dir DIR]
           [--sleigh-dir DIR] [--cache DIR]
-          [--secure[=BOOL]] [--no-decompile[=BOOL]] [--json]
+          [--secure[=BOOL]] [--secure-os[=BOOL]] [--no-decompile[=BOOL]] [--json]
 ```
 
 - `--el2` selects AArch64 EL2 hypervisor execution (promoting `aarch64_virt` to `aarch64_virt_el2` and setting `--exec-mode el2`; rejected on non-AArch64 boards). `--smp N` (`1..=64`), `--exec-mode el1|el2`, `--kernel`, `--initrd`, `--cmdline`, and `--dtb` configure Linux / hypervisor boot images directly on `SysBootRequest`.
@@ -174,9 +177,10 @@ gndli sys <board> [--image BIN] [--entry HEX] [--quanta N] [--jit[=BOOL]] [--gdb
 - `--interactive` (or `--quanta 0`) runs unbounded in single-quantum slices until guest halt/shutdown, sleeping `2 ms` while `waiting_for_irq` with no pending input/serial RX, draining `GDKB`/`GDPT`/`GDTX` RX on every slice, and streaming incremental UART TX (`GDTX`) and flushed `VirtioGpu`/`SimpleFb` frames (`GDFB`).
 - `--display WxH` selects display geometry (`1..=1920` × `1..=1080`, default `640x480` when `--workbench-ws` or `--simplefb` is active).
 - `--simplefb` additionally polls a RAM-backed `SimpleFb` framebuffer (XRGB8888 converted to RGBA8888, placed near the top of board RAM) and emits `GDFB` frames when contents change.
-- `--kasan`, `--kmsan`, `--ktsan`, and `--kmemleak` enable kernel-level memory and concurrency checks on guest RAM accesses without recompiling the guest (shadow-byte OOB/UAF, uninitialized reads, cross-chip data races, and an exit-time unreachable-allocation sweep). They cannot be combined with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, `--workbench-ws`, `--lua-script`, or `--attack`.
-- Combining `--lua-script` / `--lua-path` with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, or `--workbench-ws` fails closed with exit `2`.
-- User-mode observability flags (`--strace`, `--trace-blocks`, `--dump-blocks`, `--ltrace`, `--frontiers`, `--jit-stats`, `--jit-debug`, `--record-ttd`, `--taint`, `--taint-reg`, `--taint-sink-reg`, `--sanitize`, `--alloc-mode`, `--deep-alloc-detect`, `--alloc-fn`, `--ubsan-align`, `--ubsan-trap`, and `--drcov`) fail closed with exit `2` on `gndli sys` instead of being silently ignored or writing a 0-BB file; use `gndli emu` for user-mode observability.
+- `--kasan`, `--kmsan`, `--ktsan`, and `--kmemleak` enable kernel-level memory and concurrency checks on guest RAM accesses without recompiling the guest (shadow-byte OOB/UAF, uninitialized reads, cross-chip data races, and an exit-time unreachable-allocation sweep). Under `--secure`, they compose cleanly with `--lua`/`--lua-script`/`--lua-memfs`, `--record-ttd`, `--max-steps`, `--timeout-ms`, and `--max-ram-mb` (capped at `256 MiB` by default under `--secure`); they cannot be combined with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, `--workbench-ws`, or `--attack`.
+- `--tap`, `--slirp`, and `--share-9p` attach host networking or host 9p directory shares outside `--secure` and are **strictly forbidden under `--secure` / `--secure-os`**.
+- Combining `--lua`/`--lua-script`/`--lua-path` with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, or `--workbench-ws` fails closed with exit `2`.
+- User-mode-only observability flags (`--strace`, `--trace-blocks`, `--dump-blocks`, `--ltrace`, `--frontiers`, `--jit-stats`, `--jit-debug`, `--taint`, `--taint-reg`, `--taint-sink-reg`, `--sanitize`, `--alloc-mode`, `--deep-alloc-detect`, `--alloc-fn`, `--ubsan-align`, `--ubsan-trap`, and `--drcov`) fail closed with exit `2` on `gndli sys` instead of being silently ignored or writing a 0-BB file; `--record-ttd` is supported natively on `gndli sys` (combining `--gdb` with `--record-ttd=false` remains rejected with exit `2`).
 
 #### Observability Flags (`emu`, plus Lua flags on `sys`)
 
@@ -501,20 +505,23 @@ gndli objdump [-d|-D|--disassemble[=SYM]] [-f|--file-headers] [-h|--section-head
 
 ### `run`
 
-Execute a static or dynamically linked (`PT_INTERP` / `ld.so`) Linux ELF in `qemu-user`-style user-mode emulation with streaming `stdin`/`stdout`/`stderr`, guest exit-code forwarding, optional confined sysroot, W^X JIT, and binary-only sanitizers.
+Execute static or dynamically linked (`PT_INTERP` / `ld.so`) Linux ELF binaries (VM-less across Linux, macOS, Windows, and WebAssembly), Windows PE32/PE32+ executables, or macOS Mach-O binaries in user-mode emulation with streaming stdio, guest exit-code forwarding, bounded in-memory CoW VFS (`--rootfs`), mock/host networking (`--net`), Safe Mode (`--secure` / `--secure-os`), sanitizers, taint, and sandboxed Lua hooks.
 
 ```text
-Usage: gndli run <elf> [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
-         [--env KEY=VAL]... [--jit[=BOOL]] [--sanitize MODE[,MODE...]] [--max-insns N]
-         [--sleigh-dir DIR] [--cache DIR] [--secure] [--json] [-- <guest-args>...]
-  --sysroot DIR     Confined read-only host sysroot (requires --host-fs; denied under --secure)
-  --rw-sysroot DIR  Confined read-write host sysroot (requires --host-fs; denied under --secure)
-  --host-fs         Explicit opt-in for host sysroot access (fails closed under --secure)
-  --env KEY=VAL     Pass a guest environment variable (repeatable)
-  --jit             Execute via W^X Tier-1/2 JIT (denied under --secure)
-  --sanitize LIST   Comma-separated sanitizers: asan,msan,mte,scs,tsan,ubsan
-  --max-insns N     Maximum guest instructions (default 100000000)
+Usage: gndli run <binary> [--os auto|linux|windows|macos] [--rootfs TAR|TAR.GZ]
+         [--net none|mock|host] [--sysroot DIR | --rw-sysroot DIR] [--host-fs[=BOOL]]
+         [--env KEY=VAL]... [--clear-env[=BOOL]] [--deterministic[=BOOL]] [--jit[=BOOL]]
+         [--max-steps N] [--max-insns N] [--timeout-ms MS] [--max-ram-mb MB]
+         [--max-vfs-mb MB] [--max-fds N] [--max-procs N] [--max-output-bytes N]
+         [--lua FILE | --lua-script FILE|INLINE] [--lua-fuel N] [--lua-memfs]
+         [--asan] [--sanitize MODE[,MODE...]] [--taint] [--trace] [--dump-syscalls]
+         [--strace[=raw|decode|summary]] [--trace-blocks] [--dump-blocks] [--drcov PATH]
+         [--jit-stats] [--jit-debug] [--ubsan-align] [--ubsan-trap]
+         [--sleigh-dir DIR] [--cache DIR] [--secure] [--secure-os] [--json]
+         [-- <guest-args>...]
 ```
+
+- **Safe Mode (`--secure` / `--secure-os`)**: enforces pure Tier-0 interpreter execution (`--jit` denied, zero RWX), zero host writes (`--host-fs`/`--sysroot`/`--rw-sysroot`/`--drcov`/`--lua-dir` denied; `--rootfs <tar|tar.gz>` mounted into a bounded in-memory CoW VFS rejecting tar-slip `..`, absolute paths, symlink escapes, and tar bombs), zero host network (`--net host` denied; `--net none` default, `--net mock` permitted), scrubbed host env (`--clear-env` forced ON), hard default resource caps (`max_steps=50M`, `timeout_ms=30000`, `max_ram_mb=256`, `max_vfs_mb=64`, `max_fds=128`, `max_procs=16`, `max_output_bytes=16 MiB`), and full sandboxed Lua hooking (`LuaSandbox::secure()`) + sanitizers + syscall tracing.
 
 ### `rewrite`
 

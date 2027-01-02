@@ -14,7 +14,7 @@ use gndli_sleigh::{DecodedInst, IsaInfo};
 use crate::bridge::SnapshotStore;
 use crate::hooks::CONTINUE_SENTINEL;
 use crate::runtime::{EmuCallRequest, HandlerSlot, LuaConfig, LuaEngine, LuaError, u64_to_lua_int};
-use crate::runtime_sandbox::{DecodedSyscallSentinel, decode_syscall_table};
+use crate::runtime_sandbox::{DecodedSyscallSentinel, decode_action_table, decode_syscall_table};
 use crate::userop::{HALT_SENTINEL, UNHANDLED_SENTINEL};
 
 const SYSCALL_SLOT_PREFIX: &str = "syscall";
@@ -58,19 +58,33 @@ impl LuaErrorSlot {
     }
 }
 
-/// Passive [`CodeInjector`] adapter forwarding instruction and edge events to a [`LuaEngine`].
+/// Passive [`CodeInjector`] adapter forwarding instruction, edge, memory, and fault events to a
+/// [`LuaEngine`].
 ///
-/// Define optional global functions `on_insn(addr, mnemonic, len, icount)` and/or
-/// `on_edge(from, to, is_indirect)` in the backing engine. Because [`CodeInjector`] receives
-/// read-only state and returns `()`, any Lua runtime error is retrievable via
+/// Define optional global functions:
+/// - `on_insn(addr, mnemonic, len, icount)`
+/// - `on_edge(from, to, is_indirect)`
+/// - `on_mem_read(addr, size)`
+/// - `on_mem_write(addr, size)`
+/// - `on_fault(pc, addr, size, is_write)`
+///
+/// Any callback may return `false` or `gndli.Action.Stop` to request an immediate stop via
+/// [`CodeInjector::take_pending_trap`]. Any Lua runtime error is retrievable via
 /// [`Self::take_last_error`] (or through a cloned [`LuaErrorSlot`] obtained from
-/// [`Self::error_slot`] prior to boxing).
+/// [`Self::error_slot`] prior to boxing); resource exhaustion errors (`FuelExhausted` /
+/// `MemoryExhausted`) and (when `trap_on_error` is enabled) all runtime errors also raise an
+/// immediate pending trap so runaway hooks never spin.
 #[derive(Clone)]
 pub struct LuaCodeInjector {
     engine: Arc<LuaEngine>,
     has_on_insn: bool,
     has_on_edge: bool,
+    has_on_mem_read: bool,
+    has_on_mem_write: bool,
+    has_on_fault: bool,
+    trap_on_error: bool,
     last_error: Arc<Mutex<Option<LuaError>>>,
+    pending_trap: Arc<Mutex<Option<EmuExit>>>,
 }
 
 impl fmt::Debug for LuaCodeInjector {
@@ -79,28 +93,46 @@ impl fmt::Debug for LuaCodeInjector {
             .field("engine", &self.engine)
             .field("has_on_insn", &self.has_on_insn)
             .field("has_on_edge", &self.has_on_edge)
+            .field("has_on_mem_read", &self.has_on_mem_read)
+            .field("has_on_mem_write", &self.has_on_mem_write)
+            .field("has_on_fault", &self.has_on_fault)
             .finish()
     }
 }
 
 impl LuaCodeInjector {
-    /// Construct a [`LuaCodeInjector`] from Lua source defining `on_insn` and/or `on_edge`.
+    /// Construct a [`LuaCodeInjector`] from Lua source defining any supported passive hook globals.
     pub fn from_source(source: &str, config: LuaConfig) -> Result<Self, LuaError> {
         let engine = Arc::new(LuaEngine::new(config)?);
         engine.exec(source)?;
         Self::from_engine(engine)
     }
 
-    /// Wrap an existing [`LuaEngine`] that already defines `on_insn` and/or `on_edge`.
+    /// Wrap an existing [`LuaEngine`] that already defines passive hook globals.
     pub fn from_engine(engine: Arc<LuaEngine>) -> Result<Self, LuaError> {
         let has_on_insn = engine.has_function("on_insn")?;
         let has_on_edge = engine.has_function("on_edge")?;
+        let has_on_mem_read = engine.has_function("on_mem_read")?;
+        let has_on_mem_write = engine.has_function("on_mem_write")?;
+        let has_on_fault = engine.has_function("on_fault")?;
         Ok(Self {
             engine,
             has_on_insn,
             has_on_edge,
+            has_on_mem_read,
+            has_on_mem_write,
+            has_on_fault,
+            trap_on_error: false,
             last_error: Arc::new(Mutex::new(None)),
+            pending_trap: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Configure whether every Lua callback error triggers an immediate [`EmuExit::HostTrap`].
+    #[must_use]
+    pub const fn with_trap_on_error(mut self, enabled: bool) -> Self {
+        self.trap_on_error = enabled;
+        self
     }
 
     /// Borrow the underlying shared [`LuaEngine`].
@@ -121,6 +153,34 @@ impl LuaCodeInjector {
         self.has_on_edge
     }
 
+    /// Return `true` when `on_mem_read` is registered on the backing engine.
+    #[must_use]
+    pub const fn has_on_mem_read(&self) -> bool {
+        self.has_on_mem_read
+    }
+
+    /// Return `true` when `on_mem_write` is registered on the backing engine.
+    #[must_use]
+    pub const fn has_on_mem_write(&self) -> bool {
+        self.has_on_mem_write
+    }
+
+    /// Return `true` when `on_fault` is registered on the backing engine.
+    #[must_use]
+    pub const fn has_on_fault(&self) -> bool {
+        self.has_on_fault
+    }
+
+    /// Return `true` when at least one passive Lua hook callback is defined.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.has_on_insn
+            || self.has_on_edge
+            || self.has_on_mem_read
+            || self.has_on_mem_write
+            || self.has_on_fault
+    }
+
     /// Return a cloneable [`LuaErrorSlot`] pointing at this injector's captured error slot.
     #[must_use]
     pub fn error_slot(&self) -> LuaErrorSlot {
@@ -139,6 +199,45 @@ impl LuaCodeInjector {
         self.error_slot().take_last_error()
     }
 
+    fn set_pending_trap(&self, exit: EmuExit) {
+        let mut guard = match self.pending_trap.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.is_none() {
+            *guard = Some(exit);
+        }
+    }
+
+    fn handle_callback_result(&self, name: &str, res: Result<LuaValue, LuaError>) {
+        match res {
+            Ok(val) => {
+                let wants_stop = match &val {
+                    LuaValue::Bool(false) => true,
+                    LuaValue::Bytes(b) if b.as_slice() == b"stop" => true,
+                    other => matches!(
+                        decode_action_table(other),
+                        Some(Ok(crate::hooks::HookAction::Stop))
+                    ),
+                };
+                if wants_stop {
+                    self.set_pending_trap(EmuExit::HostTrap(format!("stopped by Lua {name} hook")));
+                }
+            }
+            Err(err) => {
+                let must_trap = self.trap_on_error
+                    || matches!(
+                        err,
+                        LuaError::FuelExhausted { .. } | LuaError::MemoryExhausted(_)
+                    );
+                if must_trap {
+                    self.set_pending_trap(EmuExit::HostTrap(format!("Lua {name} hook: {err}")));
+                }
+                self.record_err(err);
+            }
+        }
+    }
+
     fn record_err(&self, err: LuaError) {
         let mut guard = match self.last_error.lock() {
             Ok(g) => g,
@@ -149,6 +248,10 @@ impl LuaCodeInjector {
 }
 
 impl CodeInjector for LuaCodeInjector {
+    fn is_active(&self) -> bool {
+        self.has_any()
+    }
+
     fn on_insn_start(&mut self, addr: Address, decoded: &DecodedInst, cpu: &CpuState) {
         if !self.has_on_insn {
             return;
@@ -159,9 +262,8 @@ impl CodeInjector for LuaCodeInjector {
             LuaValue::Int(i64::from(decoded.len)),
             LuaValue::Int(u64_to_lua_int(cpu.icount)),
         ]);
-        if let Err(err) = self.engine.call("on_insn", args) {
-            self.record_err(err);
-        }
+        let res = self.engine.call("on_insn", args);
+        self.handle_callback_result("on_insn", res);
     }
 
     fn on_edge(&mut self, from: Address, to: Address, is_indirect: bool) {
@@ -173,8 +275,52 @@ impl CodeInjector for LuaCodeInjector {
             LuaValue::Int(u64_to_lua_int(to.offset)),
             LuaValue::Bool(is_indirect),
         ]);
-        if let Err(err) = self.engine.call("on_edge", args) {
-            self.record_err(err);
+        let res = self.engine.call("on_edge", args);
+        self.handle_callback_result("on_edge", res);
+    }
+
+    fn on_mem_read(&mut self, addr: Address, size: u32) {
+        if !self.has_on_mem_read {
+            return;
+        }
+        let args = LuaMultiValue(vec![
+            LuaValue::Int(u64_to_lua_int(addr.offset)),
+            LuaValue::Int(i64::from(size)),
+        ]);
+        let res = self.engine.call("on_mem_read", args);
+        self.handle_callback_result("on_mem_read", res);
+    }
+
+    fn on_mem_write(&mut self, addr: Address, size: u32) {
+        if !self.has_on_mem_write {
+            return;
+        }
+        let args = LuaMultiValue(vec![
+            LuaValue::Int(u64_to_lua_int(addr.offset)),
+            LuaValue::Int(i64::from(size)),
+        ]);
+        let res = self.engine.call("on_mem_write", args);
+        self.handle_callback_result("on_mem_write", res);
+    }
+
+    fn on_mem_fault(&mut self, pc: Address, addr: Address, size: u32, is_write: bool) {
+        if !self.has_on_fault {
+            return;
+        }
+        let args = LuaMultiValue(vec![
+            LuaValue::Int(u64_to_lua_int(pc.offset)),
+            LuaValue::Int(u64_to_lua_int(addr.offset)),
+            LuaValue::Int(i64::from(size)),
+            LuaValue::Bool(is_write),
+        ]);
+        let res = self.engine.call("on_fault", args);
+        self.handle_callback_result("on_fault", res);
+    }
+
+    fn take_pending_trap(&mut self) -> Option<EmuExit> {
+        match self.pending_trap.lock() {
+            Ok(mut g) => g.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
         }
     }
 }

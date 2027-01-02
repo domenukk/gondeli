@@ -898,3 +898,63 @@ fn install_isa_clears_active_sys_machine_and_preserves_staged_blobs() {
     );
     assert_eq!(call(&mut wb, "sys_run", json!({}))["ok"], false);
 }
+
+#[test]
+fn ttd_reverse_step_and_reverse_continue_breakpoints() {
+    let mut wb = Workbench::new();
+    wb.load_isa_slaspec_named(
+        "tiny_mem.slaspec",
+        TINY_MEM_SLASPEC,
+        Some(ArchId::Custom(9)),
+        None,
+    )
+    .expect("load isa");
+
+    // 5x inc_r0 at 0x1000..0x1004; record with TTD enabled.
+    let run = call(
+        &mut wb,
+        "emu_run",
+        json!({
+            "hex": "0101010101",
+            "base": "0x1000",
+            "reset": true,
+            "record_ttd": true,
+            "max_insns": 5,
+            "regs": { "r0": 0 }
+        }),
+    );
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(run["data"]["icount"], 5);
+    assert_eq!(run["data"]["regs"]["r0"], "0x5");
+
+    // `bs` (reverse_step) by 1 instruction moves icount 5 -> 4, r0 -> 4.
+    let bs = call(&mut wb, "ttd_seek", json!({ "action": "bs", "count": 1 }));
+    assert_eq!(bs["ok"], true, "{bs}");
+    assert_eq!(bs["data"]["icount"], 4);
+    assert_eq!(bs["data"]["pc"], "0x1004");
+    assert_eq!(bs["data"]["regs"]["r0"], "0x4");
+
+    // `bc` (reverse_continue) with breakpoint at 0x1002 stops cleanly at icount 2 (r0 == 2).
+    let bc = call(
+        &mut wb,
+        "ttd_seek",
+        json!({ "action": "bc", "breakpoints": ["0x1002"] }),
+    );
+    assert_eq!(bc["ok"], true, "{bc}");
+    assert_eq!(bc["data"]["exit"], "reverse_breakpoint");
+    assert_eq!(bc["data"]["icount"], 2);
+    assert_eq!(bc["data"]["pc"], "0x1002");
+    assert_eq!(bc["data"]["regs"]["r0"], "0x2");
+
+    // `reverse_continue` with no earlier breakpoint rewinds cleanly to trace start (icount 0).
+    let bc_start = call(
+        &mut wb,
+        "ttd_seek",
+        json!({ "action": "reverse_continue", "breakpoints": ["0x9999"] }),
+    );
+    assert_eq!(bc_start["ok"], true, "{bc_start}");
+    assert_eq!(bc_start["data"]["exit"], "reverse_start");
+    assert_eq!(bc_start["data"]["icount"], 0);
+    assert_eq!(bc_start["data"]["pc"], "0x1000");
+    assert_eq!(bc_start["data"]["regs"]["r0"], "0x0");
+}

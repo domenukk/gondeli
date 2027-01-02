@@ -255,6 +255,13 @@ pub(crate) struct CallSecurityProbe {
     pub plugin: Option<PresentValue>,
     pub plugins: Option<PresentValue>,
     pub dynamic_plugin: Option<PresentValue>,
+    pub tap: Option<NonNullPresent>,
+    pub slirp: Option<BoolOrNonFalse>,
+    pub share_9p: Option<NonNullPresent>,
+    pub host_fs: Option<BoolOrNonFalse>,
+    pub sysroot: Option<NonNullPresent>,
+    pub rw_sysroot: Option<NonNullPresent>,
+    pub net_mode: Option<String>,
     #[cfg(feature = "lua-jit")]
     pub lua_script: Option<NonNullPresent>,
     pub lua_path: Option<NonNullPresent>,
@@ -357,6 +364,43 @@ pub(crate) fn check_tool_args_sandbox_probe(
     }
     if probe.plugin.is_some() || probe.plugins.is_some() || probe.dynamic_plugin.is_some() {
         sandbox.check_dynamic_plugins()?;
+    }
+    if probe.tap.is_some_and(|v| v.0) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}host TAP interface (`tap`) is forbidden in --secure mode over MCP",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
+    }
+    if probe.slirp.is_some_and(|v| v.0) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}host SLIRP network egress (`slirp`) is forbidden in --secure mode over MCP",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
+    }
+    if probe.share_9p.is_some_and(|v| v.0) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}host 9p directory share (`share_9p`) is forbidden in --secure mode over MCP",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
+    }
+    if probe.host_fs.is_some_and(|v| v.0)
+        || probe.sysroot.is_some_and(|v| v.0)
+        || probe.rw_sysroot.is_some_and(|v| v.0)
+    {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}host filesystem sysroot access is forbidden in --secure mode over MCP",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
+    }
+    if probe
+        .net_mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("host"))
+    {
+        return Err(AgentError::InvalidArgument(format!(
+            "{}host networking (`net_mode=host`) is forbidden in --secure mode over MCP",
+            crate::error::SANDBOX_VIOLATION_PREFIX
+        )));
     }
     if probe.lua_path.is_some_and(|v| v.0) {
         return Err(AgentError::InvalidArgument(format!(

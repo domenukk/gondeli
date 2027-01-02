@@ -109,6 +109,57 @@ pub(crate) struct OpenedPath {
     pub(crate) is_dir: bool,
 }
 
+/// Lower `RLIMIT_CORE` to zero and enforce any optional OS resource limits in `policy`.
+///
+/// Each requested limit is clamped to the process's current hard limit (`rlim_max`) so
+/// `setrlimit` never fails with `EPERM` when an outer supervisor has already tightened it.
+pub(crate) fn apply_rlimits(policy: &crate::policy::SandboxPolicy) -> io::Result<()> {
+    set_rlimit_capped(libc::RLIMIT_CORE, 0)?;
+    if let Some(bytes) = policy.max_as_bytes {
+        set_rlimit_capped(libc::RLIMIT_AS, bytes)?;
+    }
+    if let Some(secs) = policy.max_cpu_secs {
+        set_rlimit_capped(libc::RLIMIT_CPU, secs)?;
+    }
+    if let Some(nofile) = policy.max_nofile {
+        set_rlimit_capped(libc::RLIMIT_NOFILE, nofile)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_env = "gnu")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type RlimitResource = libc::c_int;
+
+fn set_rlimit_capped(resource: RlimitResource, limit: u64) -> io::Result<()> {
+    let mut current = MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: `current.as_mut_ptr()` points to valid writable storage for `libc::rlimit`.
+    let rc = unsafe { libc::getrlimit(resource, current.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `getrlimit` returned 0, so `current` is fully initialized.
+    let cur = unsafe { current.assume_init() };
+    let desired = libc::rlim_t::try_from(limit).unwrap_or(libc::RLIM_INFINITY);
+    let capped = if cur.rlim_max == libc::RLIM_INFINITY {
+        desired
+    } else {
+        desired.min(cur.rlim_max)
+    };
+    let next = libc::rlimit {
+        rlim_cur: capped,
+        rlim_max: capped,
+    };
+    // SAFETY: `&next` points to an initialized `libc::rlimit` for the duration of the call.
+    let set_rc = unsafe { libc::setrlimit(resource, &next) };
+    if set_rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Enable `PR_SET_NO_NEW_PRIVS = 1` on the calling thread (irreversible).
 pub(crate) fn set_no_new_privs() -> io::Result<()> {
     let one: libc::c_ulong = 1;

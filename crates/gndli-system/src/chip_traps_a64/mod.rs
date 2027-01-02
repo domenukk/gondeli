@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use gndli_core::{Address, ArchId};
-use gndli_emu::{MemFaultKind, VaAccess};
+use gndli_emu::{MemFaultKind, VaAccess, autia, autib};
 use gndli_sleigh::IsaInfo;
 
 use crate::a64_abort_iss::{
@@ -22,6 +22,70 @@ use crate::mmu::{ChipTranslator, ExceptionFrame, ExceptionLevel, GuardedLevel};
 pub const A64_INSN_GENTER: u32 = 0x0020_1fe0;
 /// Unallocated AArch64 opcode encoding for guarded-mode exit (`gexit`).
 pub const A64_INSN_GEXIT: u32 = 0x0020_1fe1;
+
+/// Pointer-authentication variant for AArch64 `ERET` / `ERETAA` / `ERETAB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A64EretAuth {
+    None,
+    KeyA,
+    KeyB,
+}
+
+impl A64EretAuth {
+    #[must_use]
+    pub(crate) const fn from_arg(raw: u64) -> Self {
+        match raw {
+            1 => Self::KeyA,
+            2 => Self::KeyB,
+            _ => Self::None,
+        }
+    }
+}
+
+const A64_XREGS: [&str; 31] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+    "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27",
+    "x28", "x29", "x30",
+];
+const SCTLR_ENIA_BIT: u64 = 1 << 31;
+const SCTLR_ENIB_BIT: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug)]
+struct A64UnprivLdSt {
+    bytes: usize,
+    is_store: bool,
+    sign_ext: bool,
+    sign_ext_to_32: bool,
+    rn: u8,
+    rt: u8,
+    imm9: i64,
+}
+
+const fn decode_a64_unpriv_ldst(word: u32) -> Option<A64UnprivLdSt> {
+    if (word & 0x3b20_0c00) != 0x3800_0800 {
+        return None;
+    }
+    let size = ((word >> 30) & 3) as u8;
+    let opc = ((word >> 22) & 3) as u8;
+    let (is_store, sign_ext, sign_ext_to_32) = match (size, opc) {
+        (_, 0) => (true, false, false),
+        (_, 1) => (false, false, false),
+        (0..=2, 2) => (false, true, false),
+        (0 | 1, 3) => (false, true, true),
+        _ => return None,
+    };
+    let raw9 = ((word >> 12) & 0x1ff) as i32;
+    let imm9 = ((raw9 << 23) >> 23) as i64;
+    Some(A64UnprivLdSt {
+        bytes: 1usize << size,
+        is_store,
+        sign_ext,
+        sign_ext_to_32,
+        rn: ((word >> 5) & 0x1f) as u8,
+        rt: (word & 0x1f) as u8,
+        imm9,
+    })
+}
 
 /// Outcome of checking an AArch64 unallocated opcode against [`crate::Aarch64GuardedExt`].
 pub(crate) enum GuardedInsnOutcome {
@@ -478,6 +542,9 @@ impl Chip {
         }
         self.set_a64_reg_opt("spsel", 1);
         self.set_a64_reg_opt("daif", 0x3c0);
+        if !is_el2 && (self.read_reg_u64_opt("sctlr_el1") & (1 << 23)) == 0 {
+            self.set_a64_reg_opt("pan", 1);
+        }
         self.priv_level_override = None;
         self.sync_mmu_mode();
         if is_el2 && from_el != ExceptionLevel::El2 {
@@ -523,6 +590,7 @@ impl Chip {
         if self.auto_sync_paging {
             self.sync_a64_hcr_priv_guard();
         }
+        self.sync_a64_fp_jit_intercept();
     }
 
     /// Return `Some(target_el)` if the current EL is trapped on FP/SIMD by `CPACR_EL1`/`CPTR_EL2`.
@@ -700,6 +768,142 @@ impl Chip {
         delivered
     }
 
+    /// Authenticate `ELR_ELx` against the current EL's `SP_ELx` for `ERETAA` / `ERETAB` when
+    /// `SCTLR_ELx.{EnIA, EnIB}` is enabled (ARMv8.3-A `FEAT_PAuth`).
+    pub(crate) fn authenticate_a64_eret_elr(&mut self, auth: A64EretAuth) {
+        if auth == A64EretAuth::None || self.emu.isa_info().arch != ArchId::Aarch64 {
+            return;
+        }
+        let cur_el = self
+            .el3
+            .as_ref()
+            .map_or(ExceptionLevel::El1, |e| e.current_el);
+        let (elr_name, sctlr_name, bank) = match cur_el {
+            ExceptionLevel::El1 => ("elr_el1", "sctlr_el1", 1u8),
+            ExceptionLevel::El2 => ("elr_el2", "sctlr_el2", 2u8),
+            ExceptionLevel::El3 => ("elr_el3", "sctlr_el3", 3u8),
+            ExceptionLevel::El0 => return,
+        };
+        let sctlr = self.read_reg_u64_opt(sctlr_name);
+        let enabled = match auth {
+            A64EretAuth::KeyA => (sctlr & SCTLR_ENIA_BIT) != 0,
+            A64EretAuth::KeyB => (sctlr & SCTLR_ENIB_BIT) != 0,
+            A64EretAuth::None => false,
+        };
+        if !enabled {
+            return;
+        }
+        let elr = self.read_reg_u64_opt(elr_name);
+        let spsel = self.read_reg_u64_opt("spsel") & 1;
+        let modifier = if spsel == 1 {
+            self.read_reg_u64_opt("sp")
+        } else {
+            self.load_a64_banked_sp(bank)
+                .unwrap_or_else(|| self.read_reg_u64_opt("sp"))
+        };
+        let pac = self.emu.cpu().pac;
+        let authed = match auth {
+            A64EretAuth::KeyA => autia(elr, modifier, &pac),
+            A64EretAuth::KeyB => autib(elr, modifier, &pac),
+            A64EretAuth::None => elr,
+        };
+        self.set_a64_reg_opt(elr_name, authed);
+    }
+
+    /// Execute an AArch64 EL1 unprivileged `LDTR*`/`STTR*` instruction under `PSTATE.PAN == 1`
+    /// (`PSTATE.UAO == 0`) using EL0 translation permissions (ARMv8.1-A D8.4.4).
+    ///
+    /// Returns `true` when the instruction completed cleanly; returns `false` (preserving the
+    /// genuine EL0 or PAN fault record) for all other instructions or EL0 permission failures.
+    pub(crate) fn try_exec_a64_unpriv_ldst_under_pan(&mut self, kind: MemFaultKind) -> bool {
+        if !self.auto_sync_paging
+            || self.emu.isa_info().arch != ArchId::Aarch64
+            || !matches!(
+                kind,
+                MemFaultKind::PermissionDenied | MemFaultKind::NoRead | MemFaultKind::NoWrite
+            )
+        {
+            return false;
+        }
+        let cur_el = self
+            .el3
+            .as_ref()
+            .map_or(ExceptionLevel::El1, |e| e.current_el);
+        if cur_el != ExceptionLevel::El1
+            || (self.read_reg_u64_opt("pan") & 1) == 0
+            || (self.read_reg_u64_opt("uao") & 1) != 0
+        {
+            return false;
+        }
+        let saved_fault = match self.translator {
+            Some(ChipTranslator::Aarch64(ref tr)) => tr.ctx.peek_last_a64_fault(),
+            _ => None,
+        };
+        let pc = self.emu.pc();
+        let space = self.default_space();
+        let mut raw_insn = [0u8; 4];
+        let fetched = self.emu.mmu_mut().fetch_bytes_mut(pc, &mut raw_insn, true);
+        let op = match fetched {
+            Ok(4) => decode_a64_unpriv_ldst(u32::from_le_bytes(raw_insn)),
+            _ => None,
+        };
+        let Some(op) = op else {
+            if let (Some(ChipTranslator::Aarch64(tr)), Some(f)) = (&self.translator, saved_fault) {
+                tr.ctx.set_last_a64_fault(f);
+            }
+            return false;
+        };
+        let base = if op.rn == 31 {
+            self.read_reg_u64_opt("sp")
+        } else {
+            self.read_reg_u64_opt(A64_XREGS[usize::from(op.rn)])
+        };
+        let va = base.wrapping_add(op.imm9 as u64);
+        let mut data = [0u8; 8];
+        if op.is_store && op.rt < 31 {
+            data = self
+                .read_reg_u64_opt(A64_XREGS[usize::from(op.rt)])
+                .to_le_bytes();
+        }
+        let prev_override = self.priv_level_override;
+        self.priv_level_override = Some(0);
+        self.sync_mmu_mode();
+        let io_res = if op.is_store {
+            self.emu
+                .mmu_mut()
+                .write_bytes(Address::new(space, va), &data[..op.bytes])
+        } else {
+            self.emu
+                .mmu_mut()
+                .read_bytes(Address::new(space, va), &mut data[..op.bytes])
+        };
+        self.priv_level_override = prev_override;
+        self.sync_mmu_mode();
+        if io_res.is_err() {
+            return false;
+        }
+        if !op.is_store && op.rt < 31 {
+            let mut val = u64::from_le_bytes(data);
+            if op.sign_ext {
+                let shift = 64 - (op.bytes * 8);
+                let signed = ((val << shift) as i64) >> shift;
+                val = if op.sign_ext_to_32 {
+                    u64::from(signed as u32)
+                } else {
+                    signed as u64
+                };
+            }
+            self.set_a64_reg_opt(A64_XREGS[usize::from(op.rt)], val);
+        }
+        if let Some(ChipTranslator::Aarch64(ref tr)) = self.translator {
+            tr.ctx.clear_last_a64_fault();
+        }
+        self.emu
+            .set_pc(Address::new(space, pc.offset.wrapping_add(4)));
+        self.emu.cpu_mut().icount = self.emu.icount().saturating_add(1);
+        true
+    }
+
     /// Finish an AArch64 `ERET` by restoring `PSTATE` (`NZCV`/`DAIF`/`SPSEL`) and swapping `SP`
     /// when crossing exception levels (e.g. `EL1h -> EL0t` into `/init` or `EL2h -> EL1h`).
     pub(crate) fn finish_a64_eret(&mut self, from_el: ExceptionLevel, frame: ExceptionFrame) {
@@ -719,6 +923,7 @@ impl Chip {
 }
 
 mod irq;
+pub use irq::A64GenericTimerPending;
 
 #[cfg(test)]
 mod tests;

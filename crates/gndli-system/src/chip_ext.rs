@@ -52,13 +52,14 @@ impl Chip {
         if enable {
             if self.jit.is_none() {
                 let mut jit = JitEngine::new(JitConfig::default())?;
-                if self.has_user_op_overlay() {
+                if self.overlay_requires_callother_intercept() {
                     let mask = jit.intercept_mask() | INTERCEPT_CALLOTHER;
                     jit.set_intercept_mask(mask);
                     let _epoch = jit.bump_callother_epoch();
                 }
                 self.jit = Some(jit);
                 self.sanitizer_hooks_active = false;
+                self.sync_a64_fp_jit_intercept();
                 let _active = self.sync_sanitizer_jit()?;
             }
         } else {
@@ -70,13 +71,14 @@ impl Chip {
     /// Enable the optional `gndli-jit` engine with an explicit [`JitConfig`].
     pub fn set_use_jit_with_config(&mut self, config: JitConfig) -> Result<(), SysError> {
         let mut jit = JitEngine::new(config)?;
-        if self.has_user_op_overlay() {
+        if self.overlay_requires_callother_intercept() {
             let mask = jit.intercept_mask() | INTERCEPT_CALLOTHER;
             jit.set_intercept_mask(mask);
             let _epoch = jit.bump_callother_epoch();
         }
         self.jit = Some(jit);
         self.sanitizer_hooks_active = false;
+        self.sync_a64_fp_jit_intercept();
         let _active = self.sync_sanitizer_jit()?;
         Ok(())
     }
@@ -334,7 +336,7 @@ impl Chip {
                     .a64_sysreg(A64_KEY_CNTFRQ_EL0)
                     .unwrap_or(A64_DEFAULT_CNTFRQ_HZ);
                 let phys_ticks = crate::time::VirtualTimeDomain::ps_to_cycles(now.as_ps(), freq_hz)
-                    .max(self.emu.icount());
+                    .max(self.a64_timer_ticks());
                 let virt_ticks = phys_ticks.wrapping_sub(self.read_a64_cntvoff());
                 if self
                     .emu
@@ -398,64 +400,14 @@ impl Chip {
         }
     }
 
-    /// Handle a watchpoint on RISC-V `csreg` (`satp`/`sstatus` writes, `sepc` reads for `sret`).
+    /// Handle a watchpoint on RISC-V `csreg` (`satp`/`sstatus` writes, `sepc`/`mepc` reads, and
+    /// custom [`crate::chip::RiscvCsrHandler`] watched CSRs).
     pub(crate) fn try_handle_csr_watchpoint(
         &mut self,
         addr: Address,
         is_write: bool,
     ) -> Result<Option<EmuExit>, SysError> {
-        if !self.auto_sync_paging {
-            return Ok(None);
-        }
-        let is_csr = self.emu.isa_info().spaces.iter().any(|s| {
-            s.id == addr.space
-                && (s.name.eq_ignore_ascii_case("csreg") || s.name.eq_ignore_ascii_case("csr"))
-        });
-        if !is_csr {
-            return Ok(None);
-        }
-        let base = addr.offset & !7;
-        if !is_write && base == 0x141 * 8 {
-            let pc = self.emu.pc();
-            let ctx = self.emu.context();
-            let is_sret = self
-                .emu
-                .decode_at(pc, ctx)
-                .is_ok_and(|d| d.mnemonic.eq_ignore_ascii_case("sret"));
-            if is_sret && self.try_riscv_sret() {
-                self.emu.add_icount(1);
-                self.cycles = self.cycles.saturating_add(1);
-                self.try_deliver_riscv_timer_irq();
-                return Ok(Some(EmuExit::StepLimit));
-            }
-            let wp_addr = Address::new(addr.space, base);
-            let _clr = self
-                .emu
-                .mmu_mut()
-                .set_watchpoint(wp_addr, 1, true, false, false);
-            let step_exit = self.emu.step_insn();
-            let _set = self
-                .emu
-                .mmu_mut()
-                .set_watchpoint(wp_addr, 1, true, false, true);
-            return Ok(Some(step_exit));
-        }
-        if !is_write {
-            return Ok(None);
-        }
-        let wp_addr = Address::new(addr.space, base);
-        let _clr = self
-            .emu
-            .mmu_mut()
-            .set_watchpoint(wp_addr, 8, false, true, false);
-        let step_exit = self.emu.step_insn();
-        let _set = self
-            .emu
-            .mmu_mut()
-            .set_watchpoint(wp_addr, 8, false, true, true);
-        let _changed = self.sync_guest_paging_regs()?;
-        self.try_deliver_riscv_timer_irq();
-        Ok(Some(step_exit))
+        self.try_handle_riscv_csr_watchpoint(addr, is_write)
     }
 
     /// Handle minimal AArch64 SMCCC/PSCI 1.1 `HVC`/`SMC` firmware calls when `auto_sync_paging`
@@ -612,6 +564,7 @@ impl Chip {
     pub fn set_auto_sync_paging(&mut self, enable: bool) {
         self.auto_sync_paging = enable;
         self.reinstall_user_op_handler_pub();
+        self.sync_a64_fp_jit_intercept();
     }
 
     /// Return whether automatic guest paging-register synchronization is enabled.
@@ -622,7 +575,7 @@ impl Chip {
 
     /// Mirror guest architectural paging registers into the attached [`ChipTranslator`] when
     /// [`Self::auto_sync_paging`] is enabled. Returns `Ok(true)` if the translator changed.
-    pub(crate) fn sync_guest_paging_regs(&mut self) -> Result<bool, SysError> {
+    pub fn sync_guest_paging_regs(&mut self) -> Result<bool, SysError> {
         if !self.auto_sync_paging {
             return Ok(false);
         }
@@ -743,30 +696,20 @@ impl Chip {
                 }
             }
             ChipTranslator::Riscv(tr) => {
-                let csr_space = self
-                    .emu
-                    .isa_info()
-                    .spaces
-                    .iter()
-                    .find(|s| {
-                        s.name.eq_ignore_ascii_case("csreg") || s.name.eq_ignore_ascii_case("csr")
-                    })
-                    .map(|s| s.id);
-                if let Some(sp) = csr_space {
+                if let Some((sp, width)) = self.riscv_csr_space_and_width() {
+                    let stride = u64::from(width);
                     let mut satp_b = [0u8; 8];
-                    let mut sstatus_b = [0u8; 8];
-                    let ok1 = self
+                    if self
                         .emu
                         .mmu()
-                        .read_phys_raw(Address::new(sp, 0x180 * 8), &mut satp_b)
-                        .is_ok();
-                    let _ok2 = self
-                        .emu
-                        .mmu()
-                        .read_phys_raw(Address::new(sp, 0x100 * 8), &mut sstatus_b);
-                    if ok1 {
+                        .read_phys_raw(
+                            Address::new(sp, 0x180 * stride),
+                            &mut satp_b[..width as usize],
+                        )
+                        .is_ok()
+                    {
                         let satp = u64::from_le_bytes(satp_b);
-                        let sstatus = u64::from_le_bytes(sstatus_b);
+                        let sstatus = self.read_csr_raw(sp, 0x100);
                         let sum = (sstatus & (1 << 18)) != 0;
                         let mxr = (sstatus & (1 << 19)) != 0;
                         if let Ok(mut g) = tr.inner.lock()
@@ -905,6 +848,28 @@ impl Chip {
     /// it maps to non-MMIO RAM.
     pub(crate) fn translate_captured_va(&mut self, va: u64, is_write: bool) -> Option<u64> {
         self.translate_va_any(va, is_write)
+    }
+
+    /// Convert a single-step `EmuExit` produced while handling an MMIO watchpoint into an
+    /// optional [`SysExit`], forwarding `x86_64` `#BP`/`IRETQ` breakpoints transparently.
+    pub(crate) fn finish_mmio_step_exit(&mut self, exit: EmuExit) -> Option<SysExit> {
+        match exit {
+            EmuExit::StepLimit => None,
+            EmuExit::Halted => {
+                self.halted = true;
+                Some(SysExit::Halted)
+            }
+            EmuExit::Breakpoint(bp) => {
+                (!self.try_deliver_x86_bp(bp.offset)).then_some(SysExit::Breakpoint {
+                    chip: self.id,
+                    addr: bp,
+                })
+            }
+            other => Some(SysExit::EmuExit {
+                chip: self.id,
+                exit: other,
+            }),
+        }
     }
 
     /// Convert a single-step `EmuExit` produced while handling a CSR or `IRETQ` watchpoint into

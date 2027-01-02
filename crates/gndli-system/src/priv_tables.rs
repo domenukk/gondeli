@@ -1,6 +1,17 @@
-//! Architecture register and CSR privilege-classification tables for [`crate::priv_guard`].
+//! Architecture register and CSR privilege-classification tables and decode-time
+//! [`PrivCheckDecoder`] instrumentation for [`crate::priv_guard`].
 
 #![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use gndli_core::{Address, AddressSpaceId, ArchId, Varnode};
+use gndli_sleigh::{
+    ContextState, DecodedInst, Decoder, IsaInfo, PcodeInst, PcodeOp, SleighError, UserOpId,
+};
+
+use crate::a64_sys_dec::A64_PRIV_CHECK_USEROP_NAME;
+use crate::priv_guard::{PRIV_CHECK_USEROP_NAME, PRIV_META_TRVM_BIT, PRIV_META_TVM_BIT, PrivGuard};
 
 pub(crate) fn split_two_operands(operands: &str) -> (String, String) {
     let mut parts = operands.splitn(2, ',');
@@ -348,4 +359,339 @@ pub(crate) fn rv_named_csr_policy(csr: &str) -> (u8, bool) {
         1
     };
     (min_priv, read_only)
+}
+
+/// Thin [`Decoder`] wrapper that prepends a lightweight [`PRIV_CHECK_USEROP_NAME`] `CALLOTHER`
+/// only to instructions that can violate [`PrivGuard`] at some privilege level, keeping >99% of
+/// instructions untouched so Tier-1/Tier-2 JIT runs at full speed across all privilege levels.
+pub(crate) struct PrivCheckDecoder {
+    inner: Arc<dyn Decoder>,
+    isa: IsaInfo,
+    digest: [u8; 32],
+    priv_chk_uid: UserOpId,
+    const_space: AddressSpaceId,
+    reg_space: AddressSpaceId,
+    priv_reg_offsets: Vec<u64>,
+}
+
+impl PrivCheckDecoder {
+    /// Wrap `inner` when its architecture is guarded by [`PrivGuard`] and it does not already
+    /// provide [`A64_PRIV_CHECK_USEROP_NAME`] or [`PRIV_CHECK_USEROP_NAME`].
+    #[must_use]
+    pub(crate) fn wrap(inner: Arc<dyn Decoder>) -> Arc<dyn Decoder> {
+        let base_isa = inner.isa_info();
+        if !matches!(
+            base_isa.arch,
+            ArchId::X86
+                | ArchId::X86_64
+                | ArchId::Aarch64
+                | ArchId::Riscv32
+                | ArchId::Riscv64
+                | ArchId::Arm
+                | ArchId::Thumb
+        ) {
+            return inner;
+        }
+        if base_isa
+            .user_ops
+            .iter()
+            .any(|n| n == A64_PRIV_CHECK_USEROP_NAME || n == PRIV_CHECK_USEROP_NAME)
+        {
+            return inner;
+        }
+        let mut isa = base_isa.clone();
+        let uid = isa
+            .user_ops
+            .iter()
+            .position(|n| n == PRIV_CHECK_USEROP_NAME)
+            .unwrap_or_else(|| {
+                let idx = isa.user_ops.len();
+                isa.user_ops.push(PRIV_CHECK_USEROP_NAME.to_string());
+                idx
+            }) as u32;
+        let const_space = isa.const_space;
+        let reg_space = isa.registers.register_space();
+        let priv_reg_offsets = collect_priv_reg_offsets(&isa);
+        let mut h = blake3::Hasher::new();
+        h.update(b"gndli-priv-check-dec-v1\0");
+        h.update(&inner.spec_digest());
+        let digest = *h.finalize().as_bytes();
+        Arc::new(Self {
+            inner,
+            isa,
+            digest,
+            priv_chk_uid: UserOpId(uid),
+            const_space,
+            reg_space,
+            priv_reg_offsets,
+        })
+    }
+
+    #[inline]
+    fn touches_priv_reg(&self, d: &DecodedInst) -> bool {
+        if self.priv_reg_offsets.is_empty() {
+            return false;
+        }
+        for inst in &d.ops {
+            if let Some(out) = inst.output
+                && out.space == self.reg_space
+                && self.priv_reg_offsets.binary_search(&out.offset).is_ok()
+            {
+                return true;
+            }
+            for &inp in &inst.inputs {
+                if inp.space == self.reg_space
+                    && self.priv_reg_offsets.binary_search(&inp.offset).is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn may_need_priv_check(&self, d: &DecodedInst) -> bool {
+        if d.ops.iter().any(|op| op.op == PcodeOp::CallOther) {
+            return true;
+        }
+        if may_be_priv_mnemonic(self.isa.arch, &d.mnemonic, &d.operands_text, d.len) {
+            return true;
+        }
+        self.touches_priv_reg(d)
+    }
+}
+
+impl Decoder for PrivCheckDecoder {
+    fn isa_info(&self) -> &IsaInfo {
+        &self.isa
+    }
+
+    fn spec_digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    fn decode(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Result<DecodedInst, SleighError> {
+        let mut d = self.inner.decode(addr, bytes, ctx)?;
+        if !self.may_need_priv_check(&d) {
+            return Ok(d);
+        }
+        let meta = compute_priv_meta(&self.isa, &d);
+        if meta != 0 {
+            d.ops.insert(
+                0,
+                PcodeInst {
+                    op: PcodeOp::CallOther,
+                    output: None,
+                    inputs: vec![
+                        Varnode {
+                            space: self.const_space,
+                            offset: u64::from(self.priv_chk_uid.0),
+                            size: 4,
+                        },
+                        Varnode {
+                            space: self.const_space,
+                            offset: meta,
+                            size: 8,
+                        },
+                    ],
+                    target_space: None,
+                    user_op: Some(self.priv_chk_uid),
+                },
+            );
+        }
+        Ok(d)
+    }
+}
+
+fn collect_priv_reg_offsets(isa: &IsaInfo) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    for reg in isa.registers.all() {
+        let lower = reg.name.to_ascii_lowercase();
+        let is_priv = match isa.arch {
+            ArchId::X86 | ArchId::X86_64 => is_x86_ctrl_or_debug_reg(&lower),
+            ArchId::Aarch64 => is_explicit_a64_priv_reg(&lower),
+            ArchId::Riscv32 | ArchId::Riscv64 => is_explicit_rv_priv_csr(&lower),
+            _ => false,
+        };
+        if is_priv {
+            offsets.push(reg.offset);
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+#[inline]
+fn starts_with_ci(s: &str, prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn contains_x86_ctrl_or_debug_hint(operands: &str) -> bool {
+    let bytes = operands.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    for w in bytes.windows(3) {
+        if (w[0] == b'c' || w[0] == b'C' || w[0] == b'd' || w[0] == b'D')
+            && (w[1] == b'r' || w[1] == b'R')
+            && w[2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn may_be_priv_mnemonic(arch: ArchId, mnemonic: &str, operands: &str, len: u8) -> bool {
+    let m = mnemonic.trim();
+    match arch {
+        ArchId::Riscv32 | ArchId::Riscv64 => {
+            starts_with_ci(m, b"csr")
+                || starts_with_ci(m, b"sfence")
+                || starts_with_ci(m, b"sinval")
+                || starts_with_ci(m, b"hfence")
+                || starts_with_ci(m, b"hinval")
+                || m.eq_ignore_ascii_case("mret")
+                || m.eq_ignore_ascii_case("dret")
+                || m.eq_ignore_ascii_case("sret")
+                || m.eq_ignore_ascii_case("wfi")
+        }
+        ArchId::Arm | ArchId::Thumb => {
+            starts_with_ci(m, b"rfe")
+                || starts_with_ci(m, b"srs")
+                || starts_with_ci(m, b"cps")
+                || m.eq_ignore_ascii_case("smc")
+                || m.eq_ignore_ascii_case("hvc")
+                || m.eq_ignore_ascii_case("eret")
+                || m.eq_ignore_ascii_case("wfi")
+                || m.eq_ignore_ascii_case("wfe")
+                || m.eq_ignore_ascii_case("mcr")
+                || m.eq_ignore_ascii_case("mrc")
+                || m.eq_ignore_ascii_case("mcrr")
+                || m.eq_ignore_ascii_case("mrrc")
+                || m.eq_ignore_ascii_case("msr")
+                || m.eq_ignore_ascii_case("mrs")
+        }
+        ArchId::X86 | ArchId::X86_64 => {
+            if m.is_empty() {
+                return len == 1;
+            }
+            if m.eq_ignore_ascii_case("mov") || starts_with_ci(m, b"mov ") {
+                return contains_x86_ctrl_or_debug_hint(operands);
+            }
+            let first = m.as_bytes()[0].to_ascii_lowercase();
+            matches!(
+                first,
+                b'c' | b'e'
+                    | b'g'
+                    | b'h'
+                    | b'i'
+                    | b'l'
+                    | b'm'
+                    | b'o'
+                    | b'r'
+                    | b's'
+                    | b'v'
+                    | b'w'
+                    | b'x'
+            ) && (starts_with_ci(m, b"inv")
+                || starts_with_ci(m, b"ins")
+                || starts_with_ci(m, b"out")
+                || starts_with_ci(m, b"iret")
+                || starts_with_ci(m, b"rdmsr")
+                || starts_with_ci(m, b"wrmsr")
+                || starts_with_ci(m, b"vm")
+                || starts_with_ci(m, b"monitor")
+                || starts_with_ci(m, b"mwait")
+                || starts_with_ci(m, b"eret")
+                || m.eq_ignore_ascii_case("in")
+                || m.eq_ignore_ascii_case("hlt")
+                || m.eq_ignore_ascii_case("halt")
+                || m.eq_ignore_ascii_case("sysret")
+                || m.eq_ignore_ascii_case("sysexit")
+                || m.eq_ignore_ascii_case("swapgs")
+                || m.eq_ignore_ascii_case("lgdt")
+                || m.eq_ignore_ascii_case("lidt")
+                || m.eq_ignore_ascii_case("lldt")
+                || m.eq_ignore_ascii_case("ltr")
+                || m.eq_ignore_ascii_case("lmsw")
+                || m.eq_ignore_ascii_case("clts")
+                || m.eq_ignore_ascii_case("cli")
+                || m.eq_ignore_ascii_case("sti")
+                || m.eq_ignore_ascii_case("rsm")
+                || m.eq_ignore_ascii_case("wbinvd")
+                || m.eq_ignore_ascii_case("wbnoinvd")
+                || m.eq_ignore_ascii_case("clgi")
+                || m.eq_ignore_ascii_case("stgi")
+                || m.eq_ignore_ascii_case("skinit")
+                || m.eq_ignore_ascii_case("rdpmc")
+                || m.eq_ignore_ascii_case("xsetbv"))
+        }
+        ArchId::Aarch64 => {
+            m.eq_ignore_ascii_case("eret")
+                || m.eq_ignore_ascii_case("eretaa")
+                || m.eq_ignore_ascii_case("eretab")
+                || m.eq_ignore_ascii_case("smc")
+                || m.eq_ignore_ascii_case("hvc")
+                || m.eq_ignore_ascii_case("wfi")
+                || m.eq_ignore_ascii_case("wfe")
+                || m.eq_ignore_ascii_case("sys")
+                || m.eq_ignore_ascii_case("sysl")
+                || m.eq_ignore_ascii_case("at")
+                || m.eq_ignore_ascii_case("tlbi")
+                || m.eq_ignore_ascii_case("ic")
+                || m.eq_ignore_ascii_case("dc")
+                || m.eq_ignore_ascii_case("msr")
+                || m.eq_ignore_ascii_case("mrs")
+        }
+        _ => false,
+    }
+}
+
+fn compute_priv_meta(isa: &IsaInfo, d: &DecodedInst) -> u64 {
+    let base = PrivGuard::new();
+    let mut deny_no_cnt = 0u64;
+    for el in 0..=3u8 {
+        if base.check_decoded(isa, el, d).is_err() {
+            deny_no_cnt |= 1u64 << el;
+        }
+    }
+    if isa.arch != ArchId::Aarch64 {
+        return deny_no_cnt | (deny_no_cnt << 4);
+    }
+    let with_cnt = PrivGuard {
+        allow_el0_cnt: true,
+        ..base
+    };
+    let mut deny_with_cnt = 0u64;
+    for el in 0..=3u8 {
+        if with_cnt.check_decoded(isa, el, d).is_err() {
+            deny_with_cnt |= 1u64 << el;
+        }
+    }
+    let mut meta = deny_no_cnt | (deny_with_cnt << 4);
+    let tvm_guard = PrivGuard {
+        trap_tvm: true,
+        ..base
+    };
+    if tvm_guard.check_decoded(isa, 1, d).is_err() {
+        meta |= PRIV_META_TVM_BIT;
+    }
+    let trvm_guard = PrivGuard {
+        trap_trvm: true,
+        ..base
+    };
+    if trvm_guard.check_decoded(isa, 1, d).is_err() {
+        meta |= PRIV_META_TRVM_BIT;
+    }
+    meta
 }

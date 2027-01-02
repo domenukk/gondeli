@@ -447,6 +447,57 @@ impl MxcsrGuard {
             gndli_emu::FpFlags::empty()
         }
     }
+
+    /// Reads and clears host hardware FP sticky exception bits while inside an active
+    /// [`MxcsrGuard`] region (used around in-place `CallOtherInline` `step_insn()` calls so prior
+    /// JIT FP flags are flushed into `CpuState::fp.flags` and `step_insn()`'s own host FP ops do
+    /// not leak spurious sticky bits back into `MxcsrGuard::finish`).
+    #[inline]
+    pub(crate) fn harvest_and_clear_sticky() -> gndli_emu::FpFlags {
+        #[cfg(target_arch = "x86_64")]
+        {
+            const DEFAULT_MXCSR: u32 = 0x1F80;
+            let mut cur = 0u32;
+            // SAFETY: SSE2 `stmxcsr`/`ldmxcsr` are baseline on every `x86_64` CPU.
+            unsafe {
+                core::arch::asm!(
+                    "stmxcsr [{s}]",
+                    s = in(reg) &raw mut cur,
+                    options(nostack, preserves_flags),
+                );
+                let cleared = (cur & !0x3F) | (DEFAULT_MXCSR & 0xFFC0);
+                core::arch::asm!(
+                    "ldmxcsr [{c}]",
+                    c = in(reg) &raw const cleared,
+                    options(nostack, preserves_flags),
+                );
+            }
+            mxcsr_sticky_to_fp_flags(cur)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let cur: u64;
+            // SAFETY: EL0 `mrs/msr fpsr` are baseline on every AArch64 CPU.
+            unsafe {
+                core::arch::asm!(
+                    "mrs {fpsr}, fpsr",
+                    fpsr = out(reg) cur,
+                    options(nostack, preserves_flags),
+                );
+                let cleared = cur & !0x1Fu64;
+                core::arch::asm!(
+                    "msr fpsr, {fpsr}",
+                    fpsr = in(reg) cleared,
+                    options(nostack, preserves_flags),
+                );
+            }
+            fpsr_sticky_to_fp_flags(cur)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            gndli_emu::FpFlags::empty()
+        }
+    }
 }
 
 #[cfg(all(

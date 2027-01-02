@@ -265,21 +265,26 @@ impl AddrBases {
     }
 
     #[inline]
-    pub(crate) fn invalidate_reg(&mut self, offset: u32, size: u8) {
+    pub(crate) fn invalidate_reg(&mut self, offset: u32, size: u8, reg_width: u32) {
         let end = offset.saturating_add(u32::from(size));
         self.map
-            .retain(|_, &mut (reg, _)| reg >= end || reg.saturating_add(8) <= offset);
+            .retain(|_, &mut (reg, _)| reg >= end || reg.saturating_add(reg_width) <= offset);
     }
 }
 
 /// Drops any cached TLB probe anchored to a guest register overlapping `[offset, offset + size)`.
 #[inline]
-pub(crate) fn invalidate_cached_reg(cache: &mut Vec<CachedTlbEntry>, offset: u32, size: u8) {
+pub(crate) fn invalidate_cached_reg(
+    cache: &mut Vec<CachedTlbEntry>,
+    offset: u32,
+    size: u8,
+    reg_width: u32,
+) {
     if cache.is_empty() {
         return;
     }
     let end = offset.saturating_add(u32::from(size));
-    cache.retain(|e| e.base_reg_off >= end || e.base_reg_off.saturating_add(8) <= offset);
+    cache.retain(|e| e.base_reg_off >= end || e.base_reg_off.saturating_add(reg_width) <= offset);
 }
 
 /// Marks all cached read-side (and any RW-aliased) entries invalid at runtime inside a cold
@@ -476,17 +481,18 @@ fn emit_mru_hit_branch(
     size: u8,
     cur_tag: Value,
     miss_blk: ClifBlock,
+    cold: bool,
 ) {
     debug_assert!(size.is_power_of_two() && size <= 8);
-    if size == 8 {
-        let (_tag, mru_hit) = emit_tag_range_hit(b, guest_addr, 8, cur_tag);
-        let hit_blk = b.create_block();
-        b.ins().brif(mru_hit, hit_blk, &[], miss_blk, &[]);
-        b.switch_to_block(hit_blk);
-        return;
-    }
-    let mru_hit = emit_aligned_page_hit(b, guest_addr, size, cur_tag);
+    let mru_hit = if size == 8 {
+        emit_tag_range_hit(b, guest_addr, 8, cur_tag).1
+    } else {
+        emit_aligned_page_hit(b, guest_addr, size, cur_tag)
+    };
     let hit_blk = b.create_block();
+    if cold {
+        b.set_cold_block(hit_blk);
+    }
     b.ins().brif(mru_hit, hit_blk, &[], miss_blk, &[]);
     b.switch_to_block(hit_blk);
 }
@@ -568,6 +574,9 @@ pub(crate) fn emit_load_ram(
     fault_blk: ClifBlock,
 ) -> Value {
     let done_blk = b.create_block();
+    if env.cold_mode {
+        b.set_cold_block(done_blk);
+    }
     let res_var = b.declare_var(types::I64);
     let guest_ptr = cast_u64_to_ptr(b, guest_addr, env.ptr_ty);
 
@@ -578,6 +587,9 @@ pub(crate) fn emit_load_ram(
         let slow_blk = b.create_block();
         b.set_cold_block(slow_blk);
         let hit_blk = b.create_block();
+        if env.cold_mode {
+            b.set_cold_block(hit_blk);
+        }
         let hit = emit_cached_hit_check(b, guest_addr, size, cached, disp);
         b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
         b.switch_to_block(hit_blk);
@@ -633,7 +645,7 @@ pub(crate) fn emit_load_ram(
         let cur_tag = b.use_var(mru_tag);
         let miss_blk = b.create_block();
         b.set_cold_block(miss_blk);
-        emit_mru_hit_branch(b, guest_addr, size, cur_tag, miss_blk);
+        emit_mru_hit_branch(b, guest_addr, size, cur_tag, miss_blk, env.cold_mode);
         let addend = b.use_var(mru_add);
         if let Some((tv, av)) = cache_vars {
             b.def_var(tv, cur_tag);
@@ -655,7 +667,7 @@ pub(crate) fn emit_load_ram(
         let cur_ro_tag = b.use_var(ro_tag);
         let ro_miss_blk = b.create_block();
         b.set_cold_block(ro_miss_blk);
-        emit_mru_hit_branch(b, guest_addr, size, cur_ro_tag, ro_miss_blk);
+        emit_mru_hit_branch(b, guest_addr, size, cur_ro_tag, ro_miss_blk, env.cold_mode);
         let addend = b.use_var(ro_add);
         if let Some((tv, av)) = cache_vars {
             b.def_var(tv, cur_ro_tag);
@@ -676,7 +688,7 @@ pub(crate) fn emit_load_ram(
     let (entry_ptr, p_tag, p_hit) =
         emit_tlb_probe_with_ro(b, env, primary_off, guest_addr, size, use_ro_tlb);
     let p_hit_blk = b.create_block();
-    if plan.mru.is_some() {
+    if plan.mru.is_some() || env.cold_mode {
         b.set_cold_block(p_hit_blk);
     }
     let p_miss_blk = b.create_block();
@@ -704,15 +716,42 @@ pub(crate) fn emit_load_ram(
     b.def_var(res_var, p_val);
     b.ins().jump(done_blk, &[]);
 
+    let after_primary = emit_huge_tlb_fallback(
+        b,
+        env,
+        p_miss_blk,
+        huge_off_for_tlb(primary_off),
+        guest_addr,
+        size,
+        |b, h_tag, h_add| {
+            if let Some(mru) = plan.mru {
+                update_rw_mru(b, mru, plan.ro_mru, h_tag, h_add);
+            }
+            if let Some((tv, av)) = cache_vars {
+                b.def_var(tv, h_tag);
+                if !share_mru_add {
+                    b.def_var(av, h_add);
+                }
+            }
+            if let Some(wtv) = write_cache_tag {
+                b.def_var(wtv, h_tag);
+            }
+            let h_host = b.ins().iadd(guest_ptr, h_add);
+            let h_val = emit_mem_load_u(b, env.flags.mem, h_host, 0, size);
+            b.def_var(res_var, h_val);
+            b.ins().jump(done_blk, &[]);
+        },
+    );
+
     let helper_blk = if let Some(fb_off) = fallback_off {
-        b.switch_to_block(p_miss_blk);
+        b.switch_to_block(after_primary);
         let (fb_ptr, fb_tag, fb_hit) =
             emit_tlb_probe_with_ro(b, env, fb_off, guest_addr, size, use_ro_tlb);
         let fb_hit_blk = b.create_block();
         b.set_cold_block(fb_hit_blk);
-        let slow_blk = b.create_block();
-        b.set_cold_block(slow_blk);
-        b.ins().brif(fb_hit, fb_hit_blk, &[], slow_blk, &[]);
+        let fb_miss_blk = b.create_block();
+        b.set_cold_block(fb_miss_blk);
+        b.ins().brif(fb_hit, fb_hit_blk, &[], fb_miss_blk, &[]);
         b.switch_to_block(fb_hit_blk);
         let fb_add = b
             .ins()
@@ -737,9 +776,36 @@ pub(crate) fn emit_load_ram(
         let fb_val = emit_mem_load_u(b, env.flags.mem, fb_host, 0, size);
         b.def_var(res_var, fb_val);
         b.ins().jump(done_blk, &[]);
-        slow_blk
+        emit_huge_tlb_fallback(
+            b,
+            env,
+            fb_miss_blk,
+            huge_off_for_tlb(fb_off),
+            guest_addr,
+            size,
+            |b, h_tag, h_add| {
+                if let Some((ro_tag, ro_add)) = plan.ro_mru {
+                    b.def_var(ro_tag, h_tag);
+                    b.def_var(ro_add, h_add);
+                }
+                if let Some(wtv) = write_cache_tag {
+                    if let Some((tv, av)) = cache_vars {
+                        b.def_var(tv, h_tag);
+                        b.def_var(av, h_add);
+                    }
+                    let inv = b.ins().iconst(types::I64, TLB_INVALID_TAG as i64);
+                    b.def_var(wtv, inv);
+                } else {
+                    set_cache_invalid(b, env.ptr_ty, cache_vars, !share_mru_add);
+                }
+                let h_host = b.ins().iadd(guest_ptr, h_add);
+                let h_val = emit_mem_load_u(b, env.flags.mem, h_host, 0, size);
+                b.def_var(res_var, h_val);
+                b.ins().jump(done_blk, &[]);
+            },
+        )
     } else {
-        p_miss_blk
+        after_primary
     };
 
     emit_load_slow_tail(
@@ -824,6 +890,9 @@ pub(crate) struct StoreRamArgs {
 /// Emits a `StoreRam` via same-base cache or superblock-wide MRU TLB with cold table/helper fallback.
 pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, args: StoreRamArgs) {
     let done_blk = b.create_block();
+    if env.cold_mode {
+        b.set_cold_block(done_blk);
+    }
     let guest_ptr = cast_u64_to_ptr(b, args.guest_addr, env.ptr_ty);
 
     if let Some((cached, disp)) = find_cached(&env.tlb_cache, true, args.base_hint) {
@@ -833,6 +902,9 @@ pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, ar
         let slow_blk = b.create_block();
         b.set_cold_block(slow_blk);
         let hit_blk = b.create_block();
+        if env.cold_mode {
+            b.set_cold_block(hit_blk);
+        }
         let hit = emit_cached_hit_check(b, args.guest_addr, args.size, cached, disp);
         b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
         b.switch_to_block(hit_blk);
@@ -887,7 +959,14 @@ pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, ar
         let cur_tag = b.use_var(mru_tag);
         let miss_blk = b.create_block();
         b.set_cold_block(miss_blk);
-        emit_mru_hit_branch(b, args.guest_addr, args.size, cur_tag, miss_blk);
+        emit_mru_hit_branch(
+            b,
+            args.guest_addr,
+            args.size,
+            cur_tag,
+            miss_blk,
+            env.cold_mode,
+        );
         let addend = b.use_var(mru_add);
         let host_ptr = b.ins().iadd(guest_ptr, addend);
         emit_mem_store(b, env.flags.mem, host_ptr, 0, args.val, args.size);
@@ -898,7 +977,7 @@ pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, ar
     let (entry_ptr, p_tag, p_hit) =
         emit_tlb_probe_with_ro(b, env, primary_off, args.guest_addr, args.size, use_ro_tlb);
     let p_hit_blk = b.create_block();
-    if plan.mru.is_some() {
+    if plan.mru.is_some() || env.cold_mode {
         b.set_cold_block(p_hit_blk);
     }
     let p_miss_blk = b.create_block();
@@ -920,8 +999,29 @@ pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, ar
     emit_mem_store(b, env.flags.mem, p_host, 0, args.val, args.size);
     b.ins().jump(done_blk, &[]);
 
+    let after_primary = emit_huge_tlb_fallback(
+        b,
+        env,
+        p_miss_blk,
+        huge_off_for_tlb(primary_off),
+        args.guest_addr,
+        args.size,
+        |b, h_tag, h_add| {
+            if let Some(mru) = plan.mru {
+                update_rw_mru(b, mru, plan.ro_mru, h_tag, h_add);
+            }
+            if !share_mru && let Some((tv, av)) = cache_vars {
+                b.def_var(tv, h_tag);
+                b.def_var(av, h_add);
+            }
+            let h_host = b.ins().iadd(guest_ptr, h_add);
+            emit_mem_store(b, env.flags.mem, h_host, 0, args.val, args.size);
+            b.ins().jump(done_blk, &[]);
+        },
+    );
+
     let helper_blk = if let Some(fb_off) = fallback_off {
-        b.switch_to_block(p_miss_blk);
+        b.switch_to_block(after_primary);
         let (fb_ptr, _fb_tag, fb_hit) = emit_tlb_probe(b, env, fb_off, args.guest_addr, args.size);
         let fb_hit_blk = b.create_block();
         b.set_cold_block(fb_hit_blk);
@@ -946,7 +1046,7 @@ pub(crate) fn emit_store_ram(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, ar
         b.ins().jump(done_blk, &[]);
         slow_blk
     } else {
-        p_miss_blk
+        after_primary
     };
 
     emit_store_slow_tail(
@@ -1045,8 +1145,8 @@ fn emit_tlb_probe_with_ro(
 
 pub(crate) use crate::tier2_mem_ext::{emit_div128, emit_store_ram_span};
 pub(crate) use crate::tier2_mem_wide::{
-    WideStoreTarget, emit_load_ram_pair, emit_store_ram_pair, emit_store_ram_quad,
-    emit_wide_write_tlb_dispatch,
+    WideStoreTarget, emit_huge_tlb_fallback, emit_load_ram_pair, emit_store_ram_pair,
+    emit_store_ram_quad, emit_wide_write_tlb_dispatch, huge_off_for_tlb,
 };
 
 pub(crate) use crate::tier2_mem_ext::emit_zero_cache_line;

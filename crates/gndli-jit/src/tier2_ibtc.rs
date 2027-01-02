@@ -70,6 +70,20 @@ const _ASSERT_IBTC_LAYOUT: () = {
     assert!(size_of::<IbtcEntry>().is_power_of_two());
 };
 
+/// Parameters for preparing per-invocation IBTC, RAS, pinned-GPR, and fast-sysreg frame fields.
+pub(crate) struct DispatchExtReq {
+    pub(crate) entry_fn: crate::abi::JitEntryFn,
+    pub(crate) tier: crate::tiering::ExecTier,
+    pub(crate) block_pinned_abi: crate::pinned_abi::PinnedAbiId,
+    pub(crate) pinned_abi: crate::pinned_abi::PinnedGprAbi,
+    pub(crate) pc_offset: u64,
+    pub(crate) ctx_state: ContextState,
+    pub(crate) spec_digest: [u8; 32],
+    pub(crate) t1_avail: bool,
+    pub(crate) ibtc_enabled: bool,
+    pub(crate) shadow_inline: bool,
+}
+
 /// Execution domain under which cached [`IbtcEntry`] pointers remain valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IbtcDomain {
@@ -307,7 +321,9 @@ impl IndirectBranchCache {
     }
 }
 
-/// `icount_budget` back to `JitContext` once on external exit (`J4` single-counter scheme).
+/// Commits remaining `icount_budget` back to `JitContext` (updating `insns_executed` only under
+/// legacy 1-arg ABI; pinned-GPR `CallConv::Tail` invocations compute `insns_executed =
+/// initial_budget - icount_budget` once in `invoke_jit_entry` on return to Rust).
 #[cfg(feature = "cranelift")]
 pub(crate) fn emit_commit_counts(
     b: &mut cranelift_frontend::FunctionBuilder<'_>,
@@ -324,26 +340,28 @@ pub(crate) fn emit_commit_counts(
     } else {
         b.ins().iadd_imm_s(cur_budget, -(retired_in_node as i64))
     };
-    let orig_budget = b.ins().load(
-        types::I64,
-        env.flags.vm,
-        env.ctx_ptr,
-        ctx_off::ICOUNT_BUDGET as i32,
-    );
-    let old_exec = b.ins().load(
-        types::I64,
-        env.flags.vm,
-        env.ctx_ptr,
-        ctx_off::INSNS_EXECUTED as i32,
-    );
-    let delta = b.ins().isub(orig_budget, new_budget);
-    let new_exec = b.ins().iadd(old_exec, delta);
-    b.ins().store(
-        env.flags.vm,
-        new_exec,
-        env.ctx_ptr,
-        ctx_off::INSNS_EXECUTED as i32,
-    );
+    if !env.pinned_abi.is_active() {
+        let orig_budget = b.ins().load(
+            types::I64,
+            env.flags.vm,
+            env.ctx_ptr,
+            ctx_off::ICOUNT_BUDGET as i32,
+        );
+        let old_exec = b.ins().load(
+            types::I64,
+            env.flags.vm,
+            env.ctx_ptr,
+            ctx_off::INSNS_EXECUTED as i32,
+        );
+        let delta = b.ins().isub(orig_budget, new_budget);
+        let new_exec = b.ins().iadd(old_exec, delta);
+        b.ins().store(
+            env.flags.vm,
+            new_exec,
+            env.ctx_ptr,
+            ctx_off::INSNS_EXECUTED as i32,
+        );
+    }
     b.ins().store(
         env.flags.vm,
         new_budget,
@@ -364,38 +382,95 @@ pub(crate) fn finalize_shared_tail_block(
 
     use crate::abi::ctx_off;
 
-    let Some(tail_blk) = env.shared_tail_blk else {
+    if let Some(tail_blk) = env.shared_tail_blk {
+        b.switch_to_block(tail_blk);
+        let params = b.block_params(tail_blk);
+        let (pc_val, ctx_w0, code, new_budget) = (params[0], params[1], params[2], params[3]);
+        if !env.pinned_abi.is_active() {
+            let orig_budget = b.ins().load(
+                types::I64,
+                env.flags.vm,
+                env.ctx_ptr,
+                ctx_off::ICOUNT_BUDGET as i32,
+            );
+            let old_exec = b.ins().load(
+                types::I64,
+                env.flags.vm,
+                env.ctx_ptr,
+                ctx_off::INSNS_EXECUTED as i32,
+            );
+            let delta = b.ins().isub(orig_budget, new_budget);
+            let new_exec = b.ins().iadd(old_exec, delta);
+            b.ins().store(
+                env.flags.vm,
+                new_exec,
+                env.ctx_ptr,
+                ctx_off::INSNS_EXECUTED as i32,
+            );
+        }
+        b.ins().store(
+            env.flags.vm,
+            new_budget,
+            env.ctx_ptr,
+            ctx_off::ICOUNT_BUDGET as i32,
+        );
+        b.ins()
+            .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
+        b.ins().store(
+            env.flags.vm,
+            ctx_w0,
+            env.ctx_ptr,
+            ctx_off::NEXT_CTX_W0 as i32,
+        );
+        b.ins()
+            .store(env.flags.vm, code, env.ctx_ptr, ctx_off::EXIT_REASON as i32);
+        b.ins().return_(&[code]);
+    }
+    if let Some(abi_blk) = env.abi_tail_blk {
+        b.switch_to_block(abi_blk);
+        let params = b.block_params(abi_blk);
+        let (pc_val, ctx_w0, code) = (params[0], params[1], params[2]);
+        env.flush_abi_only(b);
+        b.ins()
+            .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
+        b.ins().store(
+            env.flags.vm,
+            ctx_w0,
+            env.ctx_ptr,
+            ctx_off::NEXT_CTX_W0 as i32,
+        );
+        b.ins()
+            .store(env.flags.vm, code, env.ctx_ptr, ctx_off::EXIT_REASON as i32);
+        b.ins().return_(&[code]);
+    }
+}
+
+#[cfg(feature = "cranelift")]
+fn emit_abi_exit_or_inline(
+    b: &mut cranelift_frontend::FunctionBuilder<'_>,
+    env: &crate::tier2_emit::LowerEnv,
+    pc_val: cranelift_codegen::ir::Value,
+    next_ctx_w0: u32,
+    reason: crate::abi::JitExitReason,
+) {
+    use cranelift_codegen::ir::{BlockArg, InstBuilder, types};
+
+    use crate::abi::ctx_off;
+
+    let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
+    let code = b.ins().iconst(types::I32, reason as i64);
+    if let Some(abi_blk) = env.abi_tail_blk {
+        b.ins().jump(
+            abi_blk,
+            &[
+                BlockArg::Value(pc_val),
+                BlockArg::Value(ctx_w0),
+                BlockArg::Value(code),
+            ],
+        );
         return;
-    };
-    b.switch_to_block(tail_blk);
-    let params = b.block_params(tail_blk);
-    let (pc_val, ctx_w0, code, new_budget) = (params[0], params[1], params[2], params[3]);
-    let orig_budget = b.ins().load(
-        types::I64,
-        env.flags.vm,
-        env.ctx_ptr,
-        ctx_off::ICOUNT_BUDGET as i32,
-    );
-    let old_exec = b.ins().load(
-        types::I64,
-        env.flags.vm,
-        env.ctx_ptr,
-        ctx_off::INSNS_EXECUTED as i32,
-    );
-    let delta = b.ins().isub(orig_budget, new_budget);
-    let new_exec = b.ins().iadd(old_exec, delta);
-    b.ins().store(
-        env.flags.vm,
-        new_exec,
-        env.ctx_ptr,
-        ctx_off::INSNS_EXECUTED as i32,
-    );
-    b.ins().store(
-        env.flags.vm,
-        new_budget,
-        env.ctx_ptr,
-        ctx_off::ICOUNT_BUDGET as i32,
-    );
+    }
+    env.flush_abi_only(b);
     b.ins()
         .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
     b.ins().store(
@@ -510,7 +585,8 @@ pub(crate) fn emit_smc_guard(
 }
 
 /// Emits a dynamic/indirect exit (`BranchInd` / `CallInd` / `Return`), respecting `smc_var` when
-/// `check_smc` is `true` and tail-calling through the inline IBTC when eligible.
+/// `check_smc` is `true`, probing the inline RAS on `Return`, pushing on `CallInd`, and tail-calling
+/// through the inline IBTC while keeping all 5 `PinnedGprAbi` registers live in registers.
 #[cfg(feature = "cranelift")]
 pub(crate) fn emit_dyn_exit_respecting_smc(
     b: &mut cranelift_frontend::FunctionBuilder<'_>,
@@ -524,23 +600,15 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
     use cranelift_codegen::ir::{InstBuilder, types};
 
     use crate::abi::{JitExitReason, ctx_off, shadow_frame_off};
+    use crate::tier2_ras::RasSiteHint;
 
-    env.flush_pinned(b);
+    env.flush_pinned_non_abi(b);
     env.flush_shadow(b);
     if !env.lazy.is_empty() {
         let rp = env.load_regs_ptr(b);
         env.lazy.flush_to_mem(b, rp, env.flags.regs);
     }
     let new_budget = emit_commit_counts(b, env, retired_in_node);
-    b.ins()
-        .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
-    let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
-    b.ins().store(
-        env.flags.vm,
-        ctx_w0,
-        env.ctx_ptr,
-        ctx_off::NEXT_CTX_W0 as i32,
-    );
 
     if env.shadow.is_none()
         && let Some(stubs) = &env.chain_stubs
@@ -553,15 +621,17 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
             let clean_blk = b.create_block();
             b.ins().brif(is_smc, smc_blk, &[], clean_blk, &[]);
             b.switch_to_block(smc_blk);
-            let smc_code = b.ins().iconst(types::I32, JitExitReason::Smc as i64);
-            b.ins().store(
-                env.flags.vm,
-                smc_code,
-                env.ctx_ptr,
-                ctx_off::EXIT_REASON as i32,
-            );
-            b.ins().return_(&[smc_code]);
+            emit_abi_exit_or_inline(b, env, pc_val, next_ctx_w0, JitExitReason::Smc);
             b.switch_to_block(clean_blk);
+        }
+
+        let ras_hint = env.ras_hints.get(&env.cur_inst_pc).copied();
+        if let Some(RasSiteHint::CallInd {
+            fallthrough_pc,
+            site_id,
+        }) = ras_hint
+        {
+            crate::tier2_ras::emit_tier2_ras_push(b, env, fallthrough_pc, site_id);
         }
 
         let zero_b = b.ins().icmp_imm_s(IntCC::Equal, new_budget, 0);
@@ -571,16 +641,7 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
         b.ins().brif(zero_b, bud_blk, &[], probe_blk, &[]);
 
         b.switch_to_block(bud_blk);
-        let bud_code = b
-            .ins()
-            .iconst(types::I32, JitExitReason::BudgetExhausted as i64);
-        b.ins().store(
-            env.flags.vm,
-            bud_code,
-            env.ctx_ptr,
-            ctx_off::EXIT_REASON as i32,
-        );
-        b.ins().return_(&[bud_code]);
+        emit_abi_exit_or_inline(b, env, pc_val, next_ctx_w0, JitExitReason::BudgetExhausted);
 
         b.switch_to_block(probe_blk);
         let miss_blk = b.create_block();
@@ -597,6 +658,22 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
         let ptr_blk = b.create_block();
         b.ins().brif(ctx_ok, ptr_blk, &[], miss_blk, &[]);
         b.switch_to_block(ptr_blk);
+
+        let (tail_args, n_tail_args) = env.tail_call_args(b);
+        if matches!(ras_hint, Some(RasSiteHint::Return)) {
+            let ibtc_blk = b.create_block();
+            b.set_cold_block(ibtc_blk);
+            crate::tier2_ras::emit_tier2_ras_probe(
+                b,
+                env,
+                stubs.tail_sig,
+                pc_val,
+                &tail_args[..n_tail_args],
+                ibtc_blk,
+            );
+            b.switch_to_block(ibtc_blk);
+        }
+
         let ibtc_ptr = b.ins().load(
             env.ptr_ty,
             env.flags.vm_ro,
@@ -658,20 +735,23 @@ pub(crate) fn emit_dyn_exit_respecting_smc(
         b.ins().brif(entry_zero, miss_blk, &[], call_blk, &[]);
         b.switch_to_block(call_blk);
         b.ins()
-            .return_call_indirect(stubs.tail_sig, slot_entry, &[env.ctx_ptr]);
+            .return_call_indirect(stubs.tail_sig, slot_entry, &tail_args[..n_tail_args]);
 
         b.switch_to_block(miss_blk);
-        let ok_code = b.ins().iconst(types::I32, JitExitReason::NextBlock as i64);
-        b.ins().store(
-            env.flags.vm,
-            ok_code,
-            env.ctx_ptr,
-            ctx_off::EXIT_REASON as i32,
-        );
-        b.ins().return_(&[ok_code]);
+        emit_abi_exit_or_inline(b, env, pc_val, next_ctx_w0, JitExitReason::NextBlock);
         return;
     }
 
+    env.flush_abi_only(b);
+    b.ins()
+        .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
+    let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
+    b.ins().store(
+        env.flags.vm,
+        ctx_w0,
+        env.ctx_ptr,
+        ctx_off::NEXT_CTX_W0 as i32,
+    );
     let code = if check_smc && let Some(smc_var) = env.smc_var {
         let smc = b.use_var(smc_var);
         let is_smc = b.ins().icmp_imm_s(IntCC::NotEqual, smc, 0);
@@ -722,4 +802,362 @@ pub(crate) fn emit_arm_dyn_exit_respecting_smc(
     b.switch_to_block(flip_blk);
     let flipped = base_ctx_w0 ^ tmode_bit;
     emit_dyn_exit_respecting_smc(b, env, clean_pc, flipped, retired_in_node, check_smc);
+}
+
+/// Transfers control to a direct constant `next_pc` (either an internal superblock node or a
+/// chained external exit stub). Only checks `smc_var` when `check_smc` is `true` (`J4`).
+#[cfg(feature = "cranelift")]
+pub(crate) fn emit_direct_transfer(
+    b: &mut cranelift_frontend::FunctionBuilder<'_>,
+    env: &mut crate::tier2_emit::LowerEnv,
+    next_pc: u64,
+    next_ctx_w0: u32,
+    retired_in_node: u64,
+    check_smc: bool,
+) {
+    use cranelift_codegen::ir::condcodes::IntCC;
+    use cranelift_codegen::ir::{InstBuilder, types};
+
+    use crate::abi::{JitExitReason, ctx_off};
+    use crate::tier2_emit::IncomingNodeState;
+
+    env.flush_reg_cache(b);
+    if next_ctx_w0 == env.entry_ctx_w0
+        && let Some(target) = env.internal_nodes.get(&next_pc).cloned()
+    {
+        if check_smc {
+            emit_smc_guard(b, env, next_pc, next_ctx_w0, retired_in_node);
+        }
+        let self_call_ras = match env.ras_hints.get(&env.cur_inst_pc).copied() {
+            Some(crate::tier2_ras::RasSiteHint::Call {
+                fallthrough_pc,
+                site_id,
+            }) if env.shadow.is_none() && env.chain_stubs.is_some() => {
+                Some((fallthrough_pc, site_id))
+            }
+            _ => None,
+        };
+        if let Some((ft_pc, site_id)) = self_call_ras {
+            crate::tier2_ras::emit_tier2_ras_push(b, env, ft_pc, site_id);
+        }
+        if retired_in_node > 0 {
+            let cb = b.use_var(env.budget_var);
+            let nb = b.ins().iadd_imm_s(cb, -(retired_in_node as i64));
+            b.def_var(env.budget_var, nb);
+        }
+        let skip_budget_check = env.cur_hoist_budget
+            && target.loop_weight == env.cur_loop_weight
+            && target.rpo_pos > env.cur_rpo_pos;
+        if !skip_budget_check {
+            let cur_b = b.use_var(env.budget_var);
+            let low =
+                b.ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, cur_b, target.entry_budget as i64);
+            let oob_blk = b.create_block();
+            b.set_cold_block(oob_blk);
+            let ok_blk = b.create_block();
+            b.ins().brif(low, oob_blk, &[], ok_blk, &[]);
+
+            b.switch_to_block(oob_blk);
+            emit_const_exit(
+                b,
+                env,
+                &env.lazy,
+                next_pc,
+                next_ctx_w0,
+                JitExitReason::BudgetExhausted,
+                0,
+            );
+
+            b.switch_to_block(ok_blk);
+        }
+        // Budget check passed: `target` will execute to completion (or fault), so any flag in
+        // `target.dead_in_local` is guaranteed overwritten before any read, fault, or exit.
+        env.lazy.drop_dead_bytes(&target.dead_in_local);
+        if let Some(sh) = &mut env.shadow {
+            sh.drop_dead_flags(&target.dead_in_local);
+        }
+        if target.single_pred {
+            env.lazy.clear_uniques();
+            if let Some(sh) = &mut env.shadow {
+                sh.flush_deferred_flags(b);
+            }
+            env.incoming_state[target.node_idx] = Some(IncomingNodeState {
+                lazy: env.lazy.clone(),
+                tlb_cache: env.tlb_cache.clone(),
+            });
+            b.ins().jump(target.body_blk, &[]);
+            return;
+        }
+        if let Some(plb) = target.post_load_blk
+            && env.shadow.is_none()
+            && env.cur_loop_weight >= target.loop_weight
+            && env.peeled_edges < 6
+            && !target.load_prefix_insts.is_empty()
+            && env.lazy.has_any_reg_in(&target.dead_after_load_prefix)
+        {
+            env.peeled_edges += 1;
+            env.lazy.clear_uniques();
+            let saved_uniques = core::mem::take(&mut env.ssa_uniques);
+            let saved_uvars = core::mem::take(&mut env.unique_vars);
+            let mut pi = 0usize;
+            let plen = target.load_prefix_insts.len();
+            while pi < plen {
+                let fused = crate::tier2_pred::try_lower_adj_mem_pair(
+                    b,
+                    env,
+                    &target.load_prefix_insts,
+                    pi,
+                    plen,
+                    Some(&target.dead_after_load_prefix),
+                    None,
+                );
+                if fused >= 2 {
+                    pi += fused;
+                    continue;
+                }
+                let _term = crate::tier2_lower::lower_inst(b, env, &target.load_prefix_insts[pi]);
+                pi += 1;
+            }
+            env.ssa_uniques = saved_uniques;
+            env.unique_vars = saved_uvars;
+            env.lazy.drop_dead_bytes(&target.dead_after_load_prefix);
+            env.flush_lazy_regs_only(b);
+            env.flush_reg_cache(b);
+            b.ins().jump(plb, &[]);
+            return;
+        }
+        env.flush_lazy_regs_only(b);
+        env.flush_reg_cache(b);
+        if let Some(sh) = &mut env.shadow {
+            sh.flush_deferred_flags(b);
+        }
+        b.ins().jump(target.body_blk, &[]);
+        return;
+    }
+
+    if check_smc {
+        emit_smc_guard(b, env, next_pc, next_ctx_w0, retired_in_node);
+    }
+    let call_ras = match env.ras_hints.get(&env.cur_inst_pc).copied() {
+        Some(crate::tier2_ras::RasSiteHint::Call {
+            fallthrough_pc,
+            site_id,
+        }) if env.shadow.is_none() && env.chain_stubs.is_some() => Some((fallthrough_pc, site_id)),
+        _ => None,
+    };
+    if let Some((ft_pc, site_id)) = call_ras {
+        crate::tier2_ras::emit_tier2_ras_push(b, env, ft_pc, site_id);
+    }
+    env.flush_pinned_non_abi(b);
+    env.flush_shadow(b);
+    if !env.lazy.is_empty() {
+        let rp = env.load_regs_ptr(b);
+        env.lazy.flush_to_mem(b, rp, env.flags.regs);
+    }
+    let new_budget = emit_commit_counts(b, env, retired_in_node);
+
+    if let Some(stub_ref) =
+        env.get_or_add_chain_stub(b, next_pc, next_ctx_w0 ^ env.entry_ctx_w0, next_ctx_w0)
+    {
+        if !env.pinned_abi.is_active() {
+            let pc_val = b.ins().iconst(types::I64, next_pc as i64);
+            b.ins()
+                .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
+            let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
+            b.ins().store(
+                env.flags.vm,
+                ctx_w0,
+                env.ctx_ptr,
+                ctx_off::NEXT_CTX_W0 as i32,
+            );
+        }
+        let zero_b = b.ins().icmp_imm_s(IntCC::Equal, new_budget, 0);
+        let bud_blk = b.create_block();
+        b.set_cold_block(bud_blk);
+        let tail_blk = b.create_block();
+        b.ins().brif(zero_b, bud_blk, &[], tail_blk, &[]);
+        b.switch_to_block(bud_blk);
+        let pc_val = b.ins().iconst(types::I64, next_pc as i64);
+        emit_abi_exit_or_inline(b, env, pc_val, next_ctx_w0, JitExitReason::BudgetExhausted);
+        b.switch_to_block(tail_blk);
+        let (args, n_args) = env.tail_call_args(b);
+        b.ins().return_call(stub_ref, &args[..n_args]);
+    } else {
+        env.flush_abi_only(b);
+        let pc_val = b.ins().iconst(types::I64, next_pc as i64);
+        b.ins()
+            .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
+        let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
+        b.ins().store(
+            env.flags.vm,
+            ctx_w0,
+            env.ctx_ptr,
+            ctx_off::NEXT_CTX_W0 as i32,
+        );
+        let ok_code = b.ins().iconst(types::I32, JitExitReason::NextBlock as i64);
+        b.ins().store(
+            env.flags.vm,
+            ok_code,
+            env.ctx_ptr,
+            ctx_off::EXIT_REASON as i32,
+        );
+        b.ins().return_(&[ok_code]);
+    }
+}
+
+impl crate::engine::JitEngine {
+    /// Prepares per-invocation IBTC, RAS, pinned-GPR, and fast-sysreg frame fields (split from
+    /// `engine_ctrl.rs` to keep every module strictly under `1,200` LOC).
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) fn prepare_dispatch_ext(
+        &mut self,
+        emu: &gndli_emu::Emulator,
+        req: DispatchExtReq,
+    ) -> Result<
+        (
+            *const core::ffi::c_void,
+            *const core::ffi::c_void,
+            u32,
+            crate::abi::JitFrameExt,
+        ),
+        crate::error::JitError,
+    > {
+        use crate::pinned_abi::PinnedAbiId;
+        use crate::tier2_ibtc::IbtcDomain;
+        use crate::tiering::ExecTier;
+        use core::ffi::c_void;
+
+        let DispatchExtReq {
+            entry_fn,
+            tier,
+            block_pinned_abi,
+            pinned_abi,
+            pc_offset,
+            ctx_state,
+            spec_digest,
+            t1_avail,
+            ibtc_enabled,
+            shadow_inline,
+        } = req;
+
+        let mut frame_ext = crate::abi::JitFrameExt::default();
+        if self.fast_sysregs_enabled
+            && !shadow_inline
+            && (self.intercept_mask & crate::abi::INTERCEPT_CALLOTHER) == 0
+        {
+            frame_ext.fast_sysregs_ptr = &raw mut self.fast_sysregs;
+        }
+        if block_pinned_abi != PinnedAbiId::None
+            && let Some(cache) = &mut self.cache
+        {
+            let tramp = cache.ensure_pinned_exit_tramp(pinned_abi)?;
+            frame_ext.pinned_abi_id = pinned_abi.id as u8;
+            frame_ext.pinned_reg_width = pinned_abi.reg_width;
+            frame_ext.pinned_reg_offsets = pinned_abi.offsets;
+            frame_ext.pinned_exit_tramp = tramp;
+        }
+
+        let Some(cache) = &self.cache else {
+            return Ok((core::ptr::null(), core::ptr::null(), 0, frame_ext));
+        };
+        if !ibtc_enabled {
+            return Ok((core::ptr::null(), core::ptr::null(), 0, frame_ext));
+        }
+
+        let domain = IbtcDomain {
+            cache_epoch: cache.inv_epoch(),
+            ctx: ctx_state,
+            mmu_mode: self.mmu_mode.raw(),
+            intercept_mask: self.intercept_mask,
+            callother_epoch: self.callother_epoch,
+            spec_digest,
+        };
+        let use_t1_ibtc = t1_avail
+            && self.config().enable_t1
+            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        let is_arm_it = matches!(
+            emu.isa_info().arch,
+            gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb
+        ) && (ctx_state.words[0] & !1) != 0
+            && ctx_state.words[1..] == [0; 3];
+        if is_arm_it {
+            let t1_prev = use_t1_ibtc
+                .then(|| self.t1_ibtc.preserved_ctx0_if_compatible(&domain))
+                .flatten();
+            let t2_prev = self.ibtc.preserved_ctx0_if_compatible(&domain);
+            let (p2, p1, cw) = match (t2_prev, t1_prev) {
+                (Some(p2), Some(p1)) if p2.ctx_w0 == p1.ctx_w0 => {
+                    (p2.ptr.cast::<c_void>(), p1.ptr.cast::<c_void>(), p2.ctx_w0)
+                }
+                (Some(p2), _) => (p2.ptr.cast::<c_void>(), core::ptr::null(), p2.ctx_w0),
+                (None, Some(p1)) => (core::ptr::null(), p1.ptr.cast::<c_void>(), p1.ctx_w0),
+                (None, None) => {
+                    self.ibtc.clear();
+                    self.t1_ibtc.clear();
+                    (core::ptr::null(), core::ptr::null(), 0)
+                }
+            };
+            return Ok((p2, p1, cw, frame_ext));
+        }
+
+        let t1_uses_pinned = crate::compile::TIER1_USES_PINNED_ABI;
+        let t1_abi_id = if t1_uses_pinned {
+            pinned_abi.id
+        } else {
+            PinnedAbiId::None
+        };
+        let t2_abi_id = pinned_abi.id;
+        let entry_addr = (entry_fn as *const ()).addr();
+        let can_cache_pc = !cache.has_breakpoint(pc_offset);
+
+        let t1_ptr = if use_t1_ibtc {
+            self.t1_ibtc.sync_domain(domain);
+            if can_cache_pc
+                && block_pinned_abi == t1_abi_id
+                && (tier == ExecTier::Tier1 || crate::runtime_inv::ALLOW_MIXED_TIER_CHAIN)
+            {
+                self.t1_ibtc.insert(pc_offset, entry_addr);
+            }
+            self.t1_ibtc.as_ptr().cast::<c_void>()
+        } else {
+            core::ptr::null()
+        };
+
+        let t2_compatible = block_pinned_abi == t2_abi_id
+            && (tier == ExecTier::Tier2
+                || (crate::runtime_inv::ALLOW_MIXED_TIER_CHAIN && t1_uses_pinned));
+        if t2_compatible {
+            let prefer_t2 = crate::compile::ras_prefer_t2_for(self.config(), self.has_cranelift());
+            // Guest paging (system mode) invalidates code far too often for the inline RAS to pay
+            // off; it stays disabled there (no sites are reserved for paged compiles either).
+            if !emu.mmu().paging_enabled() {
+                self.ras.sync_domain(domain, cache, t2_abi_id, prefer_t2);
+                let rp = self.ras.raw_parts_mut();
+                frame_ext.ras_ptr = rp.ring_ptr;
+                frame_ext.ras_sites_ptr = rp.sites_ptr;
+                frame_ext.ras_mask = rp.mask;
+                frame_ext.ras_top = rp.top;
+            }
+            self.ibtc.sync_domain(domain);
+            // Only cache Tier-2 entries in `self.ibtc` (when Tier-2 is enabled) so Tier-2
+            // indirect branches never pin a promotable Tier-1 callee at Tier-1 forever.
+            if can_cache_pc && (tier == ExecTier::Tier2 || !prefer_t2) {
+                self.ibtc.insert(pc_offset, entry_addr);
+            }
+            Ok((
+                self.ibtc.as_ptr().cast::<c_void>(),
+                t1_ptr,
+                ctx_state.words[0],
+                frame_ext,
+            ))
+        } else {
+            Ok((
+                self.ibtc.ptr_for_domain(&domain).cast::<c_void>(),
+                t1_ptr,
+                ctx_state.words[0],
+                frame_ext,
+            ))
+        }
+    }
 }

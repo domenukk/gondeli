@@ -25,6 +25,7 @@ cranelift = [
 
 [dependencies]
 cit = { workspace = true, optional = true }
+serde.workspace = true
 thiserror.workspace = true
 gndli-core.workspace = true
 gndli-sleigh.workspace = true
@@ -32,6 +33,9 @@ gndli-lift.workspace = true
 gndli-emu.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+blake3.workspace = true
+postcard.workspace = true
+tracing.workspace = true
 cranelift-codegen = { workspace = true, optional = true }
 cranelift-frontend = { workspace = true, optional = true }
 cranelift-native = { workspace = true, optional = true }

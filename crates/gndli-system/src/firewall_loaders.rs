@@ -668,6 +668,7 @@ fn emit_region_rules(
             rule_id: 0,
             locked: spec.locked,
             dma_only: false,
+            ..FirewallRule::default()
         },
     )?;
 
@@ -694,6 +695,7 @@ fn emit_region_rules(
                 rule_id: 0,
                 locked: spec.locked,
                 dma_only: false,
+                ..FirewallRule::default()
             },
         )?;
     }
@@ -723,6 +725,7 @@ fn emit_region_rules(
                 rule_id: 0,
                 locked: spec.locked,
                 dma_only: true,
+                ..FirewallRule::default()
             },
         )?;
     }

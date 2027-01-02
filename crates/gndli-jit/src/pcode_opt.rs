@@ -33,16 +33,6 @@ use gndli_sleigh::{ContextState, DecodedInst, IsaInfo, PcodeInst, PcodeOp};
 /// oracle handles their rollback without risking host-stack overflow.
 pub const MAX_UNDO_SLOTS: usize = 16;
 
-/// One architectural register slice saved prior to a potentially faulting operation so a cold
-/// fault/bailout stub can restore pre-instruction register state in reverse order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UndoSlot {
-    /// Byte offset inside the guest `Register` address space.
-    pub reg_offset: u32,
-    /// Width in bytes (`1`, `2`, `4`, or `8`).
-    pub size: u8,
-}
-
 pub use crate::pcode_types::*;
 
 /// Pre-optimized, backend-neutral basic block ready for Tier-1, Tier-2, or Wasm compilation.
@@ -76,31 +66,6 @@ pub struct OptBlock {
     pub has_compilable_prefix: bool,
 }
 
-/// Options steering the pre-JIT optimizer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OptOptions {
-    /// Whether `IntDiv`/`IntSDiv`/`IntRem`/`IntSRem` should be lowered inline (guarded) or bailed out.
-    pub allow_div_rem: bool,
-    /// Whether cross-instruction intra-block dead-store elimination is enabled.
-    pub enable_dse: bool,
-    /// Whether trivial constant folding on `unique` temporaries is enabled.
-    pub enable_const_fold: bool,
-    /// Whether dead writes to known non-persistent SLEIGH scratch registers may be dropped at
-    /// block exit (default `false` so raw `CpuState::arch_digest()` matches Tier-0 byte-for-byte).
-    pub drop_scratch_at_exit: bool,
-}
-
-impl Default for OptOptions {
-    fn default() -> Self {
-        Self {
-            allow_div_rem: true,
-            enable_dse: true,
-            enable_const_fold: true,
-            drop_scratch_at_exit: false,
-        }
-    }
-}
-
 /// Returns the bitmask for a `size`-byte scalar integer (`1`, `2`, `4`, or `8`).
 #[inline]
 #[must_use]
@@ -131,19 +96,6 @@ pub const fn sext_to_i64(val: u64, size: u8) -> i64 {
 #[must_use]
 pub const fn is_scalar_size(size: u32) -> bool {
     matches!(size, 1 | 2 | 4 | 8)
-}
-
-/// Internal lowering policy enabling frame-backed wide stores and safe `CALLOTHER` fast paths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LowerPolicy {
-    pub(crate) inline_safe_callothers: bool,
-    pub(crate) single_vcpu: bool,
-    pub(crate) allow_wide_store: bool,
-    pub(crate) allow_tier2_ext: bool,
-    pub(crate) allow_float: bool,
-    pub(crate) allow_fp_ext: bool,
-    pub(crate) allow_fma: bool,
-    pub(crate) strict_fp: bool,
 }
 
 /// Optimizes and normalizes `block` against `isa` using `opts`.
@@ -243,7 +195,7 @@ pub(crate) fn optimize_decoded_with_policy<T: AsRef<DecodedInst>>(
         };
 
         let mut next_ctx_w0 = dec.next_context.words[0];
-        let (kind, reg_end, uniq_end) = lower_inst(
+        let (mut kind, reg_end, uniq_end) = lower_inst(
             dec,
             isa,
             entry_ctx,
@@ -258,6 +210,18 @@ pub(crate) fn optimize_decoded_with_policy<T: AsRef<DecodedInst>>(
                 comps: &mut scratch_comps,
             },
         );
+        if matches!(kind, OptInstKind::Bailout { .. })
+            && let Some(inline_kind) = crate::helpers_sysop::maybe_wrap_callother_inline(
+                dec,
+                isa,
+                entry_ctx,
+                addr_mask,
+                policy,
+                is_excl_ld || is_excl_st,
+            )
+        {
+            kind = inline_kind;
+        }
         min_regs_bytes = min_regs_bytes.max(reg_end);
         min_unique_bytes = min_unique_bytes.max(uniq_end);
 
@@ -477,10 +441,33 @@ fn lower_inst(
             return bail("decoder context transition");
         }
     }
-    let base_ops: Cow<'_, [PcodeInst]> = if paired_excl_store {
-        Cow::Owned(crate::direct_ram::rewrite_paired_a64_stxr(&dec.ops, isa))
+    let stripped_ops: &[PcodeInst] = if policy.elide_a64_fp_check
+        && isa.arch == ArchId::Aarch64
+        && let Some(first) = dec.ops.first()
+        && first.op == PcodeOp::CallOther
+        && first.output.is_none()
+        && first
+            .user_op
+            .or_else(|| {
+                first
+                    .inputs
+                    .first()
+                    .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
+            })
+            .and_then(|u| isa.user_op_name(u))
+            == Some("__gndli_a64_fp_check")
+    {
+        &dec.ops[1..]
     } else {
-        Cow::Borrowed(&dec.ops)
+        &dec.ops
+    };
+    let base_ops: Cow<'_, [PcodeInst]> = if paired_excl_store {
+        Cow::Owned(crate::direct_ram::rewrite_paired_a64_stxr(
+            stripped_ops,
+            isa,
+        ))
+    } else {
+        Cow::Borrowed(stripped_ops)
     };
     let zero_regs = scratch.zero_regs;
     let ram_ops: Cow<'_, [PcodeInst]> =
@@ -536,6 +523,15 @@ fn lower_inst(
             is_x86_scalar_div = true;
             ram_ops
         }
+    } else if let Some(early) = crate::direct_ram::x86_avx_int::try_lower_x86_vec_int_early(
+        dec,
+        &ram_ops,
+        isa,
+        addr_mask,
+        (policy, opts),
+        (scratch.ranges, scratch.comps),
+    ) {
+        return early;
     } else {
         match expand_wide16_and_bitscan(&ram_ops, isa) {
             Some(expanded) => Cow::Owned(expanded),
@@ -579,14 +575,14 @@ fn lower_inst(
     let is_arm = matches!(isa.arch, ArchId::Arm | ArchId::Thumb);
     let allow_guarded_trap = policy.inline_safe_callothers && policy.allow_tier2_ext;
     let dec_skip = single_leading_skip_branch_idx(
-        &dec.ops,
+        stripped_ops,
         isa,
         dec.addr.space,
         inst_next,
         addr_mask,
         allow_guarded_trap,
     );
-    if reads_undef_pc(&dec.ops, scratch.pc_vn, dec_skip) {
+    if reads_undef_pc(stripped_ops, scratch.pc_vn, dec_skip) {
         return bail("direct pc register read");
     }
     let clean_ctx = entry_ctx.apply_noflow_clear(isa.noflow_mask, isa.default_context);
@@ -643,6 +639,29 @@ fn lower_inst(
         .flatten();
     let mut handled_whole_fp = false;
     if !is_x86_any_div
+        && let Some(res) = crate::helpers_sysop::try_lower_special_inst(
+            (&raw_ops, &dec.ops),
+            isa,
+            comps,
+            addr_mask,
+            policy,
+            zero_regs,
+            (&mut min_regs, &mut uniq_end),
+        )
+    {
+        match res {
+            Ok(emitted) => {
+                (store_count, has_mem_after_store, may_fault_any) =
+                    rescan_coalesced_ops(&emitted, policy.strict_fp);
+                ops = emitted;
+                raw_skip = None;
+                handled_whole_fp = true;
+            }
+            Err(reason) => return bail(reason),
+        }
+    }
+    if !handled_whole_fp
+        && !is_x86_any_div
         && let Some(res) = crate::direct_ram::fp_callother::try_lower_whole_fp_inst(
             dec,
             &raw_ops,
@@ -946,18 +965,15 @@ fn lower_inst(
                 && pinst.op == PcodeOp::Call
                 && let Some(want_thumb) = pending_const_tmode.take()
                 && let Some(tbit) = tmode_bit
+                && let Err(reason) = crate::direct_ram::span_coalesce::apply_arm_call_tmode(
+                    &mut op,
+                    want_thumb,
+                    tbit,
+                    has_raw_branch,
+                    out_next_ctx_w0,
+                )
             {
-                *out_next_ctx_w0 = if want_thumb {
-                    entry_ctx.words[0] | tbit
-                } else {
-                    entry_ctx.words[0] & !tbit
-                };
-                if let OptOp::Branch {
-                    target: BranchTarget::ExternalPc(pc),
-                } = &mut op
-                {
-                    *pc &= !1;
-                }
+                return bail(reason);
             }
             op
         };

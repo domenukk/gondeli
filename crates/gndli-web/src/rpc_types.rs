@@ -1007,6 +1007,8 @@ pub(crate) struct EmuRunParams {
     pub(crate) stdin_hex: Option<String>,
     #[serde(default)]
     pub(crate) max_insns: Option<u64>,
+    #[serde(default)]
+    pub(crate) breakpoints: Option<Vec<AddrInput>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1025,6 +1027,8 @@ pub(crate) struct TtdSeekParams {
     pub(crate) icount: Option<u64>,
     #[serde(default)]
     pub(crate) count: Option<u64>,
+    #[serde(default)]
+    pub(crate) breakpoints: Option<Vec<AddrInput>>,
 }
 
 #[derive(Debug, Serialize)]

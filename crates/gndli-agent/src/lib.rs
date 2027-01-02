@@ -68,6 +68,7 @@ mod session_sys;
 mod session_sys_interactive;
 #[cfg(not(target_arch = "wasm32"))]
 mod session_sys_mttcg;
+pub mod session_sys_safe;
 pub mod session_types;
 pub mod session_verify_dyn;
 pub mod session_workspace;
@@ -143,9 +144,11 @@ pub use ground::{
 };
 #[cfg(feature = "lua")]
 pub use lua_bridge::{
-    DEFAULT_LUA_FUEL, LoadedLuaScript, LuaEmuRunOutcome, LuaEngine, LuaHookRegistry, LuaHookStop,
-    LuaPayloadTransform, LuaPeripheral, LuaRunReport, LuaSysBootOutcome, LuaUserOpHandler,
-    MAX_LUA_SCRIPT_BYTES, check_lua_sandbox, configure_jit_for_lua_userops, read_lua_script_file,
+    DEFAULT_LUA_FUEL, DEFAULT_SECURE_LUA_FUEL, DEFAULT_SECURE_LUA_MEMORY_BYTES, LoadedLuaScript,
+    LuaEmuRunOutcome, LuaEngine, LuaGuestHookBridge, LuaHookRegistry, LuaHookStop,
+    LuaPayloadTransform, LuaPeripheral, LuaRunReport, LuaSandbox, LuaSysBootOutcome,
+    LuaUserOpHandler, MAX_LUA_SCRIPT_BYTES, MAX_SECURE_LUA_FUEL, MAX_SECURE_LUA_MEMORY_BYTES,
+    check_lua_sandbox, configure_jit_for_lua_userops, read_lua_script_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use mcp::{BoundedLine, BoundedLineReader, McpServer};
@@ -246,6 +249,10 @@ pub use session_source_tiers::{
 pub use session_sys::{
     SysInputBatch, SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent,
     SysPointerKind, SysSanitizedBootOutcome, SysSliceStatus, WorldNodeRequest,
+};
+pub use session_sys_safe::{
+    DEFAULT_SECURE_SYS_MAX_RAM_MB, DEFAULT_SECURE_SYS_MAX_STEPS, DEFAULT_SECURE_SYS_TIMEOUT_MS,
+    MAX_SYS_RAM_MB,
 };
 pub use session_verify_dyn::{DynRungOptions, F4ParityPair, RecompOracleRequest};
 pub use session_workspace::{

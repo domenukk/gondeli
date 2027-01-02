@@ -111,6 +111,23 @@ class Emulator:
         sleigh_dir: str | os.PathLike[str] | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         cspec: str | None = None,
+        safe_mode: bool = False,
+        rootfs: str | os.PathLike[str] | bytes | bytearray | memoryview | None = None,
+        net_mode: str | None = None,
+        host_fs: bool | None = None,
+        sysroot: str | os.PathLike[str] | None = None,
+        max_steps: int | None = None,
+        timeout_ms: int | None = None,
+        max_ram_mb: int | None = None,
+        max_vfs_mb: int | None = None,
+        max_fds: int | None = None,
+        max_procs: int | None = None,
+        max_output_bytes: int | None = None,
+        deterministic: bool | None = None,
+        clear_env: bool | None = None,
+        lua_script: str | None = None,
+        lua_fuel: int | None = None,
+        lua_memfs: bool | None = None,
         lib: ctypes.CDLL | None = None,
         _handle: int | None = None,
     ) -> None:
@@ -145,6 +162,31 @@ class Emulator:
             self._lib,
         )
         self._handle = int(out.value)
+        safe_opts = _build_safe_mode_opts(
+            safe_mode=True if safe_mode else None,
+            rootfs=rootfs,
+            net_mode=net_mode,
+            host_fs=host_fs,
+            sysroot=sysroot,
+            max_steps=max_steps,
+            timeout_ms=timeout_ms,
+            max_ram_mb=max_ram_mb,
+            max_vfs_mb=max_vfs_mb,
+            max_fds=max_fds,
+            max_procs=max_procs,
+            max_output_bytes=max_output_bytes,
+            deterministic=deterministic,
+            clear_env=clear_env,
+            lua_script=lua_script,
+            lua_fuel=lua_fuel,
+            lua_memfs=lua_memfs,
+        )
+        if safe_opts:
+            try:
+                self.configure_safe_mode(**safe_opts)
+            except BaseException:
+                self.close()
+                raise
 
     @classmethod
     def from_gisa(cls, data: bytes | bytearray | memoryview, *, lib: ctypes.CDLL | None = None) -> Emulator:
@@ -443,6 +485,54 @@ class Emulator:
         check(self._lib.gndli_emu_get_reg_taint(self.handle, name.encode("utf-8"), ctypes.byref(out)), self._lib)
         return int(out.value)
 
+    def configure_safe_mode(
+        self,
+        *,
+        safe_mode: bool | None = None,
+        rootfs: str | os.PathLike[str] | bytes | bytearray | memoryview | None = None,
+        rootfs_tar_hex: str | None = None,
+        net_mode: str | None = None,
+        host_fs: bool | None = None,
+        sysroot: str | os.PathLike[str] | None = None,
+        max_steps: int | None = None,
+        timeout_ms: int | None = None,
+        max_ram_mb: int | None = None,
+        max_vfs_mb: int | None = None,
+        max_fds: int | None = None,
+        max_procs: int | None = None,
+        max_output_bytes: int | None = None,
+        deterministic: bool | None = None,
+        clear_env: bool | None = None,
+        lua_script: str | None = None,
+        lua_fuel: int | None = None,
+        lua_memfs: bool | None = None,
+    ) -> None:
+        """Configure canonical Safe Mode, rootfs tarball, mock networking, limits, and Lua hooks."""
+        opts = _build_safe_mode_opts(
+            safe_mode=safe_mode,
+            rootfs=rootfs,
+            rootfs_tar_hex=rootfs_tar_hex,
+            net_mode=net_mode,
+            host_fs=host_fs,
+            sysroot=sysroot,
+            max_steps=max_steps,
+            timeout_ms=timeout_ms,
+            max_ram_mb=max_ram_mb,
+            max_vfs_mb=max_vfs_mb,
+            max_fds=max_fds,
+            max_procs=max_procs,
+            max_output_bytes=max_output_bytes,
+            deterministic=deterministic,
+            clear_env=clear_env,
+            lua_script=lua_script,
+            lua_fuel=lua_fuel,
+            lua_memfs=lua_memfs,
+        )
+        raw = opt_json_cstr(opts)
+        if raw is None:
+            raise ValueError("configure_safe_mode requires at least one option")
+        check(self._lib.gndli_emu_set_safe_mode_json(self.handle, raw), self._lib)
+
     def load_elf(
         self,
         data: bytes | bytearray | memoryview,
@@ -451,8 +541,43 @@ class Emulator:
         envp: list[str] | None = None,
         stdin: bytes | None = None,
         stack_size: int | None = None,
+        safe_mode: bool | None = None,
+        rootfs: str | os.PathLike[str] | bytes | bytearray | memoryview | None = None,
+        net_mode: str | None = None,
+        host_fs: bool | None = None,
+        sysroot: str | os.PathLike[str] | None = None,
+        max_steps: int | None = None,
+        timeout_ms: int | None = None,
+        max_ram_mb: int | None = None,
+        max_vfs_mb: int | None = None,
+        max_fds: int | None = None,
+        max_procs: int | None = None,
+        max_output_bytes: int | None = None,
+        deterministic: bool | None = None,
+        clear_env: bool | None = None,
+        lua_script: str | None = None,
+        lua_fuel: int | None = None,
+        lua_memfs: bool | None = None,
     ) -> dict[str, Any]:
-        opts: dict[str, Any] = {}
+        opts: dict[str, Any] = _build_safe_mode_opts(
+            safe_mode=safe_mode,
+            rootfs=rootfs,
+            net_mode=net_mode,
+            host_fs=host_fs,
+            sysroot=sysroot,
+            max_steps=max_steps,
+            timeout_ms=timeout_ms,
+            max_ram_mb=max_ram_mb,
+            max_vfs_mb=max_vfs_mb,
+            max_fds=max_fds,
+            max_procs=max_procs,
+            max_output_bytes=max_output_bytes,
+            deterministic=deterministic,
+            clear_env=clear_env,
+            lua_script=lua_script,
+            lua_fuel=lua_fuel,
+            lua_memfs=lua_memfs,
+        )
         if argv is not None:
             opts["argv"] = argv
         if envp is not None:
@@ -478,3 +603,67 @@ class Emulator:
         info["stdout_bytes"] = bytes.fromhex(info.get("stdout_hex", ""))
         info["stderr_bytes"] = bytes.fromhex(info.get("stderr_hex", ""))
         return info
+
+
+def _build_safe_mode_opts(
+    *,
+    safe_mode: bool | None = None,
+    rootfs: str | os.PathLike[str] | bytes | bytearray | memoryview | None = None,
+    rootfs_tar_hex: str | None = None,
+    net_mode: str | None = None,
+    host_fs: bool | None = None,
+    sysroot: str | os.PathLike[str] | None = None,
+    max_steps: int | None = None,
+    timeout_ms: int | None = None,
+    max_ram_mb: int | None = None,
+    max_vfs_mb: int | None = None,
+    max_fds: int | None = None,
+    max_procs: int | None = None,
+    max_output_bytes: int | None = None,
+    deterministic: bool | None = None,
+    clear_env: bool | None = None,
+    lua_script: str | None = None,
+    lua_fuel: int | None = None,
+    lua_memfs: bool | None = None,
+) -> dict[str, Any]:
+    opts: dict[str, Any] = {}
+    if safe_mode is not None:
+        opts["safe_mode"] = bool(safe_mode)
+    if rootfs is not None:
+        if isinstance(rootfs, (bytes, bytearray, memoryview)):
+            opts["rootfs_tar_hex"] = bytes(rootfs).hex()
+        else:
+            opts["rootfs"] = os.fspath(rootfs)
+    if rootfs_tar_hex is not None:
+        opts["rootfs_tar_hex"] = rootfs_tar_hex
+    if net_mode is not None:
+        opts["net_mode"] = net_mode
+    if host_fs is not None:
+        opts["host_fs"] = bool(host_fs)
+    if sysroot is not None:
+        opts["sysroot"] = os.fspath(sysroot)
+    if max_steps is not None:
+        opts["max_steps"] = int(max_steps)
+    if timeout_ms is not None:
+        opts["timeout_ms"] = int(timeout_ms)
+    if max_ram_mb is not None:
+        opts["max_ram_mb"] = int(max_ram_mb)
+    if max_vfs_mb is not None:
+        opts["max_vfs_mb"] = int(max_vfs_mb)
+    if max_fds is not None:
+        opts["max_fds"] = int(max_fds)
+    if max_procs is not None:
+        opts["max_procs"] = int(max_procs)
+    if max_output_bytes is not None:
+        opts["max_output_bytes"] = int(max_output_bytes)
+    if deterministic is not None:
+        opts["deterministic"] = bool(deterministic)
+    if clear_env is not None:
+        opts["clear_env"] = bool(clear_env)
+    if lua_script is not None:
+        opts["lua_script"] = lua_script
+    if lua_fuel is not None:
+        opts["lua_fuel"] = int(lua_fuel)
+    if lua_memfs is not None:
+        opts["lua_memfs"] = bool(lua_memfs)
+    return opts

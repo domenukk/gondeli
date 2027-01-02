@@ -47,6 +47,13 @@ const PAR_ATTR_DEFAULT_NORMAL_WB: u64 = 0xff;
 const MAIR_BYTE_BITS: u32 = 8;
 const MAIR_BYTE_MASK: u64 = 0xff;
 
+const KEY_PAN: u32 = encode_a64_sysreg_key(3, 0, 4, 2, 3);
+const KEY_UAO: u32 = encode_a64_sysreg_key(3, 0, 4, 2, 4);
+const KEY_TCO: u32 = encode_a64_sysreg_key(3, 3, 4, 2, 7);
+const PSTATE_PAN_SHIFT: u32 = 22;
+const PSTATE_UAO_SHIFT: u32 = 23;
+const PSTATE_TCO_SHIFT: u32 = 25;
+
 /// Packed AArch64 system-register key for `CNTFRQ_EL0` (`S3_3_C14_C0_0`).
 pub const A64_KEY_CNTFRQ_EL0: u32 = 0x0003_3e00;
 const KEY_CNTFRQ_EL0: u32 = A64_KEY_CNTFRQ_EL0;
@@ -583,6 +590,9 @@ fn read_a64_sysreg(
 ) -> u64 {
     let spurious = u64::from(GICV3_SPURIOUS_IRQ);
     match key {
+        KEY_PAN => (read_reg_u64(ctx, "pan") & 1) << PSTATE_PAN_SHIFT,
+        KEY_UAO => (read_reg_u64(ctx, "uao") & 1) << PSTATE_UAO_SHIFT,
+        KEY_TCO => (read_reg_u64(ctx, "tco") & 1) << PSTATE_TCO_SHIFT,
         KEY_CNTFRQ_EL0 => match extra_sysregs.lock() {
             Ok(g) => g
                 .get(&KEY_CNTFRQ_EL0)
@@ -668,9 +678,39 @@ fn read_a64_sysreg(
 fn write_a64_sysreg(
     key: u32,
     val: u64,
-    ctx: &UserOpContext<'_>,
+    ctx: &mut UserOpContext<'_>,
     extra_sysregs: &Arc<Mutex<BTreeMap<u32, u64>>>,
 ) {
+    match key {
+        KEY_PAN => {
+            let bit = (val >> PSTATE_PAN_SHIFT) & 1;
+            let prev = read_reg_u64(ctx, "pan") & 1;
+            if ctx.isa.registers.by_name("pan").is_some() {
+                let _w = ctx.cpu.set_reg(ctx.isa, "pan", u128::from(bit));
+            }
+            if bit != prev {
+                ctx.mmu.flush_all_tlbs();
+            }
+            return;
+        }
+        KEY_UAO => {
+            if ctx.isa.registers.by_name("uao").is_some() {
+                let _w = ctx
+                    .cpu
+                    .set_reg(ctx.isa, "uao", u128::from((val >> PSTATE_UAO_SHIFT) & 1));
+            }
+            return;
+        }
+        KEY_TCO => {
+            if ctx.isa.registers.by_name("tco").is_some() {
+                let _w = ctx
+                    .cpu
+                    .set_reg(ctx.isa, "tco", u128::from((val >> PSTATE_TCO_SHIFT) & 1));
+            }
+            return;
+        }
+        _ => {}
+    }
     if matches!(
         key,
         KEY_ICH_VTR_EL2 | KEY_ICH_MISR_EL2 | KEY_ICH_EISR_EL2 | KEY_ICH_ELRSR_EL2

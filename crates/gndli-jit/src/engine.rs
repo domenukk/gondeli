@@ -3,11 +3,6 @@
 //! invalidation, and the dynamic WebAssembly 2.0 JIT backend.
 
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-use core::ffi::c_void;
-#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-use std::time::Instant;
-
-#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use gndli_core::{AddrRange, Address, FastMap, FastSet, new_fast_map, new_fast_set};
 use gndli_core::{MmuMode, ShadowTagMode};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -16,28 +11,30 @@ use gndli_emu::{EmuExit, Emulator};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use gndli_sleigh::{ContextState, IsaInfo};
 
+#[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
+use crate::abi::FastSysregState;
 #[cfg(feature = "cit-runtime")]
 use crate::abi::JitMmioHook;
 use crate::abi::JitStats;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::abi::{
-    CompactBlockKey, JitContext, JitExitReason, SHADOW_MODE_BITEXACT_SPECIALIZED, ShadowJitFrame,
+    CompactBlockKey, FastSysregState, JitExitReason, SHADOW_MODE_BITEXACT_SPECIALIZED,
 };
+use crate::block_cache::{PersistentBlockCache, SharedBlockCache};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::code_paging::{CodePageTracker, VerifyCtx};
 use crate::error::JitError;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::helpers::{
-    JIT_HELPERS, JitHostState, NativeShadowTlb, NativeTlb, SharedDirectState, SharedTlbToken,
-    collect_shared_slots, helper_breakpoint_hook, helper_mem_load_pair, helper_mem_store_pair,
-    helper_mem_store_quad, helper_mem_store_span, helper_sdiv128, helper_shadow_load,
-    helper_shadow_store, helper_udiv128, helper_zero_cache_line, pa_helpers_ptr,
+    NativeShadowTlb, NativeTlb, SharedDirectState, SharedTlbToken, collect_shared_slots,
+    helper_breakpoint_hook,
 };
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+use crate::helpers_sysop::{JitInvokeParams, invoke_jit_frame};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::l1::{
     BlockL1Cache, DEFAULT_L1_CACHE_SLOTS, L1Entry, ShadowSpecState, SpaceWordsizes,
-    apply_smc_cooldown, compute_tier_slice_budget, invoke_jit_entry, pack_reg_shadow,
-    sync_emu_breakpoints, sync_emu_mode, unpack_reg_shadow,
+    apply_smc_cooldown, compute_tier_slice_budget, sync_emu_breakpoints, sync_emu_mode,
 };
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::runtime::JitCodeCache;
@@ -46,9 +43,11 @@ use crate::tier1_cache::Tier1Scratch;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use crate::tier2_cranelift::CraneliftCompiler;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-use crate::tier2_float::{MxcsrGuard, fp_config_allows_jit};
+use crate::tier2_float::fp_config_allows_jit;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-use crate::tier2_ibtc::{IbtcDomain, IndirectBranchCache};
+use crate::tier2_ibtc::IndirectBranchCache;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+use crate::tier2_ras::ReturnAddressStack;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::tiering::ExecTier;
 use crate::tiering::{JitConfig, TierController};
@@ -56,6 +55,12 @@ use crate::tiering::{JitConfig, TierController};
 use crate::wasm_jit::WasmJitBackend;
 #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
 use crate::wasm_jit::exec::WasmJitExec;
+
+/// Compile-time guard: `JitEngine` must stay `Send` on every host (including macOS `MAP_JIT`).
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<JitEngine>();
+};
 
 /// Multi-tier JIT execution engine paired with a [`gndli_emu::Emulator`].
 ///
@@ -80,6 +85,8 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) last_emu_shadow_mode: Option<ShadowTagMode>,
     pub(crate) shadow_nonzero_mask: u64,
+    pub(crate) fast_sysregs: FastSysregState,
+    pub(crate) fast_sysregs_enabled: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) cache: Option<JitCodeCache>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -89,7 +96,16 @@ pub struct JitEngine {
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) t1_ibtc: IndirectBranchCache,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) ras: ReturnAddressStack,
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) cached_pinned_abi: Option<([u8; 32], crate::pinned_abi::PinnedGprAbi)>,
+    /// Cross-block pinned-GPR `CallConv::Tail` ABI opt-in (see [`JitEngine::set_pinned_gpr_abi`]).
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) pinned_gpr_abi_enabled: bool,
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) any_float_compiled: bool,
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) any_rvv_compiled: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     pub(crate) last_fp_fast: bool,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -126,6 +142,8 @@ pub struct JitEngine {
     cached_isa: Option<([u8; 32], IsaInfo)>,
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     t1_scratch: Tier1Scratch,
+    pub(crate) block_cache: PersistentBlockCache,
+    pub(crate) shared_block_cache: Option<SharedBlockCache>,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     cranelift: Option<CraneliftCompiler>,
     #[cfg(feature = "cit-runtime")]
@@ -177,6 +195,8 @@ impl JitEngine {
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             last_emu_shadow_mode: None,
             shadow_nonzero_mask: 0,
+            fast_sysregs: FastSysregState::default(),
+            fast_sysregs_enabled: false,
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             cache,
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -186,7 +206,15 @@ impl JitEngine {
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             t1_ibtc: IndirectBranchCache::new(),
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+            ras: ReturnAddressStack::new(),
+            #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+            cached_pinned_abi: None,
+            #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+            pinned_gpr_abi_enabled: false,
+            #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             any_float_compiled: false,
+            #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+            any_rvv_compiled: false,
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             last_fp_fast: false,
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -223,6 +251,8 @@ impl JitEngine {
             cached_isa: None,
             #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
             t1_scratch: Tier1Scratch::default(),
+            block_cache: PersistentBlockCache::disabled(),
+            shared_block_cache: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             cranelift,
             #[cfg(feature = "cit-runtime")]
@@ -363,7 +393,13 @@ impl JitEngine {
     ) -> Result<EmuExit, JitError> {
         let shared_slots = collect_shared_slots(emu.mmu(), self.config.single_vcpu);
         let mut shared_direct = SharedDirectState::new_lazy(shared_slots.as_slice());
-        self.run_native_loop(emu, max_insns, mmio, &mut shared_direct)
+        let res = self.run_native_loop(emu, max_insns, mmio, &mut shared_direct);
+        if let Some(cache) = &mut self.cache
+            && cache.has_deferred_links()
+        {
+            cache.flush_deferred_links(&mut self.stats);
+        }
+        res
     }
 
     fn run_native_loop<'m>(
@@ -385,6 +421,7 @@ impl JitEngine {
         if self.last_mmu_id != Some(mmu_id) || self.pending_epoch_wrap_flush {
             self.reset_for_new_mmu(emu, mmu_id)?;
             self.t1_scratch.a64_excl_exits.clear();
+            self.t1_scratch.arm_excl_exits.clear();
         } else if emu.mmu().has_shared_ram() || self.last_shared_epochs.is_some() {
             self.sync_shared_ram_epochs(emu)?;
         }
@@ -418,6 +455,7 @@ impl JitEngine {
                 let mut vctx = VerifyCtx {
                     cache,
                     unsupported: &mut self.unsupported_keys,
+                    ras: &mut self.ras,
                     stats: &mut self.stats,
                 };
                 let _evicted = self.code_pages.ensure_mode_verified(
@@ -499,6 +537,7 @@ impl JitEngine {
                 {
                     self.ibtc.clear();
                     self.t1_ibtc.clear();
+                    self.ras.clear_ring();
                 }
                 self.last_bp_epoch = Some(bp_epoch);
             }
@@ -512,6 +551,11 @@ impl JitEngine {
                 if let Some(entry) = self.l1.get_and_bump(epoch, &key) {
                     self.stats.l1_hits = self.stats.l1_hits.saturating_add(1);
                     self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+                    if cache.has_deferred_links()
+                        && (entry.hits == 8 || entry.tier == ExecTier::Tier2)
+                    {
+                        cache.flush_deferred_links(&mut self.stats);
+                    }
                     (entry.tier, entry.pcode_ops, entry.hits, Some(entry))
                 } else {
                     self.stats.l1_misses = self.stats.l1_misses.saturating_add(1);
@@ -519,6 +563,7 @@ impl JitEngine {
                         self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
                         let (
                             tier,
+                            pinned_abi,
                             cpt_handle,
                             insn_count,
                             pcode_ops,
@@ -526,6 +571,7 @@ impl JitEngine {
                             min_unique_bytes,
                         ) = (
                             blk.tier,
+                            blk.pinned_abi,
                             blk.cpt_handle,
                             blk.insn_count,
                             blk.pcode_ops,
@@ -540,6 +586,7 @@ impl JitEngine {
                         let entry = L1Entry {
                             cpt_handle,
                             tier,
+                            pinned_abi,
                             insn_count,
                             pcode_ops,
                             min_regs_bytes,
@@ -557,16 +604,7 @@ impl JitEngine {
             };
 
             let t1_avail = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-            let t2_avail = {
-                #[cfg(feature = "cranelift")]
-                {
-                    self.cranelift.is_some()
-                }
-                #[cfg(not(feature = "cranelift"))]
-                {
-                    false
-                }
-            };
+            let t2_avail = self.has_cranelift();
             let (mut desired_tier, sample) = self.controller.target_tier(
                 &self.config,
                 hits,
@@ -655,6 +693,7 @@ impl JitEngine {
                         let meta = L1Entry {
                             cpt_handle: blk.cpt_handle,
                             tier: blk.tier,
+                            pinned_abi: blk.pinned_abi,
                             insn_count: blk.insn_count,
                             pcode_ops: blk.pcode_ops,
                             min_regs_bytes: blk.min_regs_bytes,
@@ -672,6 +711,7 @@ impl JitEngine {
                     Some((
                         entry,
                         entry_meta.tier,
+                        entry_meta.pinned_abi,
                         needed,
                         cache.max_regs_bytes().max(entry_meta.min_regs_bytes),
                         cache.max_unique_bytes().max(entry_meta.min_unique_bytes),
@@ -679,7 +719,9 @@ impl JitEngine {
                 })
             };
 
-            let Some((entry_fn, tier, block_insns, min_regs, min_unique)) = dispatch else {
+            let Some((entry_fn, tier, block_pinned_abi, block_insns, mut min_regs, min_unique)) =
+                dispatch
+            else {
                 let cold_block = current_tier == ExecTier::Tier0
                     && desired_tier == ExecTier::Tier0
                     && !just_failed_unsupported
@@ -705,86 +747,30 @@ impl JitEngine {
                 slice_budget = slice_budget.min(block_insns).max(1);
             }
 
-            // IBTC stays enabled even when software breakpoints exist: `enable_breakpoint` arms
-            // inline Tier-1 hook sites, invalidates Tier-2 entry and all interior-overlapping
-            // blocks (bumping `inv_epoch`), and breakpoint PCs are never inserted into IBTC.
+            let pinned_abi = self.current_pinned_abi(emu);
+            if block_pinned_abi != crate::pinned_abi::PinnedAbiId::None {
+                min_regs = min_regs.max(pinned_abi.min_regs_bytes);
+            }
             let ibtc_enabled = matches!(tier, ExecTier::Tier1 | ExecTier::Tier2)
                 && self.config.enable_chaining
                 && !shadow_inline
                 && !cap_shadow_warmup
                 && self.shadow_mode == ShadowTagMode::Off;
-            let (ibtc_ptr, t1_ibtc_ptr, ibtc_ctx_w0) = if ibtc_enabled
-                && let Some(cache) = &self.cache
-            {
-                let domain = IbtcDomain {
-                    cache_epoch: cache.inv_epoch(),
-                    ctx: ctx_state,
-                    mmu_mode: self.mmu_mode.raw(),
-                    intercept_mask: self.intercept_mask,
-                    callother_epoch: self.callother_epoch,
+            let (ibtc_ptr, t1_ibtc_ptr, ibtc_ctx_w0, frame_ext) = self.prepare_dispatch_ext(
+                emu,
+                crate::tier2_ibtc::DispatchExtReq {
+                    entry_fn,
+                    tier,
+                    block_pinned_abi,
+                    pinned_abi,
+                    pc_offset: pc_addr.offset,
+                    ctx_state,
                     spec_digest,
-                };
-                let use_t1_ibtc = t1_avail
-                    && self.config.enable_t1
-                    && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-                let is_arm_it = matches!(
-                    emu.isa_info().arch,
-                    gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb
-                ) && (ctx_state.words[0] & !1) != 0
-                    && ctx_state.words[1..] == [0; 3];
-                if is_arm_it {
-                    let t1_prev = use_t1_ibtc
-                        .then(|| self.t1_ibtc.preserved_ctx0_if_compatible(&domain))
-                        .flatten();
-                    let t2_prev = self.ibtc.preserved_ctx0_if_compatible(&domain);
-                    match (t2_prev, t1_prev) {
-                        (Some(p2), Some(p1)) if p2.ctx_w0 == p1.ctx_w0 => {
-                            (p2.ptr.cast::<c_void>(), p1.ptr.cast::<c_void>(), p2.ctx_w0)
-                        }
-                        (Some(p2), _) => (p2.ptr.cast::<c_void>(), core::ptr::null(), p2.ctx_w0),
-                        (None, Some(p1)) => (core::ptr::null(), p1.ptr.cast::<c_void>(), p1.ctx_w0),
-                        (None, None) => {
-                            self.ibtc.clear();
-                            self.t1_ibtc.clear();
-                            (core::ptr::null(), core::ptr::null(), 0)
-                        }
-                    }
-                } else {
-                    let entry_addr = (entry_fn as *const ()).addr();
-                    let can_cache_pc = !cache.has_breakpoint(pc_addr.offset);
-                    let t1_ptr = if use_t1_ibtc {
-                        self.t1_ibtc.sync_domain(domain);
-                        if can_cache_pc
-                            && (tier == ExecTier::Tier1
-                                || crate::runtime_inv::ALLOW_MIXED_TIER_CHAIN)
-                        {
-                            self.t1_ibtc.insert(pc_addr.offset, entry_addr);
-                        }
-                        self.t1_ibtc.as_ptr().cast::<c_void>()
-                    } else {
-                        core::ptr::null()
-                    };
-                    if tier == ExecTier::Tier2 {
-                        self.ibtc.sync_domain(domain);
-                        if can_cache_pc {
-                            self.ibtc.insert(pc_addr.offset, entry_addr);
-                        }
-                        (
-                            self.ibtc.as_ptr().cast::<c_void>(),
-                            t1_ptr,
-                            ctx_state.words[0],
-                        )
-                    } else {
-                        (
-                            self.ibtc.ptr_for_domain(&domain).cast::<c_void>(),
-                            t1_ptr,
-                            ctx_state.words[0],
-                        )
-                    }
-                }
-            } else {
-                (core::ptr::null(), core::ptr::null(), 0)
-            };
+                    t1_avail,
+                    ibtc_enabled,
+                    shadow_inline,
+                },
+            )?;
             let track_fp = self.any_float_compiled;
             let strict_fp = fp_cfg.strict_softfloat;
             let slice_was_full = slice_budget == remaining;
@@ -816,126 +802,62 @@ impl JitEngine {
             // explicit `JitEngine::set_mmu_mode` override, because `fast_page_{read,write}_rw`
             // translates under `emu.mmu().current_mmu_mode()` while `data_tlb_epoch()` ignores
             // pure mode switches.
+            let huge_shift = if matches!(
+                emu.isa_info().arch,
+                gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb
+            ) {
+                crate::abi::SECTION_PAGE_SHIFT as u8
+            } else {
+                crate::abi::HUGE_PAGE_SHIFT as u8
+            };
+            self.tlb.set_huge_shift(huge_shift);
             self.tlb.sync_mmu(mmu_id, mmu_epoch, cur_emu_mmu.raw());
-            let tlb_parts = self.tlb.raw_parts_mut();
-            let (tlb_r, tlb_w, tlb_rw, tlb_len, tlb_mask) = (
-                tlb_parts.read,
-                tlb_parts.write,
-                tlb_parts.rw,
-                tlb_parts.len,
-                tlb_parts.mask,
-            );
-            debug_assert_eq!(tlb_mask, (crate::abi::DEFAULT_TLB_ENTRIES - 1) as u64);
-            let (
-                raw_reason,
-                retired,
-                next_pc,
-                next_ctx_w0,
-                pending_exit,
-                smc_events,
-                fp_raised,
-                t0,
-            ) = {
-                let (regs, unique, mmu, shadow) =
-                    emu.split_for_jit_with_shadow_mut(min_regs, min_unique);
-                let (shadow_opt, stlb_ptr, spins_opt, shadow_excl, reg_sh_ptr) = if shadow_inline {
-                    pack_reg_shadow(shadow, min_regs, &mut self.reg_shadow_bits);
-                    let excl = self.shadow_tlb.sync(shadow);
-                    let (sp, pins) = self.shadow_tlb.raw_parts_mut();
-                    (
-                        Some(shadow),
-                        sp,
-                        Some(pins),
-                        excl,
-                        self.reg_shadow_bits.as_mut_ptr(),
-                    )
-                } else {
-                    (
-                        None,
-                        core::ptr::null_mut(),
-                        None,
-                        false,
-                        core::ptr::null_mut(),
-                    )
-                };
-                let mut host_state = JitHostState {
-                    mmu,
-                    shadow: shadow_opt,
-                    shadow_tlb: stlb_ptr,
-                    shadow_pins: spins_opt,
-                    shadow_exclusive: shadow_excl,
+            match tier {
+                ExecTier::Tier1 => self.stats.tier1_entries += 1,
+                ExecTier::Tier2 => self.stats.tier2_entries += 1,
+                _ => {}
+            }
+            let ras_active = !frame_ext.ras_ptr.is_null();
+            let outcome = invoke_jit_frame(
+                emu,
+                JitInvokeParams {
+                    entry_fn,
+                    tier,
+                    pc_offset: pc_addr.offset,
+                    ctx_state,
                     default_space,
                     space_wordsizes: self.cached_space_wordsizes.as_slice(),
-                    tlb_read: tlb_r,
-                    tlb_write: tlb_w,
-                    tlb_rw,
-                    tlb_occ: tlb_parts.occ,
-                    tlb_len,
-                    allow_tlb: true,
-                    shared_direct: &mut *shared_direct,
-                    mmio: mmio.as_deref_mut(),
-                    pending_exit: None,
-                };
-                let mut frame = ShadowJitFrame {
-                    ctx: JitContext {
-                        regs_ptr: regs.as_mut_ptr(),
-                        regs_len: regs.len(),
-                        unique_ptr: unique.as_mut_ptr(),
-                        unique_len: unique.len(),
-                        emu_ptr: (&raw mut host_state).cast::<c_void>(),
-                        next_pc: pc_addr.offset,
-                        next_ctx_w0: ctx_state.words[0],
-                        exit_reason: 0,
-                        insns_executed: 0,
-                        icount_budget: slice_budget,
-                        helper_table: &raw const JIT_HELPERS,
-                        tlb_read: tlb_r.cast_const(),
-                        tlb_write: tlb_w.cast_const(),
-                        tlb_mask,
-                        shadow_nonzero_mask: eff_shadow_mask,
-                        tlb_rw: tlb_rw.cast_const(),
-                    },
-                    reg_shadow_bits: reg_sh_ptr,
-                    shadow_tlb: stlb_ptr.cast_const(),
-                    shadow_load: helper_shadow_load,
-                    shadow_store: helper_shadow_store,
-                    store_pair: helper_mem_store_pair,
-                    zero_cache_line: helper_zero_cache_line,
-                    load_pair: helper_mem_load_pair,
-                    store_quad: helper_mem_store_quad,
-                    store_span: helper_mem_store_span,
-                    udiv128: helper_udiv128,
-                    sdiv128: helper_sdiv128,
-                    pa_helpers: pa_helpers_ptr(),
-                    helper_ret: 0,
-                    pair_hi: 0,
+                    min_regs,
+                    min_unique,
+                    slice_budget,
+                    eff_shadow_mask,
+                    shadow_inline,
+                    sync_rvv: self.any_rvv_compiled && !shadow_inline,
+                    track_fp,
+                    strict_fp,
+                    record_time: sample.is_some() && !self.config.deterministic,
                     ibtc_ptr,
                     t1_ibtc_ptr,
                     ibtc_ctx_w0,
-                };
-                match tier {
-                    ExecTier::Tier1 => self.stats.tier1_entries += 1,
-                    ExecTier::Tier2 => self.stats.tier2_entries += 1,
-                    _ => {}
-                }
-                let t0 = (sample.is_some() && !self.config.deterministic).then(Instant::now);
-                let mxcsr = MxcsrGuard::enter(track_fp, strict_fp);
-                // SAFETY: `entry_fn` is a live `ExecutableSlabSlot` verified via `CPT64`; `frame`
-                // is `#[repr(C)]` with `ctx` at offset 0 and we pass `(&raw mut frame).cast()` to
-                // preserve provenance across trailing shadow/helper fields; `regs`, `unique`,
-                // `mmu`, `shadow`, `ibtc`, and `tlb` borrows are strictly disjoint.
-                let raw = unsafe { invoke_jit_entry(entry_fn, tier, (&raw mut frame).cast()) };
-                let raised = mxcsr.finish();
-                let ret = frame.ctx.insns_executed;
-                let npc = frame.ctx.next_pc;
-                let ncw = frame.ctx.next_ctx_w0;
-                let pex = host_state.pending_exit.take();
-                let smc = host_state.mmu.drain_smc_events();
-                if let Some(sh) = host_state.shadow {
-                    unpack_reg_shadow(sh, min_regs, &self.reg_shadow_bits);
-                }
-                (raw, ret, npc, ncw, pex, smc, raised, t0)
-            };
+                    ext: frame_ext,
+                    tlb: &mut self.tlb,
+                    shadow_tlb: &mut self.shadow_tlb,
+                    reg_shadow_bits: &mut self.reg_shadow_bits,
+                    shared_direct: &mut *shared_direct,
+                    mmio: mmio.as_deref_mut(),
+                },
+            );
+            if ras_active {
+                self.ras.set_top(outcome.ras_top);
+            }
+            let raw_reason = outcome.raw_reason;
+            let retired = outcome.retired;
+            let next_pc = outcome.next_pc;
+            let next_ctx_w0 = outcome.next_ctx_w0;
+            let pending_exit = outcome.pending_exit;
+            let smc_events = outcome.smc_events;
+            let fp_raised = outcome.fp_raised;
+            let t0 = outcome.start_time;
             if shared_direct.take_epoch_changed() {
                 shared_direct.tlb_populated = false;
                 self.invalidate_all_tlb();
@@ -961,7 +883,10 @@ impl JitEngine {
             }
 
             if retired > 0 {
-                emu.add_icount(retired);
+                let uncommitted = retired.saturating_sub(outcome.icount_flushed);
+                if uncommitted > 0 {
+                    emu.add_icount(uncommitted);
+                }
                 remaining = remaining.saturating_sub(retired);
                 match tier {
                     ExecTier::Tier1 => self.stats.tier1_insns += retired,
@@ -982,16 +907,22 @@ impl JitEngine {
 
             let mut updated_ctx = ctx_state;
             updated_ctx.words[0] = next_ctx_w0;
-            emu.set_context(updated_ctx);
-            emu.set_pc(Address {
-                space: default_space,
-                offset: next_pc,
-            });
+            if !outcome.inline_pc_ctx_synced {
+                emu.set_context(updated_ctx);
+                emu.set_pc(Address {
+                    space: default_space,
+                    offset: next_pc,
+                });
+            }
 
             let mut first_smc: Option<AddrRange> = None;
             if !smc_events.is_empty() {
                 first_smc = smc_events.first().copied();
                 self.handle_smc_events_for_emu(emu, &smc_events)?;
+            }
+
+            if let Some(exit) = outcome.inline_exit {
+                return Ok(exit);
             }
 
             match JitExitReason::from_u32(raw_reason) {
@@ -1035,10 +966,18 @@ impl JitEngine {
                     }
                     if retired > 0
                         && self.config.single_vcpu
-                        && !self.t1_scratch.a64_excl_exits.is_empty()
+                        && (!self.t1_scratch.a64_excl_exits.is_empty()
+                            || !self.t1_scratch.arm_excl_exits.is_empty())
                         && let Some((_, isa)) = &self.cached_isa
                     {
                         let _armed = self.t1_scratch.try_arm_a64_excl_early_exit(
+                            emu,
+                            isa,
+                            self.mmu_mode.raw(),
+                            default_space,
+                            next_pc,
+                            updated_ctx,
+                        ) || self.t1_scratch.try_arm_arm_excl_exit(
                             emu,
                             isa,
                             self.mmu_mode.raw(),
@@ -1073,6 +1012,20 @@ impl JitEngine {
                     return Ok(EmuExit::Breakpoint(bp_addr));
                 }
                 JitExitReason::Fault => {
+                    if retired > 0
+                        && self.config.single_vcpu
+                        && !self.t1_scratch.arm_excl_exits.is_empty()
+                        && let Some((_, isa)) = &self.cached_isa
+                    {
+                        self.t1_scratch.try_restore_arm_excl_fault_ctx(
+                            emu,
+                            isa,
+                            self.mmu_mode.raw(),
+                            default_space,
+                            next_pc,
+                            updated_ctx,
+                        );
+                    }
                     if (emu.config().sanitizers.msan_uninit
                         || emu.config().sanitizers.asan_heap
                         || emu.has_alloc_router())
@@ -1142,6 +1095,8 @@ impl JitEngine {
         if refresh {
             self.cached_isa = Some((digest, emu.isa_info().clone()));
         }
+        let pinned_abi = self.current_pinned_abi(emu);
+        let ras_prefer_t2 = crate::compile::ras_prefer_t2_for(&self.config, self.has_cranelift());
         let Some((_, isa)) = &self.cached_isa else {
             return Ok(());
         };
@@ -1155,9 +1110,16 @@ impl JitEngine {
             l1: &mut self.l1,
             ibtc: &mut self.ibtc,
             t1_ibtc: &mut self.t1_ibtc,
+            ras: &mut self.ras,
+            pinned_abi,
             code_pages: &mut self.code_pages,
             unsupported: &mut self.unsupported_keys,
             t1_scratch: &mut self.t1_scratch,
+            block_cache: &mut self.block_cache,
+            shared_block_cache: self.shared_block_cache.as_ref(),
+            spec_digest: digest,
+            explicit_mmu_mode: self.mmu_mode_explicit,
+            ras_prefer_t2,
             #[cfg(feature = "cranelift")]
             shadow_spec: &self.shadow_spec,
             #[cfg(feature = "cranelift")]
@@ -1170,7 +1132,22 @@ impl JitEngine {
             strict_fp: self.last_fp_strict,
             #[cfg(feature = "cranelift")]
             any_float_compiled: &mut self.any_float_compiled,
+            #[cfg(feature = "cranelift")]
+            any_rvv_compiled: &mut self.any_rvv_compiled,
         };
         crate::compile::compile_and_install(&mut cc, emu, isa, key, start, ctx, tier)
+    }
+
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn has_cranelift(&self) -> bool {
+        #[cfg(feature = "cranelift")]
+        {
+            self.cranelift.is_some()
+        }
+        #[cfg(not(feature = "cranelift"))]
+        {
+            false
+        }
     }
 }

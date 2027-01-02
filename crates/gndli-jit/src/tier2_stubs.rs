@@ -16,9 +16,11 @@ pub(crate) const HAS_TAIL_CHAIN: bool = cfg!(all(
 ));
 
 /// Size in bytes of each appended patchable exit stub:
-/// - `x86_64`: 8-byte jump reservation + `<= 8`-byte fallback.
-/// - `aarch64`: 4-byte `B imm26` + 12-byte (3-instruction) fallback.
-pub(crate) const EXIT_STUB_BYTES: usize = 16;
+/// - `x86_64`: 8-byte jump reservation + `<= 40`-byte unchained fallback (`NEXT_PC`/`NEXT_CTX_W0`
+///   + `PINNED_EXIT_TRAMP` jump or legacy exit).
+/// - `aarch64`: 4-byte `B imm26` + `<= 44`-byte unchained fallback (`NEXT_PC`/`NEXT_CTX_W0`
+///   + `PINNED_EXIT_TRAMP` branch or legacy exit).
+pub(crate) const EXIT_STUB_BYTES: usize = 48;
 
 /// Canonical AArch64 32-bit `NOP` instruction encoding (`0xd503_201f`).
 #[cfg(any(all(target_arch = "aarch64", not(target_os = "windows")), test))]
@@ -33,11 +35,12 @@ pub(crate) struct InternalReloc {
     pub(crate) addend: i64,
 }
 
-/// Target `(pc, ctx_w0_xor)` for one Tier-2 appended direct-chain exit stub.
+/// Target `(pc, ctx_w0_xor, target_ctx_w0)` for one Tier-2 appended direct-chain exit stub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Tier2StubTarget {
     pub(crate) pc: u64,
     pub(crate) ctx_w0_xor: u32,
+    pub(crate) target_ctx_w0: u32,
 }
 
 /// Resolved direct-chain exit descriptor emitted by Tier-2 tail-call stubs.
@@ -78,6 +81,212 @@ pub(crate) const fn encode_aarch64_exit_fallback(exit_reason_off: usize) -> [u8;
     [
         a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3],
     ]
+}
+
+/// Encodes the AArch64 unchained tail-call fallback stub for pinned-GPR `CallConv::Tail`
+/// (`x2 = ctx`, `x3..x7 = g0..g4`), storing `target_pc`/`target_ctx_w0` and tail-jumping to
+/// `ShadowJitFrame::pinned_exit_tramp` which flushes `x3..x7` and returns `NextBlock` (`0`) in `w2`.
+#[cfg(all(target_arch = "aarch64", not(target_os = "windows")))]
+pub(crate) fn encode_aarch64_pinned_exit_fallback(
+    target_pc: u64,
+    target_ctx_w0: u32,
+) -> Result<Vec<u8>, JitError> {
+    use crate::a64_asm::{A64Asm, MemWidth, Reg64};
+    use crate::abi::{ctx_off, shadow_frame_off};
+
+    let mut asm = A64Asm::with_capacity(44);
+    asm.mov_imm64(Reg64::X9, target_pc);
+    asm.str_u(Reg64::X9, Reg64::X2, ctx_off::NEXT_PC as u32, MemWidth::B8);
+    if target_ctx_w0 == 0 {
+        asm.str_u(
+            Reg64::Xzr,
+            Reg64::X2,
+            ctx_off::NEXT_CTX_W0 as u32,
+            MemWidth::B4,
+        );
+    } else {
+        asm.mov_imm32(Reg64::X9.as_w(), target_ctx_w0);
+        asm.str_u(
+            Reg64::X9,
+            Reg64::X2,
+            ctx_off::NEXT_CTX_W0 as u32,
+            MemWidth::B4,
+        );
+    }
+    asm.ldr_u(
+        Reg64::X16,
+        Reg64::X2,
+        shadow_frame_off::PINNED_EXIT_TRAMP as u32,
+        MemWidth::B8,
+    );
+    asm.br(Reg64::X16);
+    asm.finish()
+        .map_err(|reason| JitError::Reloc(reason.to_string()))
+}
+
+/// Imports all Tier-2 runtime helper signatures into `b` (moved from `tier2_cranelift.rs` to keep
+/// every source file strictly under `1,200` LOC).
+pub(crate) fn import_helper_sigs(
+    b: &mut cranelift_frontend::FunctionBuilder<'_>,
+    ptr_ty: cranelift_codegen::ir::Type,
+    helper_cc: cranelift_codegen::isa::CallConv,
+    std_cc: cranelift_codegen::isa::CallConv,
+) -> crate::tier2_emit::HelperSigs {
+    use cranelift_codegen::ir::{AbiParam, Signature, types};
+    use cranelift_codegen::isa::CallConv;
+
+    let void_ret = helper_cc == CallConv::PreserveAll;
+    let mut s_ml = Signature::new(helper_cc);
+    s_ml.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_ml.returns.push(AbiParam::new(types::I64));
+    }
+
+    let mut s_ms = Signature::new(helper_cc);
+    s_ms.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_ms.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_sl = Signature::new(helper_cc);
+    s_sl.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_sl.returns.push(AbiParam::new(types::I64));
+    }
+
+    let mut s_ss = Signature::new(helper_cc);
+    s_ss.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_ss.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_sp = Signature::new(helper_cc);
+    s_sp.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+    ]);
+    if !void_ret {
+        s_sp.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_zc = Signature::new(helper_cc);
+    s_zc.params
+        .extend([AbiParam::new(ptr_ty), AbiParam::new(types::I64)]);
+    if !void_ret {
+        s_zc.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_lp = Signature::new(helper_cc);
+    s_lp.params
+        .extend([AbiParam::new(ptr_ty), AbiParam::new(types::I64)]);
+    if !void_ret {
+        s_lp.returns.push(AbiParam::new(types::I64));
+    }
+
+    let mut s_sq = Signature::new(helper_cc);
+    s_sq.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+    ]);
+    if !void_ret {
+        s_sq.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_sspan = Signature::new(helper_cc);
+    s_sspan.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_sspan.returns.push(AbiParam::new(types::I32));
+    }
+
+    let mut s_ud128 = Signature::new(helper_cc);
+    s_ud128.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+    ]);
+    if !void_ret {
+        s_ud128.returns.push(AbiParam::new(types::I64));
+    }
+
+    let mut s_co = Signature::new(std_cc);
+    s_co.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+    ]);
+    s_co.returns.push(AbiParam::new(types::I32));
+
+    let mut s_cr = Signature::new(helper_cc);
+    s_cr.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_cr.returns.push(AbiParam::new(types::I64));
+    }
+
+    let mut s_cw = Signature::new(helper_cc);
+    s_cw.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    if !void_ret {
+        s_cw.returns.push(AbiParam::new(types::I32));
+    }
+
+    crate::tier2_emit::HelperSigs {
+        mem_load: b.import_signature(s_ml),
+        mem_store: b.import_signature(s_ms),
+        space_load: b.import_signature(s_sl),
+        space_store: b.import_signature(s_ss),
+        store_pair: b.import_signature(s_sp),
+        zero_cache_line: b.import_signature(s_zc),
+        load_pair: b.import_signature(s_lp),
+        store_quad: b.import_signature(s_sq),
+        store_span: b.import_signature(s_sspan),
+        udiv128: b.import_signature(s_ud128),
+        callother_inline: b.import_signature(s_co),
+        csr_read: b.import_signature(s_cr),
+        csr_write: b.import_signature(s_cw),
+    }
 }
 
 /// Copies `artifact.code` into `dst`, resolves all internal and tail-call stub `MachReloc`s via
@@ -156,18 +365,19 @@ fn emit_exit_stubs(
     rx_base: usize,
     artifact: &Tier2Artifact,
 ) -> Result<Vec<Tier2ChainExit>, JitError> {
-    use crate::abi::ctx_off;
+    use crate::abi::{ctx_off, shadow_frame_off};
     use crate::x86_asm::{Reg, X64Asm};
 
     let mut resolved = Vec::with_capacity(artifact.stub_targets.len());
-    let mut fb_asm = X64Asm::with_capacity(8);
-    fb_asm.xor_r32(Reg::Rax, Reg::Rax);
-    fb_asm.store_u(Reg::Rdi, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
-    fb_asm.ret();
-    let fb_bytes = fb_asm
+    let mut legacy_fb = X64Asm::with_capacity(8);
+    legacy_fb.xor_r32(Reg::Rax, Reg::Rax);
+    legacy_fb.store_u(Reg::Rdi, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
+    legacy_fb.ret();
+    let legacy_bytes = legacy_fb
         .finish()
         .map_err(|reason| JitError::Reloc(reason.to_string()))?;
 
+    let mut pinned_asm = X64Asm::with_capacity(40);
     for (i, &target) in artifact.stub_targets.iter().enumerate() {
         let stub_off = artifact.stubs_base + i * EXIT_STUB_BYTES;
         let fallback_off = stub_off + 8;
@@ -177,7 +387,30 @@ fn emit_exit_stubs(
             rx_base.wrapping_add(fallback_off),
         )
         .map_err(|err| JitError::Chain(err.to_string()))?;
-        dst[fallback_off..fallback_off + fb_bytes.len()].copy_from_slice(&fb_bytes);
+        if artifact.uses_pinned_abi {
+            pinned_asm.reset();
+            pinned_asm.mov_ri64(Reg::Rax, target.pc);
+            pinned_asm.store_u(Reg::Rdi, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
+            pinned_asm.store_m32_imm(Reg::Rdi, ctx_off::NEXT_CTX_W0 as i32, target.target_ctx_w0);
+            pinned_asm.load_u(
+                Reg::Rax,
+                Reg::Rdi,
+                shadow_frame_off::PINNED_EXIT_TRAMP as i32,
+                8,
+            );
+            pinned_asm.jmp_r(Reg::Rax);
+            let fb = pinned_asm
+                .finish_in_place()
+                .map_err(|reason| JitError::Reloc(reason.to_string()))?;
+            if fb.len() > EXIT_STUB_BYTES - 8 {
+                return Err(JitError::Reloc(
+                    "x86_64 pinned exit stub exceeds EXIT_STUB_BYTES".to_string(),
+                ));
+            }
+            dst[fallback_off..fallback_off + fb.len()].copy_from_slice(fb);
+        } else {
+            dst[fallback_off..fallback_off + legacy_bytes.len()].copy_from_slice(&legacy_bytes);
+        }
         resolved.push(Tier2ChainExit {
             target_pc: target.pc,
             target_ctx_w0_xor: target.ctx_w0_xor,
@@ -197,7 +430,7 @@ fn emit_exit_stubs(
 ) -> Result<Vec<Tier2ChainExit>, JitError> {
     use crate::abi::ctx_off;
 
-    let fb_bytes = encode_aarch64_exit_fallback(ctx_off::EXIT_REASON);
+    let legacy_bytes = encode_aarch64_exit_fallback(ctx_off::EXIT_REASON);
     let mut resolved = Vec::with_capacity(artifact.stub_targets.len());
     for (i, &target) in artifact.stub_targets.iter().enumerate() {
         let stub_off = artifact.stubs_base + i * EXIT_STUB_BYTES;
@@ -208,7 +441,17 @@ fn emit_exit_stubs(
             rx_base.wrapping_add(fallback_off),
         )
         .map_err(|err| JitError::Chain(err.to_string()))?;
-        dst[fallback_off..fallback_off + fb_bytes.len()].copy_from_slice(&fb_bytes);
+        if artifact.uses_pinned_abi {
+            let fb = encode_aarch64_pinned_exit_fallback(target.pc, target.target_ctx_w0)?;
+            if fb.len() > EXIT_STUB_BYTES - 4 {
+                return Err(JitError::Reloc(
+                    "aarch64 pinned exit stub exceeds EXIT_STUB_BYTES".to_string(),
+                ));
+            }
+            dst[fallback_off..fallback_off + fb.len()].copy_from_slice(&fb);
+        } else {
+            dst[fallback_off..fallback_off + legacy_bytes.len()].copy_from_slice(&legacy_bytes);
+        }
         resolved.push(Tier2ChainExit {
             target_pc: target.pc,
             target_ctx_w0_xor: target.ctx_w0_xor,

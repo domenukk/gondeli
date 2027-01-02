@@ -20,9 +20,9 @@ pub use crate::emu_api_ext::{
     gndli_emu_begin_dirty_log, gndli_emu_bp_add, gndli_emu_bp_remove, gndli_emu_get_mem_taint,
     gndli_emu_get_reg_taint, gndli_emu_linux_stdio_json, gndli_emu_load_elf, gndli_emu_restore,
     gndli_emu_restore_dirty, gndli_emu_set_code_hook, gndli_emu_set_mem_hook,
-    gndli_emu_set_sanitizers_json, gndli_emu_set_syscall_hook, gndli_emu_set_taint_mode,
-    gndli_emu_set_userop_hook, gndli_emu_snapshot, gndli_emu_snapshot_free,
-    gndli_emu_stop_dirty_log, gndli_emu_taint_mem, gndli_emu_taint_reg,
+    gndli_emu_set_safe_mode_json, gndli_emu_set_sanitizers_json, gndli_emu_set_syscall_hook,
+    gndli_emu_set_taint_mode, gndli_emu_set_userop_hook, gndli_emu_snapshot,
+    gndli_emu_snapshot_free, gndli_emu_stop_dirty_log, gndli_emu_taint_mem, gndli_emu_taint_reg,
 };
 use crate::error::{FfiError, ffi_try};
 use crate::marshal::{
@@ -640,7 +640,12 @@ struct PcLen {
 
 /// Shared execution loop driving `gndli_emu_step` and `gndli_emu_run` with unlocked hook dispatch.
 fn execute_emu_loop(handle: u64, max_insns: u64) -> Result<String, FfiError> {
-    let mut remaining = max_insns;
+    let (eff_max, timeout_ms) = with_emu(handle, |e| {
+        Ok((e.step_budget_for(max_insns), e.timeout_ms()))
+    })?;
+    let mut remaining = eff_max;
+    let deadline =
+        timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
     let mut total_retired = 0u64;
     let mut last_tier = "tier0";
     let mut hook_rc: Option<i32> = None;
@@ -667,6 +672,12 @@ fn execute_emu_loop(handle: u64, max_insns: u64) -> Result<String, FfiError> {
 
     let mut skip_code_hook_once = false;
     while remaining > 0 {
+        if let (Some(dl), Some(ms)) = (deadline, timeout_ms)
+            && std::time::Instant::now() >= dl
+        {
+            exit_str = format!("host trap: timeout exceeded ({ms} ms)");
+            break;
+        }
         let run_code_hook = !skip_code_hook_once;
         skip_code_hook_once = false;
         if run_code_hook && let Some(lease) = acquire_code(handle) {
@@ -687,6 +698,19 @@ fn execute_emu_loop(handle: u64, max_insns: u64) -> Result<String, FfiError> {
             }
         }
 
+        let rem_ms = match (deadline, timeout_ms) {
+            (Some(dl), Some(ms)) => {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    exit_str = format!("host trap: timeout exceeded ({ms} ms)");
+                    break;
+                }
+                let left = dl.saturating_duration_since(now).as_millis();
+                Some(u64::try_from(left).unwrap_or(u64::MAX).max(1))
+            }
+            _ => None,
+        };
+
         // Re-read hooks after the code callback so dynamic hook additions/removals take effect
         // immediately without invoking stale function pointers.
         let hooks_now = hook_presence(handle);
@@ -695,7 +719,7 @@ fn execute_emu_loop(handle: u64, max_insns: u64) -> Result<String, FfiError> {
         } else {
             remaining
         };
-        let chunk = with_emu(handle, |e| e.run_chunk(chunk_budget))?;
+        let chunk = with_emu(handle, |e| e.run_chunk(chunk_budget, rem_ms))?;
         last_tier = chunk.tier;
         total_retired = total_retired.saturating_add(chunk.retired);
         let consumed = if chunk.deferred_syscall.is_some() {

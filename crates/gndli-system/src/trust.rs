@@ -170,6 +170,9 @@ pub struct BusTxn {
     /// modes never alias `EL2`/`EL3`).
     #[serde(default)]
     pub guarded_level: GuardedLevel,
+    /// Optional initiating CPU program counter (`PC`) for PC-scoped firewall (PC-MPU) checks.
+    #[serde(default)]
+    pub initiator_pc: Option<u64>,
 }
 
 impl BusTxn {
@@ -193,6 +196,7 @@ impl BusTxn {
             stream_id: None,
             vmid: None,
             guarded_level: GuardedLevel::None,
+            initiator_pc: None,
         }
     }
 
@@ -220,6 +224,7 @@ impl BusTxn {
             stream_id: Some(stream_id),
             vmid: None,
             guarded_level: GuardedLevel::None,
+            initiator_pc: None,
         }
     }
 
@@ -241,6 +246,13 @@ impl BusTxn {
     #[must_use]
     pub const fn with_guarded_level(mut self, guarded_level: GuardedLevel) -> Self {
         self.guarded_level = guarded_level;
+        self
+    }
+
+    /// Attach the initiating CPU program counter (`pc`) to this transaction.
+    #[must_use]
+    pub const fn with_initiator_pc(mut self, pc: u64) -> Self {
+        self.initiator_pc = Some(pc);
         self
     }
 }
@@ -327,6 +339,16 @@ pub struct FirewallRule {
     /// even if a synthetic `BusTxn::cpu` carries an explicit `stream_id`).
     #[serde(default)]
     pub dma_only: bool,
+    /// Optional half-open `[start, end)` initiator PC range matched by this rule (`None` = wildcard).
+    #[serde(default)]
+    pub allowed_pc_range: Option<(u64, u64)>,
+    /// Required byte alignment for `txn.addr` (`0` or `1` = wildcard; else `addr % min_align == 0`).
+    #[serde(default)]
+    pub min_align: u32,
+    /// Bitmask of permitted transaction widths (`0` = wildcard; bit `n` matches `size == n + 1`,
+    /// e.g. `1 << 3` permits 4-byte word accesses only).
+    #[serde(default)]
+    pub allowed_sizes_mask: u8,
 }
 
 impl Default for FirewallRule {
@@ -346,6 +368,9 @@ impl Default for FirewallRule {
             rule_id: 0,
             locked: false,
             dma_only: false,
+            allowed_pc_range: None,
+            min_align: 0,
+            allowed_sizes_mask: 0,
         }
     }
 }
@@ -369,6 +394,29 @@ impl FirewallRule {
             ..Self::default()
         }
     }
+
+    /// Restrict this rule to transactions whose initiator PC falls in half-open `[start, end)`.
+    #[must_use]
+    pub const fn with_pc_range(mut self, start: u64, end: u64) -> Self {
+        self.allowed_pc_range = Some((start, end));
+        self
+    }
+
+    /// Restrict this rule to addresses aligned to `align` bytes (`0` or `1` = wildcard).
+    #[must_use]
+    pub const fn with_min_align(mut self, align: u32) -> Self {
+        self.min_align = align;
+        self
+    }
+
+    /// Restrict this rule to transaction byte sizes selected by `mask` (`0` = wildcard;
+    /// bit `n` corresponds to `size == n + 1`).
+    #[must_use]
+    pub const fn with_allowed_sizes_mask(mut self, mask: u8) -> Self {
+        self.allowed_sizes_mask = mask;
+        self
+    }
+
     /// Return `true` if `[addr, addr + size)` overlaps `[self.start, self.start + self.size)`.
     #[must_use]
     pub fn overlaps(&self, addr: u64, size: u32) -> bool {
@@ -676,6 +724,14 @@ impl BusFirewall {
         &self.rules
     }
 
+    /// Return `true` if any rule enforces an initiator-PC range, alignment, or size mask.
+    #[must_use]
+    pub fn has_pc_or_width_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.allowed_pc_range.is_some() || r.min_align > 1 || r.allowed_sizes_mask != 0)
+    }
+
     /// Borrow the recorded audit log in FIFO order.
     #[must_use]
     pub const fn audit_log(&self) -> &VecDeque<FirewallAuditRecord> {
@@ -868,6 +924,12 @@ impl BusFirewall {
         }
     }
 
+    /// Return whether allowed transactions are appended to the audit log.
+    #[must_use]
+    pub const fn logs_allows(&self) -> bool {
+        self.log_allows
+    }
+
     /// Evaluate `txn`, appending a deterministic audit record on denial (or on all checks
     /// when `log_allows` is enabled).
     pub fn check(&mut self, txn: &BusTxn) -> Result<(), String> {
@@ -955,6 +1017,12 @@ impl SharedFabricFirewall {
         self.lock().check_ro(txn)
     }
 
+    /// Return whether allowed transactions are appended to the audit log.
+    #[must_use]
+    pub fn logs_allows(&self) -> bool {
+        self.lock().logs_allows()
+    }
+
     /// Append a [`FirewallRule`].
     pub fn add_rule(&self, rule: FirewallRule) {
         self.lock().add_rule(rule);
@@ -997,6 +1065,12 @@ impl SharedFabricFirewall {
         self.lock().cpu_protected_ranges()
     }
 
+    /// Return `true` if any rule enforces an initiator-PC range, alignment, or size mask.
+    #[must_use]
+    pub fn has_pc_or_width_rules(&self) -> bool {
+        self.lock().has_pc_or_width_rules()
+    }
+
     /// Serialize complete firewall state.
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
         self.lock().snapshot_bytes()
@@ -1033,5 +1107,13 @@ fn matches_principal(rule: &FirewallRule, txn: &BusTxn) -> bool {
         _ => true,
     };
     let dma_ok = !rule.dma_only || matches!(txn.initiator, InitiatorId::Dma { .. });
-    state_ok && init_ok && priv_ok && vmid_ok && stream_ok && dma_ok
+    let pc_ok = match rule.allowed_pc_range {
+        Some((lo, hi)) => txn.initiator_pc.is_some_and(|pc| pc >= lo && pc < hi),
+        None => true,
+    };
+    let align_ok = rule.min_align <= 1 || txn.addr.is_multiple_of(u64::from(rule.min_align));
+    let size_ok = rule.allowed_sizes_mask == 0
+        || ((1..=8).contains(&txn.size)
+            && (rule.allowed_sizes_mask & (1u8 << (txn.size - 1))) != 0);
+    state_ok && init_ok && priv_ok && vmid_ok && stream_ok && dma_ok && pc_ok && align_ok && size_ok
 }

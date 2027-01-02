@@ -193,7 +193,9 @@ impl SoftMmu {
                                 touched_code_page = true;
                             }
                             let chunk = Arc::make_mut(chunk_arc);
-                            if let Some(old) = chunk.replace_page(l2, None, 0, 0) {
+                            if let Some(old) =
+                                chunk.replace_page(l2, None, entry.prev_and, entry.prev_or)
+                            {
                                 recycle_page(&mut self.page_pool, old);
                             }
                             chunk.present == 0

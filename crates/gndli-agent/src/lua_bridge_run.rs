@@ -22,8 +22,10 @@ use crate::session_emu::{
 };
 use crate::session_emu_attack::{SysAttackMode, finish_emu_attack};
 use crate::session_emu_obs::{CompositeCodeInjector, SharedUserSanitizer};
-use crate::session_sys::{
-    attach_board_plugins, build_board_machine, load_board_images, validate_sys_boot_request,
+use crate::session_sys::{attach_board_plugins, load_board_images, validate_sys_boot_request};
+use crate::session_sys_safe::{
+    attach_sys_host_devices, build_board_machine_with_ram, check_sys_request_sandbox,
+    resolve_sys_ram_bytes, run_machine_bounded,
 };
 
 fn drain_injector_error(slot: Option<&LuaErrorSlot>) -> Option<String> {
@@ -252,13 +254,9 @@ pub(crate) fn run_sys_boot_with_lua_inner(
     inner: &mut SessionInner,
     req: SysBootRequest,
     script: &LoadedLuaScript,
+    san_cfg: Option<gndli_system::sys_sanitizers::SysSanitizerConfig>,
 ) -> Result<LuaSysBootOutcome, AgentError> {
-    if req.use_jit {
-        inner.sandbox_mode.check_jit()?;
-    }
-    if !req.plugins.is_empty() {
-        inner.sandbox_mode.check_dynamic_plugins()?;
-    }
+    check_sys_request_sandbox(&req, inner.sandbox_mode)?;
     if SysAttackMode::parse_optional(req.attack.as_deref())?.is_some() {
         return Err(AgentError::InvalidArgument(
             "--attack cannot be combined with Lua scripts in `sys_boot`".to_string(),
@@ -268,17 +266,23 @@ pub(crate) fn run_sys_boot_with_lua_inner(
     ensure_secure_interpreter_only(script.engine(), inner.sandbox_mode)?;
     if script.hook_count() > 0 {
         return Err(AgentError::Unsupported(
-            "Lua code/range/block hooks are supported in `gndli emu --lua-script`; `gndli sys --lua-script` supports `on_read`/`on_write` peripherals, `gndli.on_userop`, `on_insn`/`on_edge`, and `on_syscall`"
+            "Lua code/range/block hooks are supported in `gndli emu --lua-script`; `gndli sys --lua-script` supports `on_read`/`on_write` peripherals, `gndli.on_userop`, `on_insn`/`on_edge`/`on_mem_read`/`on_mem_write`/`on_fault`, and `on_syscall`"
                 .to_string(),
         ));
     }
 
     let _boot_el2 = validate_sys_boot_request(&req)?;
-    let effective_jit = req.use_jit && !script.has_code_injector();
+    let ram_bytes = resolve_sys_ram_bytes(&req, inner.sandbox_mode)?;
+    let active_san = san_cfg.filter(|c| c.any_enabled());
+    let has_san_hooks = active_san
+        .is_some_and(|c| c.kasan.is_some() || c.kmsan_max_reports.is_some() || c.ktsan.is_some());
+    let wants_kmemleak = active_san.is_some_and(|c| c.kmemleak_ptr_bytes.is_some());
+    let effective_jit = req.use_jit && !script.has_code_injector() && !has_san_hooks;
     let quanta = req.quanta.clamp(1, 10_000);
     let (mut machine, default_load, is_dual) =
-        build_board_machine(inner, &req.board, effective_jit)?;
+        build_board_machine_with_ram(inner, &req.board, effective_jit, ram_bytes)?;
     let plugins_loaded = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    attach_sys_host_devices(&mut machine, &req, inner.sandbox_mode)?;
     load_board_images(&mut machine, &req, default_load, is_dual)?;
 
     let userop_handler = script.build_userop_handler()?;
@@ -324,17 +328,38 @@ pub(crate) fn run_sys_boot_with_lua_inner(
             periph_engine = Some(bp.engine);
         }
     }
+    if let Some(cfg) = active_san {
+        let _suite = machine.enable_sanitizers(cfg);
+    }
 
-    let report = machine.run_quanta(quanta)?;
+    let bounded = run_machine_bounded(
+        &mut machine,
+        quanta,
+        req.max_steps,
+        req.timeout_ms,
+        req.record_ttd,
+    )?;
+    if wants_kmemleak {
+        let _scans = machine.scan_kmemleak_all()?;
+    }
+    let sanitizers = if active_san.is_some() {
+        Some(machine.sanitizer_report()?.unwrap_or_default())
+    } else {
+        None
+    };
     let code_injector_error = drain_injector_error(injector_error_slot.as_ref());
-    let summary = finalize_sys_boot(
+    let mut summary = finalize_sys_boot(
         inner,
         req.board,
         effective_jit,
         machine,
         plugins_loaded,
-        &report,
+        &bounded.report,
     );
+    if let Some(exit_override) = bounded.exit_override {
+        summary.exit = exit_override;
+    }
+    summary.ttd_checkpoints = bounded.ttd_checkpoints;
     let mut lua = script.finish_report(
         periph_descriptor,
         periph_engine.as_ref(),
@@ -343,7 +368,11 @@ pub(crate) fn run_sys_boot_with_lua_inner(
         syscall_handler_attached,
     )?;
     lua.code_injector_error = code_injector_error;
-    Ok(LuaSysBootOutcome { summary, lua })
+    Ok(LuaSysBootOutcome {
+        summary,
+        lua,
+        sanitizers,
+    })
 }
 
 impl ProjectSession {
@@ -368,6 +397,18 @@ impl ProjectSession {
         script: &LoadedLuaScript,
     ) -> Result<LuaSysBootOutcome, AgentError> {
         let mut inner = self.lock()?;
-        run_sys_boot_with_lua_inner(&mut inner, req, script)
+        run_sys_boot_with_lua_inner(&mut inner, req, script, None)
+    }
+
+    /// Boot a full-system board preset with both a sandboxed [`LoadedLuaScript`] and kernel
+    /// sanitizers (`KASAN`/`KMSAN`/`KTSAN`/`kmemleak`) attached.
+    pub fn sys_boot_with_lua_and_sanitizers(
+        &self,
+        req: SysBootRequest,
+        script: &LoadedLuaScript,
+        san_cfg: gndli_system::sys_sanitizers::SysSanitizerConfig,
+    ) -> Result<LuaSysBootOutcome, AgentError> {
+        let mut inner = self.lock()?;
+        run_sys_boot_with_lua_inner(&mut inner, req, script, Some(san_cfg))
     }
 }

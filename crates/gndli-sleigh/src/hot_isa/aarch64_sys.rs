@@ -529,14 +529,33 @@ impl Aarch64HotTable {
             return Some(self.finish(addr, exec_only, mnem, txt, ops));
         }
 
-        // `eret`
-        if word == 0xd69f_03e0 {
+        // `eret`, `eretaa`, `eretab`
+        if matches!(word, 0xd69f_03e0 | 0xd69f_0bff | 0xd69f_0fff) {
             let uid = self.sys_uops.eret?;
-            let ops = vec![
-                self.callother(uid, Some(self.pc), &[]),
-                op_ctrl(PcodeOp::Return, self.pc),
-            ];
-            return Some(self.finish_static(addr, exec_only, "eret", "", ops));
+            let (mnem, ops) = match word {
+                0xd69f_0bff => (
+                    "eretaa",
+                    vec![
+                        self.callother(uid, Some(self.pc), &[const_vn(self.const_sp, 1, 1)]),
+                        op_ctrl(PcodeOp::Return, self.pc),
+                    ],
+                ),
+                0xd69f_0fff => (
+                    "eretab",
+                    vec![
+                        self.callother(uid, Some(self.pc), &[const_vn(self.const_sp, 2, 1)]),
+                        op_ctrl(PcodeOp::Return, self.pc),
+                    ],
+                ),
+                _ => (
+                    "eret",
+                    vec![
+                        self.callother(uid, Some(self.pc), &[]),
+                        op_ctrl(PcodeOp::Return, self.pc),
+                    ],
+                ),
+            };
+            return Some(self.finish_static(addr, exec_only, mnem, "", ops));
         }
 
         // Complete HINT family (`0xd503_201f | (imm7 << 5)`): `yield`/`wfe`/`wfi`/`sev`/`sevl`,

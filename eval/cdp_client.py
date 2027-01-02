@@ -11,11 +11,13 @@ and clean teardown.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -204,7 +206,10 @@ class ChromeSession:
             self.initial_url,
         ]
         self.proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
         assert self.proc.stderr is not None
         browser_ws_box: list[str] = []
@@ -351,22 +356,90 @@ class ChromeSession:
         res = self.call("Page.captureScreenshot", {"format": "png"})
         return base64.b64decode(str(res["data"]))
 
+    def _terminate_proc_tree(self, proc: subprocess.Popen[bytes]) -> None:
+        pgid: int | None = None
+        if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            if pgid is not None and pgid == proc.pid:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                if pgid is not None and pgid == proc.pid:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait(timeout=5.0)
+        if pgid is not None and pgid == proc.pid:
+            # Reap any lingering helper children (GPU/crashpad/network) still holding user-data-dir.
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    def _cleanup_tmp(self, tmp: tempfile.TemporaryDirectory[str]) -> None:
+        path = Path(tmp.name)
+        retry_errnos = {errno.ENOTEMPTY, errno.EBUSY, errno.EEXIST, errno.EACCES}
+        for attempt in range(25):
+            if not path.exists():
+                break
+            try:
+                shutil.rmtree(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno not in retry_errnos or attempt == 24:
+                    shutil.rmtree(path, ignore_errors=True)
+                    break
+                time.sleep(0.05 + min(0.05, attempt * 0.005))
+        try:
+            tmp.cleanup()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            shutil.rmtree(path, ignore_errors=True)
+
     def close(self) -> None:
         if self.ws is not None:
+            try:
+                self.call("Browser.close", timeout=1.0)
+            except (OSError, EOFError, TimeoutError, RuntimeError):
+                pass
             self.ws.close()
             self.ws = None
         if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5.0)
+            self._terminate_proc_tree(self.proc)
             self.proc = None
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1.0)
+            self._stderr_thread = None
         if self._tmp is not None:
-            self._tmp.cleanup()
+            tmp = self._tmp
             self._tmp = None
+            self._cleanup_tmp(tmp)
 
     def __exit__(self, *_exc: object) -> None:
         self.close()

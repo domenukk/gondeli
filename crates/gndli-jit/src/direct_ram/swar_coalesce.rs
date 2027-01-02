@@ -71,11 +71,46 @@ fn op_reads_unique(op: OptOp, off: u32, size: u8) -> bool {
                 || b.is_some_and(chk_v)
                 || c.is_some_and(chk_v)
         }
+        OptOp::VecInt {
+            kind,
+            a,
+            b,
+            c,
+            scalar,
+            ..
+        } => {
+            let chk_v = |loc: crate::pcode_opt::VecLoc| matches!(loc, crate::pcode_opt::VecLoc::Unique(uo) if !ranges_disjoint(uo, 16, off, u32::from(size)));
+            let reads_a = !matches!(
+                kind,
+                crate::pcode_opt::VecIntKind::ZeroBank { .. }
+                    | crate::pcode_opt::VecIntKind::ScalarToVecZero(_)
+            ) && !(matches!(kind, crate::pcode_opt::VecIntKind::Splat(_))
+                && scalar.is_some());
+            (reads_a && chk_v(a))
+                || b.is_some_and(chk_v)
+                || c.is_some_and(chk_v)
+                || scalar.is_some_and(chk)
+        }
+        OptOp::VecMem {
+            is_store,
+            addr,
+            lo,
+            hi,
+        } => {
+            let chk_v = |loc: crate::pcode_opt::VecLoc| matches!(loc, crate::pcode_opt::VecLoc::Unique(uo) if !ranges_disjoint(uo, 16, off, u32::from(size)));
+            chk(addr) || (is_store && (chk_v(lo) || hi.is_some_and(chk_v)))
+        }
         OptOp::SubPiece { src, .. } => chk(src),
         OptOp::LoadRam { addr, .. }
         | OptOp::LoadSpace { addr, .. }
         | OptOp::LoadRamPair { addr, .. }
-        | OptOp::ZeroCacheLine { addr } => chk(addr),
+        | OptOp::ZeroCacheLine { addr }
+        | OptOp::AvxGather {
+            base_addr: addr, ..
+        } => chk(addr),
+        OptOp::CsrAccess { val, .. } | OptOp::FastSysreg { val, .. } => val.is_some_and(chk),
+        OptOp::RvvOp { scalar, .. } => scalar.is_some_and(chk),
+        OptOp::CallOtherInline { .. } => false,
         OptOp::StoreRam { addr, val } | OptOp::StoreSpace { addr, val, .. } => {
             chk(addr) || chk(val)
         }
@@ -804,6 +839,198 @@ fn match_even_byte_narrow(
         });
     }
     None
+}
+
+#[cfg(all(
+    feature = "cit-runtime",
+    not(target_family = "wasm"),
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")
+))]
+pub(crate) fn opt_dest_overlaps(
+    a: crate::pcode_opt::OptDest,
+    b: crate::pcode_opt::OptDest,
+) -> bool {
+    use crate::pcode_opt::OptDest;
+    match (a, b) {
+        (
+            OptDest::Reg {
+                offset: ao,
+                size: asz,
+            },
+            OptDest::Reg {
+                offset: bo,
+                size: bsz,
+            },
+        )
+        | (
+            OptDest::Unique {
+                offset: ao,
+                size: asz,
+            },
+            OptDest::Unique {
+                offset: bo,
+                size: bsz,
+            },
+        ) => ao < bo.saturating_add(u32::from(bsz)) && bo < ao.saturating_add(u32::from(asz)),
+        _ => false,
+    }
+}
+
+#[cfg(all(
+    feature = "cit-runtime",
+    not(target_family = "wasm"),
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")
+))]
+pub(crate) fn opt_op_overlaps_dest(
+    op: crate::pcode_opt::OptOperand,
+    d: crate::pcode_opt::OptDest,
+) -> bool {
+    use crate::pcode_opt::{OptDest, OptOperand};
+    match (op, d) {
+        (
+            OptOperand::Reg {
+                offset: ao,
+                size: asz,
+            },
+            OptDest::Reg {
+                offset: bo,
+                size: bsz,
+            },
+        )
+        | (
+            OptOperand::Unique {
+                offset: ao,
+                size: asz,
+            },
+            OptDest::Unique {
+                offset: bo,
+                size: bsz,
+            },
+        ) => ao < bo.saturating_add(u32::from(bsz)) && bo < ao.saturating_add(u32::from(asz)),
+        _ => false,
+    }
+}
+
+#[cfg(all(
+    feature = "cit-runtime",
+    not(target_family = "wasm"),
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")
+))]
+pub(crate) fn op_touches_dest(
+    op: crate::pcode_opt::OptOp,
+    d: crate::pcode_opt::OptDest,
+) -> (bool, bool) {
+    use crate::pcode_opt::OptOp;
+    let rd = |x| opt_op_overlaps_dest(x, d);
+    let wr = |x| opt_dest_overlaps(x, d);
+    match op {
+        OptOp::Alu { dst, lhs, rhs, .. } => (rd(lhs) || rhs.is_some_and(rd), wr(dst)),
+        OptOp::SubPiece { dst, src, .. } => (rd(src), wr(dst)),
+        OptOp::LoadRam { dst, addr } | OptOp::LoadSpace { dst, addr, .. } => (rd(addr), wr(dst)),
+        OptOp::LoadRamPair {
+            addr,
+            dst_lo,
+            dst_hi,
+        } => (rd(addr), wr(dst_lo) || wr(dst_hi)),
+        OptOp::StoreRam { addr, val } | OptOp::StoreSpace { addr, val, .. } => {
+            (rd(addr) || rd(val), false)
+        }
+        OptOp::StoreRamPair { addr, lo, hi } => (rd(addr) || rd(lo) || rd(hi), false),
+        OptOp::StoreRamQuad { addr, words } => (rd(addr) || words.iter().copied().any(rd), false),
+        OptOp::DivRem { dst, lhs, rhs, .. } | OptOp::UMulHi { dst, lhs, rhs } => {
+            (rd(lhs) || rd(rhs), wr(dst))
+        }
+        OptOp::BranchInd { target } => (rd(target), false),
+        OptOp::ArmBranchInd { target, tmode, .. } => (rd(target) || rd(tmode), false),
+        _ => (true, true),
+    }
+}
+
+#[cfg(all(
+    feature = "cit-runtime",
+    not(target_family = "wasm"),
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift")
+))]
+pub(crate) fn update_expr4(
+    exprs: &mut Vec<(
+        crate::pcode_opt::OptOperand,
+        (crate::pcode_opt::OptOperand, i64),
+    )>,
+    op: crate::pcode_opt::OptOp,
+) {
+    use crate::pcode_opt::{OptOp, OptOperand};
+    use gndli_sleigh::PcodeOp;
+    let lookup = |es: &[(OptOperand, (OptOperand, i64))], x: OptOperand| {
+        es.iter()
+            .rev()
+            .find(|&&(k, _)| k == x)
+            .map_or((x, 0), |&(_, e)| e)
+    };
+    match op {
+        OptOp::Alu {
+            op: opcode,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            let computed = if dst.size() == 4 {
+                match (opcode, lhs, rhs) {
+                    (PcodeOp::Copy, src, None) if src.size() == 4 => Some(lookup(exprs, src)),
+                    (PcodeOp::IntAdd, src, Some(OptOperand::Const { value, size: 4 }))
+                    | (PcodeOp::IntAdd, OptOperand::Const { value, size: 4 }, Some(src))
+                        if src.size() == 4 =>
+                    {
+                        let (b, o) = lookup(exprs, src);
+                        o.checked_add(i64::from(value as u32 as i32))
+                            .map(|no| (b, no))
+                    }
+                    (PcodeOp::IntSub, src, Some(OptOperand::Const { value, size: 4 }))
+                        if src.size() == 4 =>
+                    {
+                        let (b, o) = lookup(exprs, src);
+                        o.checked_sub(i64::from(value as u32 as i32))
+                            .map(|no| (b, no))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            exprs.retain(|&(k, (b, _))| {
+                !opt_op_overlaps_dest(k, dst) && !opt_op_overlaps_dest(b, dst)
+            });
+            if let Some(e) = computed
+                && !opt_op_overlaps_dest(e.0, dst)
+            {
+                exprs.push((dst.as_operand(), e));
+            }
+        }
+        OptOp::SubPiece { dst, .. }
+        | OptOp::LoadRam { dst, .. }
+        | OptOp::LoadSpace { dst, .. }
+        | OptOp::DivRem { dst, .. }
+        | OptOp::UMulHi { dst, .. } => {
+            exprs.retain(|&(k, (b, _))| {
+                !opt_op_overlaps_dest(k, dst) && !opt_op_overlaps_dest(b, dst)
+            });
+        }
+        OptOp::LoadRamPair { dst_lo, dst_hi, .. } => {
+            for d in [dst_lo, dst_hi] {
+                exprs.retain(|&(k, (b, _))| {
+                    !opt_op_overlaps_dest(k, d) && !opt_op_overlaps_dest(b, d)
+                });
+            }
+        }
+        OptOp::StoreRam { .. }
+        | OptOp::StoreRamPair { .. }
+        | OptOp::StoreRamQuad { .. }
+        | OptOp::StoreRamSpan { .. }
+        | OptOp::StoreSpace { .. }
+        | OptOp::ZeroCacheLine { .. }
+        | OptOp::BranchInd { .. }
+        | OptOp::ArmBranchInd { .. } => {}
+        _ => exprs.clear(),
+    }
 }
 
 #[cfg(test)]

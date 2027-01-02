@@ -1,6 +1,8 @@
 //! Cache invalidation, TLB-flush revalidation, breakpoint control, Wasm compilation entry points,
 //! and Tier-0 / SMC helpers split from `engine.rs` to keep every module strictly under `1,200` LOC.
 
+use std::path::Path;
+
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use gndli_core::new_fast_map;
 use gndli_core::{AddrRange, Address, MmuMode, ShadowTagMode};
@@ -13,6 +15,9 @@ use gndli_sleigh::IsaInfo;
 #[cfg(feature = "cit-runtime")]
 use cit::BuiltWasmJitModule;
 
+use crate::block_cache::{
+    BlockCacheStats, PersistentBlockCache, PersistentBlockCacheConfig, SharedBlockCache,
+};
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 use crate::code_paging::VerifyCtx;
 use crate::engine::JitEngine;
@@ -76,7 +81,12 @@ impl JitEngine {
     /// Updates the active intercept bitmask without flushing the compiled code cache.
     #[inline]
     pub fn set_intercept_mask(&mut self, mask: u16) {
-        self.intercept_mask = mask;
+        let fast_bit = if self.fast_sysregs_enabled {
+            crate::abi::ENABLE_FAST_SYSREGS
+        } else {
+            0
+        };
+        self.intercept_mask = (mask & !crate::abi::ENABLE_FAST_SYSREGS) | fast_bit;
     }
 
     /// Returns the active `CALLOTHER` handler epoch tagged into [`crate::CompactBlockKey`].
@@ -135,6 +145,65 @@ impl JitEngine {
         self.shadow_nonzero_mask = u64::from(active);
     }
 
+    /// Returns the inline [`crate::FastSysregState`] snapshot when fast sysreg mirroring is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn fast_sysregs(&self) -> Option<&crate::FastSysregState> {
+        if self.fast_sysregs_enabled {
+            Some(&self.fast_sysregs)
+        } else {
+            None
+        }
+    }
+
+    /// Returns a mutable reference to the inline [`crate::FastSysregState`] mirror and enables it.
+    #[inline]
+    pub fn fast_sysregs_mut(&mut self) -> &mut crate::FastSysregState {
+        self.fast_sysregs_enabled = true;
+        self.intercept_mask |= crate::abi::ENABLE_FAST_SYSREGS;
+        &mut self.fast_sysregs
+    }
+
+    /// Enables (with `Some(state)`) or disables (`None`) inline [`crate::FastSysregState`]
+    /// mirroring for subsequent JIT invocations.
+    #[inline]
+    pub fn set_fast_sysregs(&mut self, state: Option<crate::FastSysregState>) {
+        match state {
+            Some(s) => {
+                self.fast_sysregs = s;
+                self.fast_sysregs_enabled = true;
+                self.intercept_mask |= crate::abi::ENABLE_FAST_SYSREGS;
+            }
+            None => {
+                self.fast_sysregs.enable_mask = 0;
+                self.fast_sysregs_enabled = false;
+                self.intercept_mask &= !crate::abi::ENABLE_FAST_SYSREGS;
+            }
+        }
+    }
+
+    /// Invalidates inline data-TLB entries (both 4 KiB and hugepage banks) overlapping
+    /// `[start, start + len)` without discarding compiled code blocks.
+    ///
+    /// Callers must only use this for pure data-page shootdowns (or pair it with
+    /// [`Self::invalidate_range`] / [`Self::flush_data_tlbs`] when executable mappings changed).
+    #[inline]
+    pub fn invalidate_data_tlb_range(&mut self, start: u64, len: u64) {
+        #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+        {
+            self.tlb.invalidate_range(start, len);
+        }
+        #[cfg(all(feature = "cit-runtime", target_family = "wasm"))]
+        {
+            let _ignored = (start, len);
+            self.wasm_exec.invalidate_all_tlb();
+        }
+        #[cfg(not(feature = "cit-runtime"))]
+        {
+            let _ignored = (start, len);
+        }
+    }
+
     /// Returns a shared reference to the native [`JitCodeCache`] when initialized.
     #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
     #[inline]
@@ -157,6 +226,56 @@ impl JitEngine {
     #[must_use]
     pub fn check_no_rwx(&self) -> Vec<String> {
         crate::check_no_rwx()
+    }
+
+    /// Enables persistent cross-run [`crate::OptBlock`] caching under `dir` with default bounds.
+    ///
+    /// On `wasm32`, this is a clean no-op.
+    ///
+    /// # Errors
+    /// Returns [`JitError::Config`] if `dir` is a symlink or cannot be created.
+    pub fn set_block_cache_dir(&mut self, dir: impl AsRef<Path>) -> Result<(), JitError> {
+        self.set_block_cache_config(dir, PersistentBlockCacheConfig::default())
+    }
+
+    /// Enables persistent cross-run [`crate::OptBlock`] caching under `dir` with explicit bounds.
+    ///
+    /// # Errors
+    /// Returns [`JitError::Config`] if `dir` is a symlink or cannot be created.
+    pub fn set_block_cache_config(
+        &mut self,
+        dir: impl AsRef<Path>,
+        config: PersistentBlockCacheConfig,
+    ) -> Result<(), JitError> {
+        self.block_cache = PersistentBlockCache::open(dir.as_ref(), config)?;
+        Ok(())
+    }
+
+    /// Disables persistent block IR caching (flushing any dirty shards before dropping).
+    pub fn disable_block_cache(&mut self) {
+        self.block_cache = PersistentBlockCache::disabled();
+        self.shared_block_cache = None;
+    }
+
+    /// Attach or detach a shared [`SharedBlockCache`] so homogeneous SMP [`JitEngine`] instances
+    /// share lifted [`crate::OptBlock`] IR without duplicating SLEIGH decoding or P-Code lowering.
+    pub fn set_shared_block_cache(&mut self, cache: Option<SharedBlockCache>) {
+        self.shared_block_cache = cache;
+    }
+
+    /// Atomically flushes any newly cached [`crate::OptBlock`] shards to disk.
+    ///
+    /// # Errors
+    /// Returns [`JitError::Config`] if writing or renaming a shard file fails.
+    pub fn flush_block_cache(&mut self) -> Result<usize, JitError> {
+        self.block_cache.flush()
+    }
+
+    /// Returns persistent block IR cache hit/miss/eviction/recovery statistics.
+    #[inline]
+    #[must_use]
+    pub const fn block_cache_stats(&self) -> BlockCacheStats {
+        self.block_cache.stats()
     }
 
     /// Enable or disable per-PC Tier-0 fallback profiling (`0` overhead on compiled hot paths).
@@ -203,9 +322,9 @@ impl JitEngine {
                 return String::from("decode_failed");
             };
             let isa = emu.isa_info().clone();
+            let inline_co = (self.intercept_mask() & crate::abi::INTERCEPT_CALLOTHER) == 0;
             let policy = crate::pcode_opt::LowerPolicy {
-                inline_safe_callothers: (self.intercept_mask() & crate::abi::INTERCEPT_CALLOTHER)
-                    == 0,
+                inline_safe_callothers: inline_co,
                 single_vcpu: self.config().single_vcpu,
                 allow_wide_store: true,
                 allow_tier2_ext: true,
@@ -213,6 +332,13 @@ impl JitEngine {
                 allow_fp_ext: self.last_fp_fast,
                 allow_fma: self.last_fp_fast,
                 strict_fp: self.last_fp_strict,
+                allow_callother_inline: inline_co,
+                allow_csr_inline: true,
+                allow_rvv_inline: inline_co,
+                allow_avx_gather: true,
+                elide_a64_fp_check: (self.intercept_mask() & crate::abi::INTERCEPT_A64_FP_CHECK)
+                    == 0,
+                allow_fast_sysregs: inline_co && self.fast_sysregs_enabled,
             };
             let span = u64::from(dec.len);
             let opt = crate::pcode_opt::optimize_decoded_with_policy(
@@ -223,59 +349,85 @@ impl JitEngine {
                 crate::pcode_opt::OptOptions::default(),
                 policy,
             );
-            let status = match opt {
-                None => String::from("opt=None"),
-                Some(ref blk) => match blk.insts.first() {
-                    Some(i) => match &i.kind {
-                        crate::pcode_opt::OptInstKind::Bailout { reason } => {
-                            let ops_desc: Vec<String> = dec
-                                .ops
-                                .iter()
-                                .filter(|o| {
-                                    matches!(
-                                        o.op,
-                                        gndli_sleigh::PcodeOp::CallOther
-                                            | gndli_sleigh::PcodeOp::BranchInd
-                                            | gndli_sleigh::PcodeOp::CallInd
-                                            | gndli_sleigh::PcodeOp::Return
-                                            | gndli_sleigh::PcodeOp::CBranch
-                                    )
-                                })
-                                .map(|o| {
-                                    if o.op == gndli_sleigh::PcodeOp::CallOther {
-                                        let name = o
-                                            .user_op
-                                            .or_else(|| {
-                                                o.inputs.first().map(|v| {
-                                                    gndli_sleigh::UserOpId(v.offset as u32)
+            let status =
+                match opt {
+                    None => String::from("opt=None"),
+                    Some(ref blk) => match blk.insts.first() {
+                        Some(i) => match &i.kind {
+                            crate::pcode_opt::OptInstKind::Bailout { reason } => {
+                                let ops_desc: Vec<String> = dec
+                                    .ops
+                                    .iter()
+                                    .filter(|o| {
+                                        matches!(
+                                            o.op,
+                                            gndli_sleigh::PcodeOp::CallOther
+                                                | gndli_sleigh::PcodeOp::BranchInd
+                                                | gndli_sleigh::PcodeOp::CallInd
+                                                | gndli_sleigh::PcodeOp::Return
+                                                | gndli_sleigh::PcodeOp::CBranch
+                                        )
+                                    })
+                                    .map(|o| {
+                                        if o.op == gndli_sleigh::PcodeOp::CallOther {
+                                            let name = o
+                                                .user_op
+                                                .or_else(|| {
+                                                    o.inputs.first().map(|v| {
+                                                        gndli_sleigh::UserOpId(v.offset as u32)
+                                                    })
                                                 })
-                                            })
-                                            .and_then(|u| isa.user_op_name(u))
-                                            .unwrap_or("?");
-                                        let arg1 = o
-                                            .inputs
-                                            .get(1)
-                                            .map(|v| format!("{:#x}", v.offset))
-                                            .unwrap_or_default();
-                                        format!("CallOther({name},{arg1})")
+                                                .and_then(|u| isa.user_op_name(u))
+                                                .unwrap_or("?");
+                                            let arg1 = o
+                                                .inputs
+                                                .get(1)
+                                                .map(|v| format!("{:#x}", v.offset))
+                                                .unwrap_or_default();
+                                            format!("CallOther({name},{arg1})")
+                                        } else {
+                                            format!("{:?}", o.op)
+                                        }
+                                    })
+                                    .collect();
+                                format!("BAIL({reason}) ops=[{}]", ops_desc.join(","))
+                            }
+                            crate::pcode_opt::OptInstKind::Ops { ops, .. } => {
+                                let tag =
+                                    if ops.iter().any(|o| {
+                                        matches!(o, crate::pcode_opt::OptOp::AvxGather { .. })
+                                    }) {
+                                        ", avx_gather"
+                                    } else if ops
+                                        .iter()
+                                        .any(|o| matches!(o, crate::pcode_opt::OptOp::RvvOp { .. }))
+                                    {
+                                        ", rvv_op"
+                                    } else if ops.iter().any(|o| {
+                                        matches!(o, crate::pcode_opt::OptOp::CsrAccess { .. })
+                                    }) {
+                                        ", csr"
+                                    } else if ops.iter().any(|o| {
+                                        matches!(o, crate::pcode_opt::OptOp::FastSysreg { .. })
+                                    }) {
+                                        ", fast_sysreg"
+                                    } else if ops.iter().any(|o| {
+                                        matches!(o, crate::pcode_opt::OptOp::CallOtherInline { .. })
+                                    }) {
+                                        ", callother_inline"
                                     } else {
-                                        format!("{:?}", o.op)
-                                    }
-                                })
-                                .collect();
-                            format!("BAIL({reason}) ops=[{}]", ops_desc.join(","))
-                        }
-                        crate::pcode_opt::OptInstKind::Ops { ops, .. } => {
-                            format!(
-                                "OK({} ops, next_ctx={:#x})",
-                                ops.len(),
-                                dec.next_context.words[0]
-                            )
-                        }
+                                        ""
+                                    };
+                                format!(
+                                    "OK({} ops{tag}, next_ctx={:#x})",
+                                    ops.len(),
+                                    dec.next_context.words[0]
+                                )
+                            }
+                        },
+                        None => String::from("empty"),
                     },
-                    None => String::from("empty"),
-                },
-            };
+                };
             format!("{} len={} -> {status}", dec.mnemonic, dec.len)
         }
         #[cfg(not(all(feature = "cit-runtime", not(target_family = "wasm"))))]
@@ -310,9 +462,14 @@ impl JitEngine {
                     self.l1.clear();
                     self.ibtc.clear();
                     self.t1_ibtc.clear();
+                    self.ras.clear_all();
                     self.any_float_compiled = false;
+                    self.any_rvv_compiled = false;
                 } else {
                     self.code_pages.prune_range(start, len, cache);
+                    if removed > 0 {
+                        self.ras.clear_ring();
+                    }
                 }
                 Ok(removed)
             } else {
@@ -369,6 +526,7 @@ impl JitEngine {
             let mut vctx = VerifyCtx {
                 cache,
                 unsupported: &mut self.unsupported_keys,
+                ras: &mut self.ras,
                 stats: &mut self.stats,
             };
             self.code_pages.revalidate_after_tlb_flush(emu, &mut vctx)
@@ -398,7 +556,9 @@ impl JitEngine {
             self.l1.clear();
             self.ibtc.clear();
             self.t1_ibtc.clear();
+            self.ras.clear_all();
             self.any_float_compiled = false;
+            self.any_rvv_compiled = false;
             self.invalidate_all_tlb();
             self.code_pages.clear();
             self.shadow_tlb.clear();
@@ -430,6 +590,9 @@ impl JitEngine {
         {
             self.ibtc.clear();
             self.t1_ibtc.clear();
+            // Interior-PC breakpoints retire every covering block (not just `addr`), so let the
+            // next `sync_domain` run a full `sites` refresh against the cache.
+            self.ras.on_breakpoint_change(addr.offset);
             if let Some(cache) = &mut self.cache {
                 cache.enable_breakpoint(addr.offset, &mut self.stats)
             } else {
@@ -525,7 +688,9 @@ impl JitEngine {
         self.l1.clear();
         self.ibtc.clear();
         self.t1_ibtc.clear();
+        self.ras.clear_all();
         self.any_float_compiled = false;
+        self.any_rvv_compiled = false;
         self.invalidate_all_tlb();
         self.code_pages.clear();
         self.shadow_tlb.clear();
@@ -562,8 +727,10 @@ impl JitEngine {
                 self.l1.clear();
                 self.ibtc.clear();
                 self.t1_ibtc.clear();
+                self.ras.clear_all();
                 self.code_pages.clear_after_cache_flush();
                 self.any_float_compiled = false;
+                self.any_rvv_compiled = false;
                 if let Some(cache) = &mut self.cache {
                     let _removed = cache.flush_all(&mut self.stats)?;
                 }
@@ -763,9 +930,12 @@ impl JitEngine {
                             self.l1.clear();
                             self.ibtc.clear();
                             self.t1_ibtc.clear();
+                            self.ras.clear_all();
                             self.any_float_compiled = false;
+                            self.any_rvv_compiled = false;
                             break;
                         }
+                        self.ras.on_pages_invalidated();
                         for &pfn in pfns.iter() {
                             if !use_subpage || !cache.has_page_in_mode(mode_raw, pfn) {
                                 self.code_pages.remove_page_in_mode(mode_raw, pfn);
@@ -823,6 +993,7 @@ impl JitEngine {
                 return Ok(0);
             };
             let flushes_before = self.stats.flushes;
+            let before_epoch = cache.inv_epoch();
             let (removed_pcs, uncovered) =
                 cache.invalidate_range_collecting(start, len, &mut self.stats)?;
             if self.stats.flushes != flushes_before {
@@ -831,9 +1002,16 @@ impl JitEngine {
                 self.l1.clear();
                 self.ibtc.clear();
                 self.t1_ibtc.clear();
+                self.ras.clear_all();
                 self.any_float_compiled = false;
+                self.any_rvv_compiled = false;
             } else {
                 self.code_pages.prune_range(start, len, cache);
+                if !removed_pcs.is_empty() {
+                    self.ras.on_pcs_invalidated(&removed_pcs);
+                }
+                self.ras
+                    .advance_sites_epoch(before_epoch, cache.inv_epoch());
             }
             if !removed_pcs.is_empty() {
                 record_smc_eviction(emu, &mut self.smc_pc_churn, &removed_pcs, &uncovered)?;
@@ -845,5 +1023,42 @@ impl JitEngine {
             let _ignored = (emu, start, len);
             Ok(0)
         }
+    }
+
+    /// Enables or disables the cross-block pinned-GPR `CallConv::Tail` ABI (5 hot guest GPRs
+    /// carried in host argument registers across chained Tier-1/Tier-2 blocks).
+    ///
+    /// Off by default: interleaved same-load A/B runs of `eval/bench_realistic.py` measured a net
+    /// ~2.6% total-time cost (compile overhead and live ranges outweigh the saved loads, except
+    /// on a few register-bound loops such as `lz_codec`). Flushes the code cache when changed so
+    /// no block compiled under the other ABI stays reachable.
+    ///
+    /// # Errors
+    /// Propagates [`JitError::Chain`] if the code-cache flush fails.
+    // PUBLIC-SDK: Embedders and tests opt into the pinned-GPR ABI per engine.
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub fn set_pinned_gpr_abi(&mut self, enabled: bool) -> Result<(), JitError> {
+        if self.pinned_gpr_abi_enabled == enabled {
+            return Ok(());
+        }
+        self.pinned_gpr_abi_enabled = enabled;
+        self.cached_pinned_abi = None;
+        self.flush().map(|_removed| ())
+    }
+
+    #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+    pub(crate) fn current_pinned_abi(&mut self, emu: &Emulator) -> crate::pinned_abi::PinnedGprAbi {
+        if !self.pinned_gpr_abi_enabled {
+            return crate::pinned_abi::PinnedGprAbi::NONE;
+        }
+        let digest = emu.spec_digest();
+        if let Some((cached_digest, abi)) = self.cached_pinned_abi
+            && cached_digest == digest
+        {
+            return abi;
+        }
+        let abi = crate::pinned_abi::PinnedGprAbi::for_isa(emu.isa_info());
+        self.cached_pinned_abi = Some((digest, abi));
+        abi
     }
 }

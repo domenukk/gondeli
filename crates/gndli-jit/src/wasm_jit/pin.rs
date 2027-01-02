@@ -15,6 +15,8 @@ use crate::pcode_opt::{
     BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInstKind, OptOp, OptOperand,
 };
 
+use super::float::is_float_ext_supported;
+
 /// Returns `true` when `kind` can be lowered directly without an instruction-boundary bailout.
 pub(super) fn is_inst_supported(kind: &OptInstKind) -> bool {
     let OptInstKind::Ops {
@@ -34,8 +36,18 @@ pub(super) fn is_inst_supported(kind: &OptInstKind) -> bool {
                     | OptOp::UMulHi { .. }
                     | OptOp::UDiv128 { .. }
                     | OptOp::SDiv128 { .. }
-                    | OptOp::FloatExt { .. }
                     | OptOp::VecFloat { .. }
+                    | OptOp::CallOtherInline { .. }
+                    | OptOp::CsrAccess { .. }
+                    | OptOp::FastSysreg { .. }
+                    | OptOp::RvvOp { .. }
+                    | OptOp::AvxGather { .. }
+                    | OptOp::VecInt { .. }
+                    | OptOp::VecMem { .. }
+            ) || matches!(
+                op,
+                OptOp::FloatExt { kind, b, .. }
+                    if !(is_float_ext_supported(*kind) && b.is_some())
             )
         })
 }
@@ -466,7 +478,14 @@ fn visit_op_slots(op: OptOp, want_unique: bool, f: &mut impl FnMut(u32, u8, bool
             reads[2] = c;
             dsts[0] = Some(dst);
         }
-        OptOp::VecFloat { .. } => {}
+        OptOp::VecFloat { .. }
+        | OptOp::CallOtherInline { .. }
+        | OptOp::CsrAccess { .. }
+        | OptOp::FastSysreg { .. }
+        | OptOp::RvvOp { .. }
+        | OptOp::AvxGather { .. }
+        | OptOp::VecInt { .. }
+        | OptOp::VecMem { .. } => {}
         OptOp::SubPiece { dst, src, .. } => {
             reads[0] = Some(src);
             dsts[0] = Some(dst);
@@ -536,6 +555,121 @@ fn visit_op_slots(op: OptOp, want_unique: bool, f: &mut impl FnMut(u32, u8, bool
             _ => {}
         }
     }
+}
+
+/// Finds a small straight-line latch block `L != header_idx` that unconditionally returns to
+/// `blocks[header_idx]` and is targeted by a branch from `blocks[header_idx]`, enabling direct
+/// inner-loop latching without outer `br_table` dispatch (e.g. 2-block loops like `fib`).
+pub(super) fn find_latch_block(
+    blocks: &[&OptBlock],
+    pc_to_idx: &BTreeMap<u64, usize>,
+    header_idx: usize,
+) -> Option<usize> {
+    const MAX_LATCH_INSNS: usize = 4;
+    let header = blocks[header_idx];
+    let header_pc = header.entry_pc;
+    let header_w0 = header.entry_ctx.words[0];
+    let mut candidate: Option<usize> = None;
+    let mut edge_count = 0usize;
+    for inst in &header.insts {
+        let OptInstKind::Ops { ops, .. } = &inst.kind else {
+            break;
+        };
+        if !is_inst_supported(&inst.kind) {
+            break;
+        }
+        for &op in ops {
+            let target_pc = match op {
+                OptOp::Branch {
+                    target: BranchTarget::ExternalPc(pc),
+                }
+                | OptOp::CBranch {
+                    target: BranchTarget::ExternalPc(pc),
+                    ..
+                } => pc,
+                _ => continue,
+            };
+            let Some(&dest_idx) = pc_to_idx.get(&target_pc) else {
+                continue;
+            };
+            if dest_idx == header_idx || blocks[dest_idx].entry_ctx.words[0] != inst.next_ctx_w0 {
+                continue;
+            }
+            if !is_pure_latch_to(blocks[dest_idx], header_pc, header_w0, MAX_LATCH_INSNS) {
+                continue;
+            }
+            match candidate {
+                None => {
+                    candidate = Some(dest_idx);
+                    edge_count = 1;
+                }
+                Some(prev) if prev == dest_idx => {
+                    edge_count += 1;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let idx = candidate?;
+    if edge_count > 1 && blocks[idx].insts.len() > 2 {
+        return None;
+    }
+    Some(idx)
+}
+
+fn is_pure_latch_to(blk: &OptBlock, header_pc: u64, header_w0: u32, max_insns: usize) -> bool {
+    if blk.insts.is_empty() || blk.insts.len() > max_insns {
+        return false;
+    }
+    let mut explicit_target: Option<(u64, u32)> = None;
+    for (i, inst) in blk.insts.iter().enumerate() {
+        let OptInstKind::Ops { ops, .. } = &inst.kind else {
+            return false;
+        };
+        if !is_inst_supported(&inst.kind) {
+            return false;
+        }
+        let is_last = i + 1 == blk.insts.len();
+        for &op in ops {
+            match op {
+                OptOp::Branch {
+                    target: BranchTarget::ExternalPc(pc),
+                } => {
+                    if !is_last || pc != header_pc || inst.next_ctx_w0 != header_w0 {
+                        return false;
+                    }
+                    explicit_target = Some((pc, inst.next_ctx_w0));
+                }
+                OptOp::CBranch {
+                    target: BranchTarget::ExternalPc(_),
+                    ..
+                }
+                | OptOp::BranchInd { .. }
+                | OptOp::ArmBranchInd { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    match explicit_target {
+        Some((pc, w0)) => pc == header_pc && w0 == header_w0,
+        None => blk.fallthrough_pc == header_pc && blk.fallthrough_ctx_w0 == header_w0,
+    }
+}
+
+/// Returns `true` when no op in `ops[start_idx..]` touches any `Unique` overlapping `(offset, size)`.
+pub(super) fn is_unique_dead_after(ops: &[OptOp], start_idx: usize, offset: u32, size: u8) -> bool {
+    let mut touched = false;
+    for &op in &ops[start_idx..] {
+        visit_uniques(op, &mut |o, s, _| {
+            if overlaps(o, s, offset, size) {
+                touched = true;
+            }
+        });
+        if touched {
+            return false;
+        }
+    }
+    true
 }
 
 fn visit_regs(op: OptOp, f: &mut impl FnMut(u32, u8, bool)) {

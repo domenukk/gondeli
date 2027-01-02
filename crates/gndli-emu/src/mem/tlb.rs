@@ -40,6 +40,7 @@ pub(super) struct ReadTlbEntry {
     pub(super) valid: bool,
     pub(super) uniform_and: u8,
     pub(super) uniform_or: u8,
+    pub(super) page_shift: u8,
     pub(super) page: Option<Arc<PageData>>,
 }
 
@@ -54,6 +55,36 @@ pub(super) struct WriteTlbEntry {
     pub(super) valid: bool,
     pub(super) uniform_and: u8,
     pub(super) uniform_or: u8,
+    pub(super) page_shift: u8,
+}
+
+/// Cached `VA -> PA` translation for a paged [`super::SharedRamRegion`] page returned by
+/// [`SoftMmu::lookup_shared_va_tlb`] without triggering a page-table walk or touching locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedVaTlbHit {
+    /// Translated physical `4 KiB` page frame number (`paddr >> 12`).
+    pub phys_pfn: u64,
+    /// Whether `VaAccess::Read` translation succeeded for this mapping.
+    pub readable: bool,
+    /// Whether `VaAccess::Write` translation succeeded for this mapping.
+    pub writable: bool,
+}
+
+/// Pointer-free direct-mapped `VA -> PA` cache entry for paged [`super::SharedRamRegion`] pages.
+///
+/// Stores only guest architectural translation coordinates (never raw pointers or `Arc<PageData>`),
+/// preserving [`super::SharedRamRegion`] multi-thread safety while letting both `SoftMmu` and
+/// cooperative JIT direct-TLB fills skip repeated page-table walks.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SharedVaTlbEntry {
+    pub(super) space: AddressSpaceId,
+    pub(super) pfn: u64,
+    pub(super) phys_pfn: u64,
+    pub(super) mmu_mode: MmuMode,
+    pub(super) readable: bool,
+    pub(super) writable: bool,
+    pub(super) executable: bool,
+    pub(super) valid: bool,
 }
 
 /// Auxiliary valid-bit masks, instruction-fetch (`exec`) TLB, and per-physical-page refcounts
@@ -61,9 +92,11 @@ pub(super) struct WriteTlbEntry {
 #[derive(Clone, Debug)]
 pub(super) struct TlbMeta {
     pub(super) exec_tlb: Box<[ReadTlbEntry]>,
+    pub(super) shared_va_tlb: Box<[SharedVaTlbEntry]>,
     pub(super) read_valid: Box<[u64]>,
     pub(super) write_valid: Box<[u64]>,
     pub(super) exec_valid: Box<[u64]>,
+    pub(super) shared_va_valid: Box<[u64]>,
     /// Count of valid `read_tlb` + `exec_tlb` slots currently referencing `(space, phys_pfn)`.
     pub(super) read_phys_counts: FastMap<(AddressSpaceId, u64), u32>,
 }
@@ -73,9 +106,11 @@ impl TlbMeta {
         let words = tlb_entries.div_ceil(64);
         Self {
             exec_tlb: vec![ReadTlbEntry::default(); tlb_entries].into_boxed_slice(),
+            shared_va_tlb: vec![SharedVaTlbEntry::default(); tlb_entries].into_boxed_slice(),
             read_valid: vec![0u64; words].into_boxed_slice(),
             write_valid: vec![0u64; words].into_boxed_slice(),
             exec_valid: vec![0u64; words].into_boxed_slice(),
+            shared_va_valid: vec![0u64; words].into_boxed_slice(),
             read_phys_counts: new_fast_map(),
         }
     }
@@ -157,6 +192,80 @@ impl SoftMmu {
     pub(super) fn set_write_tlb(&mut self, idx: usize, entry: WriteTlbEntry) {
         self.write_tlb[idx] = entry;
         self.tlb_meta.write_valid[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    pub(super) fn record_shared_va_tlb(
+        &mut self,
+        idx: usize,
+        space: AddressSpaceId,
+        pfn: u64,
+        phys_pfn: u64,
+        mmu_mode: MmuMode,
+        access: VaAccess,
+    ) {
+        let slot = &mut self.tlb_meta.shared_va_tlb[idx];
+        let same = slot.valid
+            && slot.space == space
+            && slot.pfn == pfn
+            && slot.phys_pfn == phys_pfn
+            && slot.mmu_mode == mmu_mode;
+        if !same {
+            *slot = SharedVaTlbEntry {
+                space,
+                pfn,
+                phys_pfn,
+                mmu_mode,
+                readable: false,
+                writable: false,
+                executable: false,
+                valid: true,
+            };
+        }
+        match access {
+            VaAccess::Read => slot.readable = true,
+            VaAccess::Write => slot.writable = true,
+            VaAccess::Exec => slot.executable = true,
+        }
+        self.tlb_meta.shared_va_valid[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    /// Look up cached `(phys_pfn, readable, writable)` for a [`super::SharedRamRegion`]-backed
+    /// virtual page without invoking the [`super::VaTranslator`] (or return identity when paging
+    /// is disabled). Returns `None` when MTE is enabled or on a translation cache miss.
+    #[inline]
+    #[must_use]
+    pub fn lookup_shared_va_tlb(&self, space: AddressSpaceId, vpn: u64) -> Option<SharedVaTlbHit> {
+        if self.mte_enabled {
+            return None;
+        }
+        if !self.paging_enabled {
+            return Some(SharedVaTlbHit {
+                phys_pfn: vpn,
+                readable: true,
+                writable: true,
+            });
+        }
+        let idx = self.tlb_index(space, vpn);
+        let e = self.tlb_meta.shared_va_tlb[idx];
+        if e.valid && e.space == space && e.pfn == vpn && e.mmu_mode == self.mmu_mode {
+            Some(SharedVaTlbHit {
+                phys_pfn: e.phys_pfn,
+                readable: e.readable,
+                writable: e.writable,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn clear_shared_va_slot(&mut self, idx: usize) {
+        let s = &mut self.tlb_meta.shared_va_tlb[idx];
+        if s.valid {
+            s.valid = false;
+            self.tlb_meta.shared_va_valid[idx >> 6] &= !(1u64 << (idx & 63));
+        }
     }
 
     #[inline]
@@ -255,6 +364,24 @@ impl SoftMmu {
                 {
                     self.clear_write_slot(idx);
                 }
+                if self.tlb_meta.shared_va_tlb[idx].valid
+                    && self.tlb_meta.shared_va_tlb[idx].space == space
+                    && self.tlb_meta.shared_va_tlb[idx].pfn == pfn
+                    && self.tlb_meta.shared_va_tlb[idx].mmu_mode == mode
+                {
+                    self.clear_shared_va_slot(idx);
+                }
+            }
+            for s_idx in 0..self.shared_ram.len() {
+                let space = self.shared_ram[s_idx].space;
+                let idx = compute_tlb_index(space, pfn, mode, mask);
+                if self.tlb_meta.shared_va_tlb[idx].valid
+                    && self.tlb_meta.shared_va_tlb[idx].space == space
+                    && self.tlb_meta.shared_va_tlb[idx].pfn == pfn
+                    && self.tlb_meta.shared_va_tlb[idx].mmu_mode == mode
+                {
+                    self.clear_shared_va_slot(idx);
+                }
             }
         }
         self.tlb_epoch = self.tlb_epoch.wrapping_add(1).max(1);
@@ -297,6 +424,24 @@ impl SoftMmu {
                 && self.write_tlb[idx].mmu_mode == mode
             {
                 self.clear_write_slot(idx);
+            }
+            if self.tlb_meta.shared_va_tlb[idx].valid
+                && self.tlb_meta.shared_va_tlb[idx].space == space
+                && self.tlb_meta.shared_va_tlb[idx].pfn == pfn
+                && self.tlb_meta.shared_va_tlb[idx].mmu_mode == mode
+            {
+                self.clear_shared_va_slot(idx);
+            }
+        }
+        for s_idx in 0..self.shared_ram.len() {
+            let space = self.shared_ram[s_idx].space;
+            let idx = compute_tlb_index(space, pfn, mode, mask);
+            if self.tlb_meta.shared_va_tlb[idx].valid
+                && self.tlb_meta.shared_va_tlb[idx].space == space
+                && self.tlb_meta.shared_va_tlb[idx].pfn == pfn
+                && self.tlb_meta.shared_va_tlb[idx].mmu_mode == mode
+            {
+                self.clear_shared_va_slot(idx);
             }
         }
         self.tlb_epoch = self.tlb_epoch.wrapping_add(1).max(1);
@@ -359,9 +504,9 @@ impl SoftMmu {
             return None;
         }
         if !require_write {
-            let page = self.fast_page_read(space, vpn)?;
+            let hit = self.fast_page_read_data_rw(space, vpn)?;
             return Some(WasmTlbPage {
-                host_ptr: page.data.as_ptr(),
+                host_ptr: hit.data.as_ptr(),
                 host_mut_ptr: core::ptr::null_mut(),
                 readable: true,
                 writable: false,
@@ -411,12 +556,12 @@ impl SoftMmu {
         let read_req = self.read_req_bits();
         let l1 = phys_pfn >> L1_SHIFT;
         let l2 = (phys_pfn & L1_MASK) as usize;
-        let (also_readable, need_read_inv) = {
+        let h = l2 >> 9;
+        let sub = l2 & (super::HUGE_SUBPAGES - 1);
+        let (also_readable, need_read_inv, is_huge_direct) = {
             let chunk_arc = self.spaces.get(&space)?.chunks.get(&l1)?;
-            let page_arc = chunk_arc.pages[l2].as_ref()?;
-            let and = chunk_arc.uniform_and[l2];
-            let or = chunk_arc.uniform_or[l2];
-            if (and & req) != req || (or & slow) != 0 {
+            let view = chunk_arc.page_view(l2)?;
+            if (view.and & req) != req || (view.or & slow) != 0 {
                 return None;
             }
             if self.dirty_log.active && !self.dirty_log.contains(space, phys_pfn) {
@@ -426,18 +571,39 @@ impl SoftMmu {
                 return None;
             }
             let readable = va_readable
-                && (and & read_req) == read_req
-                && (or & PagePerm::READ_WATCH.bits()) == 0;
-            (readable, Arc::strong_count(page_arc) > 1)
+                && (view.and & read_req) == read_req
+                && (view.or & PagePerm::READ_WATCH.bits()) == 0;
+            if let Some(page_arc) = chunk_arc.pages[l2].as_ref() {
+                (readable, Arc::strong_count(page_arc) > 1, false)
+            } else {
+                match &chunk_arc.halves[h] {
+                    super::HugeHalf::Alloc(hb)
+                        if Arc::strong_count(hb) == 1 && Arc::weak_count(hb) == 0 =>
+                    {
+                        (readable, false, true)
+                    }
+                    _ => return None,
+                }
+            }
         };
         if need_read_inv {
             self.invalidate_read_tlb_page(space, phys_pfn);
         }
         let chunk_arc = self.spaces.get_mut(&space)?.chunks.get_mut(&l1)?;
         let chunk = Arc::get_mut(chunk_arc)?;
-        let page_arc = chunk.pages[l2].as_mut()?;
-        let page = Arc::get_mut(page_arc)?;
-        let ptr = page.data.as_mut_ptr();
+        let ptr = if is_huge_direct {
+            let super::HugeHalf::Alloc(ref mut hb_arc) = chunk.halves[h] else {
+                return None;
+            };
+            let hb = Arc::get_mut(hb_arc)?;
+            // The Wasm JIT stores through this pointer, so record the sub-page as written for
+            // `non_zero_mapped_pfns_in_space` / snapshot encoders.
+            hb.mark_written(sub);
+            hb.subpage_mut(sub).as_mut_ptr()
+        } else {
+            let page_arc = chunk.pages[l2].as_mut()?;
+            Arc::get_mut(page_arc)?.data.as_mut_ptr()
+        };
         Some(WasmTlbPage {
             host_ptr: ptr.cast_const(),
             host_mut_ptr: ptr,
@@ -457,6 +623,14 @@ impl SoftMmu {
                 self.write_tlb[(wi << 6) | b].valid = false;
             }
             *word = 0;
+        }
+        for (wi, word) in self.tlb_meta.shared_va_valid.iter().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.tlb_meta.shared_va_tlb[(wi << 6) | b].writable = false;
+            }
         }
         self.tlb_epoch = self.tlb_epoch.wrapping_add(1).max(1);
     }
@@ -491,6 +665,15 @@ impl SoftMmu {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 self.write_tlb[(wi << 6) | b].valid = false;
+            }
+            *word = 0;
+        }
+        for (wi, word) in self.tlb_meta.shared_va_valid.iter_mut().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.tlb_meta.shared_va_tlb[(wi << 6) | b].valid = false;
             }
             *word = 0;
         }
@@ -648,25 +831,37 @@ impl SoftMmu {
             let state = self
                 .spaces
                 .get(&space)
-                .and_then(|s| s.get_page_slot(pfn))
-                .map(|(page, and, or)| {
-                    let done = (and & bit) != 0
-                        || ((or & bit) != 0
-                            && page.perm[off..off + count].iter().all(|&p| (p & bit) != 0));
-                    (done, (or & bit) == 0)
+                .and_then(|s| s.get_page_view(pfn))
+                .map(|view| {
+                    let done = (view.and & bit) != 0
+                        || ((view.or & bit) != 0
+                            && view.perm[off..off + count].iter().all(|&p| (p & bit) != 0));
+                    (done, (view.or & bit) == 0)
                 });
             if let Some((false, was_clean)) = state {
-                // `IN_CODE_CACHE` is host-side JIT/SMC metadata rather than guest memory state,
-                // so skip `dirty_log` recording while retaining CoW isolation and TLB coherence.
-                self.mutate_page_unlogged(space, pfn, |page, and, or| {
-                    for slot in &mut page.perm[off..off + count] {
-                        *slot |= bit;
-                    }
-                    *or |= bit;
-                    if count == PAGE_SIZE {
-                        *and |= bit;
-                    }
-                });
+                let l1 = pfn >> L1_SHIFT;
+                let l2 = (pfn & L1_MASK) as usize;
+                let marked_huge = !self.dirty_log.active
+                    && self
+                        .spaces
+                        .get_mut(&space)
+                        .and_then(|sm| sm.chunks.get_mut(&l1))
+                        .is_some_and(|chunk_arc| {
+                            Arc::make_mut(chunk_arc).try_mark_code_huge(l2, off, count)
+                        });
+                if !marked_huge {
+                    // `IN_CODE_CACHE` is host-side JIT/SMC metadata rather than guest memory state,
+                    // so skip `dirty_log` recording while retaining CoW isolation and TLB coherence.
+                    self.mutate_page_unlogged(space, pfn, |page, and, or| {
+                        for slot in &mut page.perm[off..off + count] {
+                            *slot |= bit;
+                        }
+                        *or |= bit;
+                        if count == PAGE_SIZE {
+                            *and |= bit;
+                        }
+                    });
+                }
                 if was_clean {
                     *newly_marked_page = true;
                 }
@@ -767,9 +962,10 @@ impl SoftMmu {
             let has_any = self
                 .spaces
                 .get(&addr.space)
-                .and_then(|s| s.get_page_slot(pfn))
-                .is_some_and(|(page, _, or)| {
-                    (or & bit) != 0 && page.perm[off..off + count].iter().any(|&p| (p & bit) != 0)
+                .and_then(|s| s.get_page_view(pfn))
+                .is_some_and(|view| {
+                    (view.or & bit) != 0
+                        && view.perm[off..off + count].iter().any(|&p| (p & bit) != 0)
                 });
             if has_any {
                 if self.dirty_log.active {
@@ -803,13 +999,24 @@ impl SoftMmu {
         let has_code = self
             .spaces
             .get(&space)
-            .and_then(|s| s.get_page_slot(phys_pfn))
-            .is_some_and(|(_, _, or)| (or & bit) != 0);
+            .and_then(|s| s.get_page_view(phys_pfn))
+            .is_some_and(|view| (view.or & bit) != 0);
         if !has_code {
             return;
         }
         if self.dirty_log.active {
             self.dirty_log.evicted_code_page = true;
+        } else {
+            let l1 = phys_pfn >> L1_SHIFT;
+            let l2 = (phys_pfn & L1_MASK) as usize;
+            if self
+                .spaces
+                .get_mut(&space)
+                .and_then(|sm| sm.chunks.get_mut(&l1))
+                .is_some_and(|chunk_arc| Arc::make_mut(chunk_arc).try_clear_code_huge(l2))
+            {
+                return;
+            }
         }
         self.mutate_page(space, phys_pfn, false, |page, and, or| {
             for slot in &mut page.perm {

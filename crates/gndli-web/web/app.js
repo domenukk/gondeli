@@ -3,8 +3,9 @@
 // All untrusted program text is rendered strictly via textContent and DOM builders.
 import { publishCollabCursor, pushCollabCommit, replayDeferredCollabCommits, toggleWebSocket, wireCollabUi, } from "./collab.js";
 import { clearNode, downloadBlob, el, normAddr, queryDom } from "./dom.js";
+import { refreshEmuRegs, resetEmuDisplay, wireEmuPanel } from "./emu_panel.js";
 import { IsaBlobCache, fetchIsaIndex, fetchIsaWithCache, fetchKernelIndex, matchIsaForBoard, matchIsaForProbe, } from "./idb_cache.js";
-import { applyHighlights, rebuildSourceMap, renderDisasm, renderEmuState, renderQueryResults, renderSidebar, renderSource, } from "./render.js";
+import { applyHighlights, rebuildSourceMap, renderDisasm, renderQueryResults, renderSidebar, renderSource, } from "./render.js";
 import { DisplayPanel } from "./vm_panel.js";
 import { errorMessage } from "./wasm.js";
 import { GondeliWorkerClient, probeBinaryRoundTrip } from "./worker_client.js";
@@ -499,20 +500,6 @@ function openEditDialog(mode) {
     dom.dialogInput.focus();
     dom.dialogInput.select();
 }
-function resetEmuDisplay() {
-    dom.emuScrub.min = "0";
-    dom.emuScrub.max = "0";
-    dom.emuScrub.value = "0";
-    dom.emuScrub.disabled = true;
-    dom.emuRev.disabled = true;
-    dom.emuStatus.textContent = "idle · pc — · 0/0";
-    if (dom.emuJitStats) {
-        dom.emuJitStats.textContent = "0.00 MIPS · 0 blocks · 0 insns · idle";
-    }
-    clearNode(dom.emuRegs);
-    dom.emuRegs.appendChild(el("div", "empty-state", "Load an ISA and binary (or raw hex), then run."));
-    dom.emuStdout.textContent = "";
-}
 async function handleRemoteCollabApplied() {
     await refreshInfoAndLists();
     if (state.currentTarget) {
@@ -595,7 +582,7 @@ async function handleBinaryFile(file) {
         dom.queryResults.appendChild(el("div", "empty-state", "Press Ctrl+Enter to execute."));
         dom.curFunc.textContent = "—";
         dom.curAddr.textContent = "";
-        resetEmuDisplay();
+        resetEmuDisplay(dom);
         await refreshInfoAndLists();
         // Replay collaboration commits queued while no binary was loaded.
         const replayed = await replayDeferredCollabCommits(state, dom, setStatus);
@@ -636,7 +623,7 @@ async function handleIsaFile(file) {
             data = await state.wasm.loadIsa(buf);
         }
         state.isaAddrBits = data.addr_bits || null;
-        resetEmuDisplay();
+        resetEmuDisplay(dom);
         await refreshInfoAndLists();
         const hot = data.hot_isa ? " · hot-isa" : "";
         setStatus(`ISA ${data.language_id ?? file.name} (${data.arch}, ${data.addr_bits}-bit${hot})`);
@@ -652,86 +639,6 @@ async function handleIsaFile(file) {
     catch (err) {
         setStatus(`Failed to load ISA ${file.name}: ${errorMessage(err)}`, true);
     }
-}
-async function refreshEmuRegs() {
-    if (!state.wasm || !state.info?.emu_active)
-        return;
-    try {
-        renderEmuState(dom, await state.wasm.dispatch("emu_regs", {}));
-    }
-    catch (err) {
-        setStatus(`emu_regs: ${errorMessage(err)}`, true);
-    }
-}
-async function invokeEmu(op, params, allowJit = false) {
-    if (!state.wasm)
-        return;
-    try {
-        const useJit = allowJit && !jitLocked && state.jitEnabled && !dom.emuTtd.checked && state.wasm.capabilities.hasJit;
-        const data = op === "emu_run"
-            ? await state.wasm.emuRunJit(params, useJit)
-            : await state.wasm.dispatch(op, params);
-        renderEmuState(dom, data);
-        setStatus(`${op}: ${data.exit ?? "ok"} @ ${data.pc ?? "—"} (${data.icount ?? 0})`);
-    }
-    catch (err) {
-        setStatus(`${op} failed: ${errorMessage(err)}`, true);
-    }
-}
-function wireEmuEvents() {
-    if (dom.emuJit) {
-        dom.emuJit.checked = !jitLocked && state.jitEnabled;
-        dom.emuJit.disabled = jitLocked;
-        dom.emuJit.addEventListener("change", () => {
-            if (jitLocked) {
-                if (dom.emuJit) {
-                    dom.emuJit.checked = false;
-                    dom.emuJit.disabled = true;
-                }
-                state.jitEnabled = false;
-                updateRuntimeBadge();
-                return;
-            }
-            state.jitEnabled = Boolean(dom.emuJit?.checked);
-            updateRuntimeBadge();
-        });
-    }
-    const buildBaseParams = (reset) => {
-        const hex = dom.emuHex.value.trim();
-        const maxInsns = Math.max(1, Math.min(100_000_000, Math.trunc(Number.parseInt(dom.emuMax.value, 10) || 1000)));
-        const params = {
-            record_ttd: dom.emuTtd.checked,
-            max_insns: maxInsns,
-            reset,
-        };
-        if (hex)
-            params["hex"] = hex;
-        return params;
-    };
-    dom.emuRun.addEventListener("click", () => {
-        void invokeEmu("emu_run", buildBaseParams(false), true);
-    });
-    dom.emuStep.addEventListener("click", () => {
-        const hex = dom.emuHex.value.trim();
-        if (hex && dom.emuScrub.max === "0") {
-            void invokeEmu("emu_run", { hex, record_ttd: dom.emuTtd.checked, max_insns: 1, reset: true });
-        }
-        else {
-            void invokeEmu("emu_step", { count: 1, record_ttd: dom.emuTtd.checked });
-        }
-    });
-    dom.emuRev.addEventListener("click", () => {
-        void invokeEmu("ttd_seek", { action: "reverse_step", count: 1 });
-    });
-    dom.emuReset.addEventListener("click", () => {
-        const params = buildBaseParams(true);
-        params["max_insns"] = 0;
-        void state.wasm?.jitReset().then(() => invokeEmu("emu_run", params));
-    });
-    dom.emuScrub.addEventListener("change", () => {
-        const target = Number.parseInt(dom.emuScrub.value, 10) || 0;
-        void invokeEmu("ttd_seek", { action: "seek", icount: target });
-    });
 }
 function isSideTab(val) {
     return val === "functions" || val === "symbols" || val === "segments" || val === "findings";
@@ -830,11 +737,20 @@ function wireEvents() {
             activateViewTab(next);
             updatePaneLayout();
             if (state.viewTab === "emu") {
-                void refreshEmuRegs();
+                void refreshEmuRegs(state, dom, setStatus);
             }
             else if (state.viewTab !== "player" && state.viewTab !== "world" && state.currentTarget) {
                 void loadCurrentViews(state.activeAddr);
             }
+        });
+    }
+    for (const btn of document.querySelectorAll("[data-jump-tab]")) {
+        btn.addEventListener("click", () => {
+            const next = btn.dataset.jumpTab;
+            if (!isViewTab(next))
+                return;
+            activateViewTab(next);
+            updatePaneLayout();
         });
     }
     dom.btnSplit.addEventListener("click", () => {
@@ -918,7 +834,12 @@ function wireEvents() {
     });
     dom.wsToggle.addEventListener("click", () => toggleWebSocket(state, dom, setStatus, handleRemoteCollabApplied));
     wireCollabUi(state, dom);
-    wireEmuEvents();
+    wireEmuPanel(state, dom, {
+        setStatus,
+        ensureIsaForBoard,
+        isJitLocked: () => jitLocked,
+        updateRuntimeBadge,
+    });
     displayPanel = new DisplayPanel(state, dom, {
         setStatus,
         ensureIsaForEntry: ensureIsaForBoard,

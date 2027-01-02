@@ -11,6 +11,7 @@ pub mod alloc_detect;
 pub mod alloc_dropin;
 mod alloc_mem;
 pub mod alloc_wire;
+pub mod darwin_user;
 pub mod elf_auxv;
 pub mod elf_interp;
 pub mod error;
@@ -21,16 +22,26 @@ pub mod linux_abi_ext;
 pub mod linux_user;
 pub mod linux_user_config;
 mod linux_user_errno;
+mod linux_user_fd;
 mod linux_user_fs;
+mod linux_user_fs_open;
+mod linux_user_fs_ops;
 mod linux_user_helpers;
+pub mod linux_user_hooks;
 #[cfg(not(target_arch = "wasm32"))]
 mod linux_user_hostfs;
 mod linux_user_io;
+pub mod linux_user_limits;
 mod linux_user_mmap;
+mod linux_user_net;
 mod linux_user_proc;
+mod linux_user_special_fds;
 mod linux_user_stack;
 mod linux_user_stat;
+mod linux_user_syscalls;
 mod linux_user_threads;
+mod linux_user_tty;
+pub mod linux_user_vfs;
 pub mod mem;
 mod overlay_a64_fp;
 mod overlay_avx;
@@ -55,6 +66,7 @@ mod unique_scratch;
 pub mod user_sanitizers;
 pub mod value;
 pub mod vmi;
+pub mod win32_user;
 
 pub use alloc_detect::{
     AllocFamily, AllocKind, AllocOverride, AllocOverrideTable, AllocOverrideTarget, AllocScanner,
@@ -73,6 +85,9 @@ pub use alloc_wire::{
     guest_strnlen, read_call_arg, return_from_hook, validate_confined_preload_path,
     validate_preload_et_dyn,
 };
+pub use darwin_user::{
+    DarwinExecRequest, DarwinLoadError, DarwinLoadReport, DarwinUserEnv, is_macho_image,
+};
 pub use elf_auxv::{AuxvPair, ElfAuxvInfo, ElfProgramHeader};
 pub use elf_interp::{ElfExecRequest, ElfLoadError, ElfLoadReport};
 pub use error::{EmuError, EmuExit, MemAccessFault, MemFaultKind, SanitizerKind};
@@ -88,16 +103,31 @@ pub use linux_user::{
     DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP, LinuxUserEnv, set_tls_pointer,
 };
 pub use linux_user_config::{
-    GuestInputSource, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxUserConfig,
+    GuestInputSource, GuestOutputSink, HostFsMode, HostFsPolicy, LinuxNetMode, LinuxUserConfig,
     LinuxUserConfigError, ReaderSource, SharedInputSource, SharedOutputSink, WriterSink,
+};
+pub use linux_user_hooks::{
+    DEFAULT_MAX_MOCK_NET_EVENTS, MockNetAction, MockNetEvent, MockSockAddr, SharedSyscallHook,
+    SyscallEvent, SyscallHook, SyscallHookAction, SyscallTraceEntry,
+};
+pub use linux_user_limits::{
+    DEFAULT_MAX_FDS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCS, DEFAULT_MAX_VFS_BYTES,
+    SECURE_DEFAULT_MAX_FDS, SECURE_DEFAULT_MAX_OUTPUT_BYTES, SECURE_DEFAULT_MAX_PROCS,
+    SECURE_DEFAULT_MAX_RAM_BYTES, SECURE_DEFAULT_MAX_STEPS, SECURE_DEFAULT_MAX_VFS_BYTES,
+    SECURE_DEFAULT_TIMEOUT_MS, UntrustedLimits, WASM_STEPS_PER_MS, run_emulator_with_limits,
+};
+pub use linux_user_proc::{is_shebang_script, parse_shebang};
+pub use linux_user_vfs::{
+    CowVfs, DevKind, RootfsLoadReport, VfsError, VfsTimes, load_rootfs_tar, load_rootfs_tar_path,
 };
 pub use mem::{
     DEFAULT_TLB_ENTRIES, DirtyLog, DirtyRestoreReport, FastReadPage, L1_ENTRIES, L1_SHIFT,
     MTE_GRANULE_SHIFT, MTE_GRANULE_SIZE, MemSnapshot, MemUndoChunk, PAGE_MASK, PAGE_SHIFT,
     PAGE_SIZE, PageData, PagePerm, PhysReadCallback, PhysWriteCallback, SharedCasResult,
-    SharedDirectPage, SharedRamAttachment, SharedRamDirectGuard, SharedRamEpochs, SharedRamRegion,
-    SharedRamSnapshot, SoftMmu, VaAccess, VaTranslation, VaTranslator, WasmTlbPage, mte_ptr_tag,
-    mte_strip_tag, mte_tag_ptr,
+    SharedDirectPage, SharedRamAttachment, SharedRamChunk, SharedRamChunkRecord,
+    SharedRamDirectGuard, SharedRamEpochs, SharedRamPagePayload, SharedRamRegion,
+    SharedRamRestoreBuilder, SharedRamSnapshot, SharedVaTlbHit, SoftMmu, VaAccess, VaTranslation,
+    VaTranslator, WasmTlbPage, mte_ptr_tag, mte_strip_tag, mte_tag_ptr,
 };
 pub use overlay_handlers::{
     DefaultUserOpHandler, FidelityTracker, NondetSource, SyscallHandler, SyscallKind,
@@ -140,6 +170,9 @@ pub use vmi::{
     ASAN_POISON_BIT, AsanAndTaint, DEFAULT_VIOLATION_RING_CAPACITY, MAX_VIOLATION_RING_CAPACITY,
     TAINT_TAG_MASK, ViolationCode, ViolationRecord, ViolationRing, VmiBus, VmiCallback, VmiEvent,
     VmiGuestSyscall, VmiSubscriberId, VmiTopic,
+};
+pub use win32_user::{
+    Win32ExecRequest, Win32LoadError, Win32LoadReport, Win32UserEnv, is_pe_image,
 };
 
 /// Architecture layer assigned to this crate (`0..=5`).

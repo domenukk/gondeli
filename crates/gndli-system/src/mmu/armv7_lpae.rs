@@ -15,6 +15,7 @@ use gndli_sleigh::ExecutionFidelity;
 use serde::{Deserialize, Serialize};
 
 use crate::mmu::armv7_vmsa::ARM_SCTLR_M;
+use crate::mmu::fast_tlb::{FastTlbCache, lpae_fast_ctx};
 use crate::mmu::{
     AddressTranslator, PhysMem, TranslateRequest, TranslationFault, TranslationFaultKind,
     TranslationPerms, TranslationResult,
@@ -89,13 +90,18 @@ pub struct Armv7LpaeMmu {
     /// Context ID Register (`CONTEXTIDR`).
     pub contextidr: u32,
     tlb: BTreeMap<(SecurityState, bool, u8, u64), LpaeTlbEntry>,
+    #[serde(skip)]
+    fast_tlb: FastTlbCache<LpaeTlbEntry>,
 }
 
 impl Armv7LpaeMmu {
     /// Create a reset ARMv7-A LPAE MMU with translation disabled.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            fast_tlb: FastTlbCache::new(),
+            ..Self::default()
+        }
     }
 
     /// Return `true` when `SCTLR.M` (bit 0) is set.
@@ -134,6 +140,7 @@ impl Armv7LpaeMmu {
     /// Invalidate all cached TLB entries (including global entries).
     pub fn tlbi_all(&mut self) {
         self.tlb.clear();
+        self.fast_tlb.clear_all();
     }
 
     /// Invalidate all cached TLB entries covering `va` (masked to 32 bits).
@@ -156,6 +163,7 @@ impl Armv7LpaeMmu {
                 true
             }
         });
+        self.fast_tlb.invalidate_va(v);
         evicted
     }
 
@@ -163,6 +171,8 @@ impl Armv7LpaeMmu {
     pub fn tlbi_asid(&mut self, asid: u8) {
         self.tlb
             .retain(|_, entry| entry.global || entry.asid != asid);
+        self.fast_tlb
+            .retain(|entry| entry.global || entry.asid != asid);
     }
 
     fn select_table(&self, va32: u64) -> Result<TableSelect, TranslationFault> {
@@ -210,7 +220,15 @@ impl Armv7LpaeMmu {
         ))
     }
 
-    fn lookup_tlb(&self, va32: u64, security: SecurityState, asid: u8) -> Option<LpaeTlbEntry> {
+    fn lookup_tlb(&mut self, va32: u64, security: SecurityState, asid: u8) -> Option<LpaeTlbEntry> {
+        let cur_ctx = lpae_fast_ctx(security, false, asid);
+        let glob_ctx = lpae_fast_ctx(security, true, 0);
+        if let Some(hit) = self.fast_tlb.lookup(va32, cur_ctx, glob_ctx) {
+            return Some(hit);
+        }
+        if self.fast_tlb.is_complete() || self.tlb.is_empty() {
+            return None;
+        }
         for (global, key_asid) in [(false, asid), (true, 0)] {
             for shift in [12u32, 21, 30] {
                 let page_size = 1u64 << shift;
@@ -218,6 +236,9 @@ impl Armv7LpaeMmu {
                 if let Some(&entry) = self.tlb.get(&(security, global, key_asid, base_vpn))
                     && entry.page_size == page_size
                 {
+                    let ctx = lpae_fast_ctx(security, entry.global, entry.asid);
+                    self.fast_tlb
+                        .insert(entry.va_base, entry.page_size, ctx, entry);
                     return Some(entry);
                 }
             }
@@ -487,12 +508,16 @@ impl AddressTranslator for Armv7LpaeMmu {
         let result = Self::check_perms(req, va32, &entry)?;
         if self.tlb.len() >= MAX_TLB_ENTRIES {
             self.tlb.clear();
+            self.fast_tlb.clear_all();
         }
         let key_asid = if entry.global { 0 } else { asid };
         let _prev = self.tlb.insert(
             (req.security, entry.global, key_asid, entry.va_base >> 12),
             entry,
         );
+        let ctx = lpae_fast_ctx(req.security, entry.global, entry.asid);
+        self.fast_tlb
+            .insert(entry.va_base, entry.page_size, ctx, entry);
         Ok(result)
     }
 

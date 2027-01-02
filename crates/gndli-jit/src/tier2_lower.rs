@@ -11,7 +11,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use crate::abi::{JitExitReason, ctx_off, helper_off};
 use crate::pcode_opt::{BranchTarget, OptDest, OptInst, OptInstKind, OptOp, UndoSlot};
 use crate::pcode_passes::{compute_deferrable_ops, is_inst_intra_branch, single_guard_skip_idx};
-use crate::tier2_alu::{emit_alu, mask_val};
+use crate::tier2_alu::mask_val;
 use crate::tier2_emit::{
     LowerEnv, collect_ssa_uniques, emit_const_exit, emit_direct_transfer, read_operand, write_dest,
 };
@@ -101,6 +101,20 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
         );
         return true;
     };
+
+    if ops_need_missing_host_cap(ops, env.fp_caps) {
+        env.flush_reg_cache(b);
+        emit_const_exit(
+            b,
+            env,
+            &env.lazy,
+            inst.pc,
+            env.entry_ctx_w0,
+            JitExitReason::BailoutToInterp,
+            retired_before,
+        );
+        return true;
+    }
 
     let has_intra = is_inst_intra_branch(ops);
     let pred_guard = if has_intra && env.shadow.is_none() {
@@ -192,17 +206,9 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
     let is_tail_store_inst = *has_store
         && !use_general_intra
         && env.shadow.is_none()
-        && matches!(
-            ops.last(),
-            Some(
-                OptOp::StoreRam { .. }
-                    | OptOp::StoreSpace { .. }
-                    | OptOp::StoreRamPair { .. }
-                    | OptOp::StoreRamQuad { .. }
-                    | OptOp::StoreRamSpan { .. }
-                    | OptOp::ZeroCacheLine { .. }
-            )
-        );
+        && ops
+            .last()
+            .is_some_and(|op| crate::tier2_mem_ext::is_tail_store_op(*op));
     let mut cur_terminated = false;
 
     for (op_idx, &op) in ops.iter().enumerate() {
@@ -243,11 +249,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 lhs,
                 rhs,
             } => {
-                let res = emit_alu(b, env, opcode, dst.size(), lhs, rhs);
-                if let OptDest::Unique { offset, size } = dst {
-                    track_addr_base(env, opcode, offset, size, lhs, rhs);
-                }
-                write_dest(b, env, dst, res);
+                lower_alu_op(b, env, opcode, dst, lhs, rhs);
                 if let Some(sh) = &mut env.shadow
                     && !sh.is_load_dead(usize::from(inst.insn_index), op_idx)
                 {
@@ -425,8 +427,7 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 b: b_loc,
                 c: c_loc,
             } => {
-                let may_bail = kind.may_bail(flavor, env.strict_fp)
-                    || (!kind.is_pure_move() && !env.fp_caps.has_simd128);
+                let may_bail = kind.may_bail(flavor, env.strict_fp);
                 let bail_blk = if may_bail {
                     env.flush_reg_cache(b);
                     Some(*bail_blk_opt.get_or_insert_with(|| {
@@ -616,6 +617,211 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
                 let ok_blk = b.create_block();
                 b.ins().brif(nz, bail_blk, &[], ok_blk, &[]);
                 b.switch_to_block(ok_blk);
+            }
+            OptOp::CallOtherInline {
+                inst_pc,
+                fallthrough_pc,
+                next_ctx_w0,
+            } => {
+                sync_insns_for_callother_inline(b, env);
+                crate::tier2_mem_ext::emit_tier2_callother_inline(
+                    b,
+                    env,
+                    inst_pc,
+                    fallthrough_pc,
+                    next_ctx_w0,
+                    retired_before,
+                );
+            }
+            OptOp::FastSysreg {
+                kind,
+                cap_mask,
+                dst,
+                val,
+            } => {
+                let bail_blk = *bail_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                crate::tier2_lower_helpers::emit_tier2_fast_sysreg(
+                    b,
+                    env,
+                    crate::tier2_lower_helpers::Tier2FastSysregArgs {
+                        kind,
+                        cap_mask,
+                        dst,
+                        val,
+                        retired_before,
+                        bail_blk,
+                    },
+                );
+            }
+            OptOp::CsrAccess {
+                space,
+                byte_offset,
+                dst,
+                val,
+                size,
+            } => {
+                let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                let direct_smc_blk =
+                    if val.is_some() && is_tail_store_inst && op_idx + 1 == ops.len() {
+                        let blk = b.create_block();
+                        b.set_cold_block(blk);
+                        direct_smc_opt = Some((blk, env.lazy.clone()));
+                        Some(blk)
+                    } else {
+                        None
+                    };
+                crate::tier2_mem_ext::emit_tier2_csr_access(
+                    b,
+                    env,
+                    crate::tier2_mem_ext::Tier2CsrArgs {
+                        space,
+                        byte_offset,
+                        dst,
+                        val,
+                        size,
+                        fault_blk,
+                        direct_smc_blk,
+                    },
+                );
+            }
+            OptOp::RvvOp {
+                kind,
+                vd,
+                vs2,
+                vs1_or_imm,
+                scalar,
+            } => {
+                let bail_blk = *bail_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                let direct_smc_blk = if matches!(kind, crate::pcode_opt::RvvOpKind::Vse { .. })
+                    && is_tail_store_inst
+                    && op_idx + 1 == ops.len()
+                {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    direct_smc_opt = Some((blk, env.lazy.clone()));
+                    Some(blk)
+                } else {
+                    None
+                };
+                crate::direct_ram::rvv_callother::emit_rvv_op(
+                    b,
+                    env,
+                    crate::direct_ram::rvv_callother::RvvEmitArgs {
+                        kind,
+                        vd,
+                        vs2,
+                        vs1_or_imm,
+                        scalar,
+                        bail_blk,
+                        fault_blk,
+                        direct_smc_blk,
+                    },
+                );
+            }
+            OptOp::VecInt {
+                kind,
+                dst,
+                a,
+                b: b_loc,
+                c: c_loc,
+                scalar,
+            } => {
+                crate::tier2_simd_int::emit_vec_int_op(
+                    b,
+                    env,
+                    crate::tier2_simd_int::VecIntEmit {
+                        kind,
+                        dst,
+                        a,
+                        b: b_loc,
+                        c: c_loc,
+                        scalar,
+                    },
+                );
+            }
+            OptOp::VecMem {
+                is_store,
+                addr,
+                lo,
+                hi,
+            } => {
+                env.flush_dirty_reg_cache(b);
+                let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                let direct_smc_blk = (is_store && is_tail_store_inst && op_idx + 1 == ops.len())
+                    .then(|| {
+                        let blk = b.create_block();
+                        b.set_cold_block(blk);
+                        direct_smc_opt = Some((blk, env.lazy.clone()));
+                        blk
+                    });
+                crate::tier2_simd_int::emit_vec_mem_op(
+                    b,
+                    env,
+                    crate::tier2_simd_int::VecMemEmit {
+                        is_store,
+                        addr,
+                        lo,
+                        hi,
+                        fault_blk,
+                        direct_smc_blk,
+                    },
+                );
+            }
+            OptOp::AvxGather {
+                dst_reg,
+                mask_reg,
+                idx_reg,
+                base_addr,
+                scale_shift,
+                idx_bytes,
+                data_bytes,
+                lanes,
+                dst_write_bytes,
+                full_vec_bytes,
+            } => {
+                let fault_blk = *fault_blk_opt.get_or_insert_with(|| {
+                    let blk = b.create_block();
+                    b.set_cold_block(blk);
+                    blk
+                });
+                crate::direct_ram::x86_gather_lower::emit_avx_gather(
+                    b,
+                    env,
+                    crate::direct_ram::x86_gather_lower::AvxGatherEmitArgs {
+                        dst_reg,
+                        mask_reg,
+                        idx_reg,
+                        base_addr,
+                        scale_shift,
+                        idx_bytes,
+                        data_bytes,
+                        lanes,
+                        dst_write_bytes,
+                        full_vec_bytes,
+                        fault_blk,
+                    },
+                );
             }
             OptOp::ZeroCacheLine { addr } => {
                 env.flush_dirty_reg_cache(b);
@@ -897,10 +1103,11 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
             env.lazy.clear();
         }
         if let Some(mut saved_tlb) = pred_saved_tlb {
+            let rw = reg_width_of(env.addr_mask);
             for op in &ops[guard_idx + 1..] {
                 for dst in op_dests(*op).into_iter().flatten() {
                     if let OptDest::Reg { offset, size } = dst {
-                        invalidate_cached_reg(&mut saved_tlb, offset, size);
+                        invalidate_cached_reg(&mut saved_tlb, offset, size, rw);
                     }
                 }
             }
@@ -946,60 +1153,32 @@ pub(crate) fn lower_inst(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, inst: 
         None
     };
 
-    if let Some((smc_blk, smc_lazy)) = direct_smc_opt {
-        b.switch_to_block(smc_blk);
-        emit_const_exit(
-            b,
-            env,
-            &smc_lazy,
-            inst.fallthrough_pc,
-            inst.next_ctx_w0,
-            JitExitReason::Smc,
-            retired_after,
-        );
-    }
-
     let empty_lazy = LazyFlags::default();
     let fault_lazy = entry_lazy.as_ref().unwrap_or(&empty_lazy);
-    if let Some(fault_blk) = fault_blk_opt {
-        emit_rollback_exit(
-            b,
-            env,
-            RollbackExit {
-                fault_lazy,
-                undo_vars: &undo_vars,
-                shadow_undo_vars: &shadow_undo_vars,
-                blk: fault_blk,
-                inst_pc: inst.pc,
-                retired_before,
-                forced_reason: None,
-            },
-        );
-    }
-    if let Some(bail_blk) = bail_blk_opt {
-        emit_rollback_exit(
-            b,
-            env,
-            RollbackExit {
-                fault_lazy,
-                undo_vars: &undo_vars,
-                shadow_undo_vars: &shadow_undo_vars,
-                blk: bail_blk,
-                inst_pc: inst.pc,
-                retired_before,
-                forced_reason: Some(JitExitReason::BailoutToInterp),
-            },
-        );
-    }
-
-    if let Some(cont) = saved_cont {
-        b.switch_to_block(cont);
-    }
+    emit_inst_exit_blocks(
+        b,
+        env,
+        InstExitBlocks {
+            fault_blk_opt,
+            bail_blk_opt,
+            direct_smc_opt,
+            fault_lazy,
+            undo_vars: &undo_vars,
+            shadow_undo_vars: &shadow_undo_vars,
+            inst_pc: inst.pc,
+            fallthrough_pc: inst.fallthrough_pc,
+            next_ctx_w0: inst.next_ctx_w0,
+            retired_before,
+            retired_after,
+            saved_cont,
+        },
+    );
     env.lazy.clear_uniques();
     !inst_continues
 }
 
 use crate::tier2_lower_helpers::{
-    RollbackExit, addr_base_hint, emit_div_rem_checked, emit_rollback_exit, track_addr_base,
+    InstExitBlocks, addr_base_hint, emit_div_rem_checked, emit_inst_exit_blocks, lower_alu_op,
+    ops_need_missing_host_cap, reg_width_of, sync_insns_for_callother_inline,
 };
 pub(crate) use crate::tier2_lower_helpers::{body_writes_lazy_or_flag, op_dests, try_defer_op};

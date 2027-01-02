@@ -38,7 +38,7 @@ use crate::value::{Value, validate_width};
 pub const DEFAULT_MAX_PCODE_OPS_PER_INSN: u32 = 65_536;
 
 /// Default inline decoded-instruction cache capacity.
-pub const DEFAULT_DECODE_CACHE_CAPACITY: usize = 65_536;
+pub const DEFAULT_DECODE_CACHE_CAPACITY: usize = 262_144;
 
 /// Maximum instruction fetch window in bytes (covers 15-byte x86 + delay slots).
 const MAX_FETCH_BYTES: usize = 32;
@@ -497,6 +497,8 @@ impl Emulator {
         let mut ops_executed = 0u32;
         let mut branch: Option<BranchTransfer> = None;
         let mut pending_tmode: Option<bool> = None;
+        // `decode_cache` hits re-fetch and byte-compare the instruction through the live mapping,
+        // so `IC`/`ISB`/TLB-epoch `flush_icache` signals never require dropping the whole cache.
         let mut flush_icache = false;
         let mut deferred_exit: Option<EmuExit> = None;
         let mut shift_fixup = if let Some(of_vn) = self.of_vn
@@ -717,9 +719,6 @@ impl Emulator {
                 self.cpu.pc = addr;
                 self.cpu.sync_pc_to_reg();
             }
-            if flush_icache {
-                self.decode_cache.clear();
-            }
             return StepOutcome::Stop(steps_used, exit);
         }
 
@@ -738,9 +737,6 @@ impl Emulator {
         self.cpu.icount = self.cpu.icount.saturating_add(1);
         steps_used += 1;
 
-        if flush_icache {
-            self.decode_cache.clear();
-        }
         if self.mmu.smc_event_count() > smc_before {
             if let Some(tr) = trace {
                 let new_events: Vec<AddrRange> = self.mmu.smc_events()[smc_before..].to_vec();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Controller for the Display tab: Browser VM (local Wasm), Live Server (/workbench/ws),
 // serial console, layout toggles (Display / Split / Console), and kernel catalog.
+import { BUILTIN_VM_DEMOS, findBuiltinVmDemo, matchInitrdForKernel, } from "./demos.js";
 import { clearNode, downloadBlob, el } from "./dom.js";
 import { fetchKernelBlob, matchIsaForBoard } from "./idb_cache.js";
 import { WorkbenchPlayer, defaultWorkbenchWsUrl } from "./player.js";
@@ -41,6 +42,7 @@ export class DisplayPanel {
     vmBooted = false;
     vmRunning = false;
     kernelStaged = false;
+    activeBuiltinDemo = null;
     lastBootParams = null;
     lastWsTelemetry = null;
     lastSysTick = null;
@@ -132,6 +134,11 @@ export class DisplayPanel {
             const filename = dom.vmKernelSelect?.value ?? "";
             if (!filename)
                 return;
+            const builtin = findBuiltinVmDemo(filename);
+            if (builtin) {
+                void this.selectBuiltinDemo(builtin);
+                return;
+            }
             const entry = this.state.kernelIndex.find((k) => k.filename === filename);
             if (entry)
                 void this.selectCatalogKernel(entry);
@@ -269,23 +276,57 @@ export class DisplayPanel {
         if (!sel)
             return;
         clearNode(sel);
-        const placeholder = el("option", undefined, entries.length > 0 ? "Select image…" : "No images");
+        const kernels = entries.filter((e) => e.kind !== "initrd" && e.kind !== "dtb");
+        const placeholder = el("option", undefined, "Select image…");
         placeholder.value = "";
         sel.appendChild(placeholder);
-        const kernels = entries.filter((e) => e.kind !== "initrd" && e.kind !== "dtb");
         for (const entry of kernels) {
             const label = entry.name ?? entry.filename;
             const opt = el("option", undefined, entry.board ? `${label} (${entry.board})` : label);
             opt.value = entry.filename;
             sel.appendChild(opt);
         }
-        sel.classList.toggle("hidden", kernels.length === 0);
+        for (const demo of BUILTIN_VM_DEMOS) {
+            const opt = el("option", undefined, demo.label);
+            opt.value = demo.id;
+            sel.appendChild(opt);
+        }
+        sel.classList.remove("hidden");
+    }
+    async selectBuiltinDemo(demo) {
+        if (!this.state.wasm)
+            return;
+        const raw = hexToBytes(demo.hex);
+        if (!raw || raw.byteLength === 0)
+            return;
+        try {
+            if (this.dom.vmBoard)
+                this.dom.vmBoard.value = demo.board;
+            if (this.dom.vmRam)
+                this.dom.vmRam.value = String(demo.ramMb);
+            if (this.dom.vmRes)
+                this.dom.vmRes.value = `${demo.width}x${demo.height}`;
+            if (this.dom.vmRaw)
+                this.dom.vmRaw.checked = true;
+            await this.state.wasm.callBin("sys_upload_kernel", { name: demo.id }, raw);
+            await this.state.wasm.dispatch("sys_upload_initrd", { bytes_hex: "" });
+            this.activeBuiltinDemo = demo;
+            this.kernelStaged = true;
+            if (this.dom.vmKernelLabel)
+                this.dom.vmKernelLabel.textContent = demo.label;
+            this.hooks.setStatus(`Staged ${demo.label}`);
+            this.syncVmButtons();
+        }
+        catch (err) {
+            this.hooks.setStatus(`Demo stage failed: ${errorMessage(err)}`, true);
+        }
     }
     async selectCatalogKernel(entry) {
         if (!this.state.wasm)
             return;
         try {
             this.hooks.setStatus(`Fetching ${entry.filename}…`);
+            this.activeBuiltinDemo = null;
             if (entry.board && isBoardId(entry.board) && this.dom.vmBoard) {
                 this.dom.vmBoard.value = entry.board;
             }
@@ -295,12 +336,27 @@ export class DisplayPanel {
             else if (this.dom.vmRaw) {
                 this.dom.vmRaw.checked = entry.kind === "raw" || entry.filename.endsWith(".bin");
             }
+            if (entry.kind === "kernel" && this.dom.vmRam) {
+                const curRam = Number.parseInt(this.dom.vmRam.value, 10) || 32;
+                if (curRam < 64)
+                    this.dom.vmRam.value = "64";
+            }
             const buf = await fetchKernelBlob(entry.filename);
             await this.state.wasm.callBin("sys_upload_kernel", { name: entry.filename }, buf);
+            let labelText = entry.filename;
+            const initrd = matchInitrdForKernel(this.state.kernelIndex, entry);
+            if (initrd) {
+                const rdBuf = await fetchKernelBlob(initrd.filename);
+                await this.state.wasm.callBin("sys_upload_initrd", { name: initrd.filename }, rdBuf);
+                labelText = `${entry.filename} + ${initrd.filename}`;
+            }
+            else {
+                await this.state.wasm.dispatch("sys_upload_initrd", { bytes_hex: "" });
+            }
             this.kernelStaged = true;
             if (this.dom.vmKernelLabel)
-                this.dom.vmKernelLabel.textContent = entry.filename;
-            this.hooks.setStatus(`Staged kernel ${entry.filename}`);
+                this.dom.vmKernelLabel.textContent = labelText;
+            this.hooks.setStatus(`Staged kernel ${labelText}`);
             this.syncVmButtons();
         }
         catch (err) {
@@ -311,6 +367,7 @@ export class DisplayPanel {
         if (!this.state.wasm)
             return;
         try {
+            this.activeBuiltinDemo = null;
             const buf = await file.arrayBuffer();
             await this.state.wasm.callBin("sys_upload_kernel", { name: file.name }, buf);
             this.kernelStaged = true;
@@ -496,6 +553,11 @@ export class DisplayPanel {
             return;
         }
         try {
+            if (this.vmRunning) {
+                await wasm.sysStopLoop();
+                this.vmRunning = false;
+                this.player?.setLocalActive(false);
+            }
             if (!this.state.info?.isa_loaded || !this.isaMatchesBoard(board)) {
                 const entry = matchIsaForBoard(this.state.isaIndex, board);
                 if (entry) {
@@ -503,16 +565,22 @@ export class DisplayPanel {
                     await this.hooks.ensureIsaForEntry(board);
                 }
             }
+            const demo = this.activeBuiltinDemo;
+            const useBuiltinFb = demo !== null && demo.board === board && isRaw;
             const params = {
                 board,
                 ram_mb: ramMb,
-                width,
-                height,
-                enable_gpu: true,
-                enable_input: true,
-                enable_simplefb: board !== "cortex_m33_tz",
+                width: useBuiltinFb ? demo.width : width,
+                height: useBuiltinFb ? demo.height : height,
+                enable_gpu: !useBuiltinFb,
+                enable_input: !useBuiltinFb,
+                enable_simplefb: useBuiltinFb || board !== "cortex_m33_tz",
                 is_raw_bin: isRaw,
             };
+            if (useBuiltinFb) {
+                params.simplefb_base = demo.simplefbBase;
+                params.simplefb_format = demo.simplefbFormat;
+            }
             this.terminal?.clear();
             this.player?.clearScreen();
             this.localFrames = 0;

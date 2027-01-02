@@ -388,7 +388,7 @@ fn dropped_cli_flags_fail_closed_and_new_flags_parse() {
     fs::write(&bin, [0x90u8, 0x90, 0xc3, 0x00]).unwrap();
     let bin_s = bin.to_str().unwrap();
 
-    // `sys` rejects all 11 obs flags + `--drcov` + `--attack spectre-v1` with exit 2.
+    // `sys` rejects unsupported user-mode obs flags + `--drcov` + `--attack spectre-v1` + `--gdb --record-ttd=false` with exit 2.
     for extra in [
         vec!["--strace"],
         vec!["--trace-blocks"],
@@ -397,7 +397,6 @@ fn dropped_cli_flags_fail_closed_and_new_flags_parse() {
         vec!["--frontiers"],
         vec!["--jit-stats"],
         vec!["--jit-debug"],
-        vec!["--record-ttd"],
         vec!["--taint"],
         vec!["--sanitize", "asan"],
         vec!["--alloc-mode", "redzone"],

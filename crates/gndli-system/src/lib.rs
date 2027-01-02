@@ -20,6 +20,7 @@ mod chip_fw;
 mod chip_io;
 mod chip_mmio;
 mod chip_ops;
+mod chip_overlay;
 mod chip_snap;
 mod chip_traps;
 mod chip_traps_a64;
@@ -29,6 +30,7 @@ pub mod error;
 pub mod fidelity;
 pub mod firewall_ip;
 pub mod firewall_loaders;
+pub mod fpga;
 pub mod fuzz;
 pub mod gdb;
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,6 +51,7 @@ pub mod mmio_intercept;
 pub mod mmu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mttcg_runner;
+pub mod net_bridge;
 pub mod periph;
 pub mod plugin;
 pub mod priv_guard;
@@ -102,9 +105,11 @@ pub use bus::{
     BusError, BusMappingInfo, BusRouter, Peripheral, StubPeripheral, UnmodeledPeripheral,
     checked_end,
 };
+pub use chip::RiscvCsrHandler;
 pub use chip_fw::LAZY_MMIO_OVERLAY_THRESHOLD;
+pub use chip_overlay::UserOpOverlayScope;
 pub use chip_snap::FastCoreSnapshot;
-pub use chip_traps_a64::{A64_INSN_GENTER, A64_INSN_GEXIT};
+pub use chip_traps_a64::{A64_INSN_GENTER, A64_INSN_GEXIT, A64GenericTimerPending};
 pub use chip_ttd::ChipReplayBridge;
 pub use error::{SysError, SysExit};
 pub use fidelity::{FidelityHit, FidelityRecorder, FidelityReport, StubOverride};
@@ -167,6 +172,7 @@ pub use mmio_intercept::{
     DEFAULT_MAX_UNMAPPED_EVENTS, MAX_SYNTH_STREAM_LEN, MmioStubKind, MmioStubPolicy, MmioTelemetry,
     SynthesizedPeripheral, UnmappedMmioEvent,
 };
+pub use mmu::aarch64_vmsa::{A64PermIndexLayout, A64Stage1PermIndirection, Stage1PermEntry};
 pub use mmu::{
     ARM_SCTLR_M, ARM_TTBCR_EAE, Aarch64El3, Aarch64GuardedExt, Aarch64VaTranslator, Aarch64Vmsa,
     AddressTranslator, Armv7LpaeMmu, Armv7LpaeVaTranslator, Armv7Mmu, Armv7VaTranslator, Armv8mMpu,
@@ -178,8 +184,43 @@ pub use mmu::{
     TranslationFault, TranslationFaultKind, TranslationPerms, TranslationResult, X86Paging, X86Smm,
     X86VaTranslator,
 };
+pub use mmu::{
+    DEFAULT_VMCS_REVISION_ID, EPT_ACCESSED, EPT_DIRTY, EPT_EXEC, EPT_IPAT, EPT_LARGE_PAGE,
+    EPT_MEM_TYPE_MASK, EPT_MEM_TYPE_SHIFT, EPT_QUAL_EFF_EXEC, EPT_QUAL_EFF_READ,
+    EPT_QUAL_EFF_WRITE, EPT_QUAL_EXEC, EPT_QUAL_FINAL_TRANSLATION, EPT_QUAL_GLA_VALID,
+    EPT_QUAL_READ, EPT_QUAL_WRITE, EPT_READ, EPT_WRITE, EPTP_AD_ENABLE, EPTP_MEM_TYPE_MASK,
+    EPTP_MEM_TYPE_UC, EPTP_MEM_TYPE_WB, EPTP_WALK_LEN_4, EPTP_WALK_LEN_SHIFT, EptTranslator,
+    InveptType, InvvpidType, PIN_CTL_EXT_INTR_EXIT, PIN_CTL_NMI_EXIT, PROC_CTL_HLT_EXIT,
+    PROC_CTL_INVLPG_EXIT, PROC_CTL_SECONDARY_CTLS, PROC2_CTL_ENABLE_EPT, PROC2_CTL_ENABLE_VPID,
+    PROC2_CTL_UNRESTRICTED_GUEST, VMCS_EPTP, VMCS_EXCEPTION_BITMAP, VMCS_EXIT_INSN_LEN,
+    VMCS_EXIT_QUALIFICATION, VMCS_EXIT_REASON, VMCS_GUEST_CR0, VMCS_GUEST_CR3, VMCS_GUEST_CR4,
+    VMCS_GUEST_IA32_EFER, VMCS_GUEST_LINEAR_ADDRESS, VMCS_GUEST_PHYSICAL_ADDRESS,
+    VMCS_GUEST_RFLAGS, VMCS_GUEST_RIP, VMCS_GUEST_RSP, VMCS_HOST_CR0, VMCS_HOST_CR3, VMCS_HOST_CR4,
+    VMCS_HOST_IA32_EFER, VMCS_HOST_RIP, VMCS_HOST_RSP, VMCS_PIN_BASED_CTLS, VMCS_PRIMARY_PROC_CTLS,
+    VMCS_REGION_SIZE, VMCS_SECONDARY_PROC_CTLS, VMCS_VM_ENTRY_CTLS, VMCS_VM_EXIT_CTLS,
+    VMCS_VM_INSTRUCTION_ERROR, VMCS_VMCS_LINK_POINTER, VMCS_VPID,
+    VMX_ERR_INVALID_INVEPT_INVVPID_OPERAND, VMX_ERR_NONE, VMX_ERR_UNSUPPORTED_VMCS_FIELD,
+    VMX_ERR_VM_ENTRY_INVALID_CTRL, VMX_ERR_VMCLEAR_INVALID_ADDR, VMX_ERR_VMCLEAR_VMXON_PTR,
+    VMX_ERR_VMLAUNCH_NON_CLEAR, VMX_ERR_VMPTRLD_BAD_REV, VMX_ERR_VMPTRLD_INVALID_ADDR,
+    VMX_ERR_VMPTRLD_VMXON_PTR, VMX_ERR_VMRESUME_NON_LAUNCHED, VMX_ERR_VMWRITE_RO_FIELD,
+    VMX_ERR_VMXON_IN_ROOT, VMX_EXIT_CPUID, VMX_EXIT_EPT_MISCONFIG, VMX_EXIT_EPT_VIOLATION,
+    VMX_EXIT_EXCEPTION_NMI, VMX_EXIT_EXT_INTR, VMX_EXIT_HLT, VMX_EXIT_INVLPG, VMX_EXIT_VMCALL,
+    Vmcs, VmcsLaunchState, VmxError, VmxExitInfo, VmxState,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use mttcg_runner::{MttcgReport, ParallelMttcg};
+pub use mttcg_runner::{
+    MachineParallelReport, MttcgHostHooks, MttcgReport, MttcgTlbShootdownMask,
+    MttcgTrapDisposition, MttcgTrapOutcome, ParallelMttcg, run_machine_chips_parallel,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use net_bridge::FileTapIo;
+pub use net_bridge::{
+    ETH_TYPE_ARP, ETH_TYPE_IPV4, HostNetBackend, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    InMemoryTapIo, NatKey, SLIRP_DEFAULT_DNS_IP, SLIRP_DEFAULT_GATEWAY_IP,
+    SLIRP_DEFAULT_GATEWAY_MAC, SLIRP_DEFAULT_GUEST_IP, SLIRP_DEFAULT_SUBNET_MASK, SlirpConfig,
+    SlirpNatBridge, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TapFrameIo, TapNetBackend,
+    TcpNatState, ipv4_checksum, pump_virtio_net, transport_checksum,
+};
 pub use periph::{
     ABS_X, ABS_Y, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, CLK_REG_DIV_BASE,
     CLK_REG_ENABLE_HI, CLK_REG_ENABLE_LO, ClockGate, EV_ABS, EV_KEY, EV_LED, EV_REL, EV_REP,
@@ -228,11 +269,53 @@ pub use periph::{
     VirtqChain, VirtqDesc, VirtualNetSwitch, ipc_mailbox_pair,
 };
 pub use periph::{
-    GPIO_MMIO_SIZE, GpioController, GpioPinDir, GpioPinEvent, GpioTrigger, I2cBus, I2cDevice,
-    I2cRegDevice, PCI_ECAM_DEFAULT_SIZE, PciBar, PciBarKind, PciBarMapping, PciBdf, PciBus,
-    PciDevice, PciDmaConfig, PciIrqEvent, PciMsiEvent, SpiBus, SpiDevice, SpiMemDevice, SpmiBus,
-    SpmiDevice, SpmiRegDevice,
+    DEFAULT_VSOCK_BUF_ALLOC, DEFAULT_VSOCK_GUEST_CID, LoopbackVsockBackend, LoopbackVsockService,
+    MAX_VSOCK_PAYLOAD, Mem9pFs, NinePBackend, P9_AT_REMOVEDIR, P9_DEFAULT_MSIZE, P9_EACCES,
+    P9_EBADF, P9_EEXIST, P9_EINVAL, P9_EIO, P9_EISDIR, P9_ELOOP, P9_ENOENT, P9_ENOSPC, P9_ENOTDIR,
+    P9_ENOTEMPTY, P9_EOPNOTSUPP, P9_EROFS, P9_MAX_MSIZE, P9_O_CREAT, P9_O_RDONLY, P9_O_RDWR,
+    P9_O_TRUNC, P9_O_WRONLY, P9_QTDIR, P9_QTFILE, P9_RLERROR, P9_TATTACH, P9_TCLUNK, P9_TCREATE,
+    P9_TGETATTR, P9_TLCREATE, P9_TLOPEN, P9_TMKDIR, P9_TREAD, P9_TREADDIR, P9_TSTATFS,
+    P9_TUNLINKAT, P9_TVERSION, P9_TWALK, P9_TWRITE, P9_VERSION_2000L, P9Attr, P9DirEntry, P9Qid,
+    P9StatFs, TRB_TYPE_ADDRESS_DEVICE, TRB_TYPE_CMD_COMPLETION, TRB_TYPE_CONFIGURE_EP,
+    TRB_TYPE_DATA_STAGE, TRB_TYPE_DISABLE_SLOT, TRB_TYPE_ENABLE_SLOT, TRB_TYPE_LINK,
+    TRB_TYPE_NOOP_CMD, TRB_TYPE_NORMAL, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_RESET_EP,
+    TRB_TYPE_SET_TR_DEQ, TRB_TYPE_SETUP_STAGE, TRB_TYPE_STATUS_STAGE, TRB_TYPE_STOP_EP,
+    TRB_TYPE_TRANSFER_EVENT, USB_DESC_CONFIG, USB_DESC_DEVICE, USB_DESC_STRING,
+    USB_HID_REQ_GET_REPORT, USB_REQ_GET_CONFIGURATION, USB_REQ_GET_DESCRIPTOR, USB_REQ_GET_STATUS,
+    USB_REQ_SET_ADDRESS, USB_REQ_SET_CONFIGURATION, UsbBulkPipeDevice, UsbDevice, UsbHidDevice,
+    UsbHidKind, UsbSetupPacket, UsbSpeed, UsbStall, UsbXhci, VIRTIO_9P_F_MOUNT_TAG, VIRTIO_DEV_9P,
+    VIRTIO_DEV_VSOCK, VIRTIO_ID_9P, VIRTIO_ID_VSOCK, VIRTIO_VSOCK_EVENT_LEN,
+    VIRTIO_VSOCK_EVENT_TRANSPORT_RESET, VIRTIO_VSOCK_HDR_LEN, VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+    VIRTIO_VSOCK_OP_CREDIT_UPDATE, VIRTIO_VSOCK_OP_INVALID, VIRTIO_VSOCK_OP_REQUEST,
+    VIRTIO_VSOCK_OP_RESPONSE, VIRTIO_VSOCK_OP_RST, VIRTIO_VSOCK_OP_RW, VIRTIO_VSOCK_OP_SHUTDOWN,
+    VIRTIO_VSOCK_SHUTDOWN_RCV, VIRTIO_VSOCK_SHUTDOWN_SEND, VIRTIO_VSOCK_TYPE_STREAM,
+    VSOCK_CID_HOST, VSOCK_CID_HYPERVISOR, VSOCK_CID_LOCAL, VSOCK_QUEUE_EVENT, VSOCK_QUEUE_RX,
+    VSOCK_QUEUE_TX, Virtio9p, VirtioVsock, VirtioVsockHdr, VirtioVsockPacket, VsockConnKey,
+    VsockConnState, VsockHostBackend, XHCI_CC_NO_SLOTS, XHCI_CC_SHORT_PACKET,
+    XHCI_CC_SLOT_NOT_ENABLED, XHCI_CC_STALL_ERROR, XHCI_CC_SUCCESS, XHCI_CC_TRB_ERROR,
+    XHCI_CMD_HCRST, XHCI_CMD_INTE, XHCI_CMD_RUN, XHCI_DB_BASE, XHCI_MMIO_SIZE, XHCI_OP_BASE,
+    XHCI_PORTS_BASE, XHCI_PORTSC_CCS, XHCI_PORTSC_CSC, XHCI_PORTSC_PEC, XHCI_PORTSC_PED,
+    XHCI_PORTSC_PP, XHCI_PORTSC_PR, XHCI_PORTSC_PRC, XHCI_PORTSC_SPEED_SHIFT, XHCI_RT_BASE,
+    XHCI_STS_EINT, XHCI_STS_HCH, XhciTrb, p9_resp_type,
 };
+pub use periph::{
+    GICR_CTLR_ENABLE_LPIS, GICV3_LPI_MIN_INTID, GITS_BASER_BASE, GITS_BASER_COUNT,
+    GITS_BASER_TYPE_COLLECTION, GITS_BASER_TYPE_DEVICE, GITS_BASER_TYPE_SHIFT, GITS_BASER_VALID,
+    GITS_CBASER, GITS_CREADR, GITS_CTLR, GITS_CTLR_ENABLED, GITS_CTLR_QUIESCENT, GITS_CWRITER,
+    GITS_IIDR, GITS_PIDR2, GITS_SIZE, GITS_TRANSLATER, GITS_TYPER, GicV3Its, ITS_CMD_CLEAR,
+    ITS_CMD_DISCARD, ITS_CMD_INT, ITS_CMD_INV, ITS_CMD_INVALL, ITS_CMD_MAPC, ITS_CMD_MAPD,
+    ITS_CMD_MAPI, ITS_CMD_MAPTI, ITS_CMD_SIZE, ITS_CMD_SYNC, ItsCommand, ItsDeviceEntry,
+    ItsIttEntry,
+};
+pub use periph::{
+    GPIO_MMIO_SIZE, GpioController, GpioPinDir, GpioPinEvent, GpioTrigger, I2cBus, I2cDevice,
+    I2cRegDevice, PCI_CAP_ID_MSI, PCI_ECAM_DEFAULT_SIZE, PCI_MSI_CTRL_64BIT, PCI_MSI_CTRL_ENABLE,
+    PCI_STATUS_CAP_LIST, PciBar, PciBarKind, PciBarMapping, PciBdf, PciBus, PciDevice,
+    PciDmaConfig, PciIrqEvent, PciMsiEvent, SpiBus, SpiDevice, SpiMemDevice, SpmiBus, SpmiDevice,
+    SpmiRegDevice,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use periph::{HostDir9pFs, HostSocketVsockBackend, VsockForwardTarget};
 pub use plugin::{
     GNDLI_PLUGIN_ABI_V1, GNDLI_PLUGIN_ERR_BAD_OFFSET, GNDLI_PLUGIN_ERR_BAD_SIZE,
     GNDLI_PLUGIN_ERR_BUFFER_TOO_SMALL, GNDLI_PLUGIN_ERR_CORRUPT, GNDLI_PLUGIN_ERR_GENERIC,
@@ -255,10 +338,14 @@ pub use smp::{
     SBI_SUCCESS, SbiRet, VcpuCluster, VcpuClusterSnapshot, VcpuState,
 };
 pub use snapshot_v4::{
-    ChipFrameV4, MAX_SNAPSHOT_BYTES, MAX_TOTAL_RAM_BYTES, MEMUSNP_FLAG_QUIESCED, MEMUSNP_MAGIC,
-    MEMUSNP_VERSION, MemPageFrameV4, QuiesceCheck, QuiesceTicket, SmmuFrameV4, SnapshotV4,
-    load_machine_bytes, prepare_quiesce, save_machine_bytes, verify_quiesced,
+    ChipFrameV4, MAX_SNAPSHOT_BYTES, MAX_TOTAL_RAM_BYTES, MEMUSNP_FLAG_DEFLATE,
+    MEMUSNP_FLAG_QUIESCED, MEMUSNP_FLAG_STREAMING, MEMUSNP_MAGIC, MEMUSNP_VERSION, MemPageFrameV4,
+    QuiesceCheck, QuiesceTicket, SmmuFrameV4, SnapshotCompression, SnapshotLimits,
+    SnapshotStreamStats, SnapshotV4, load_machine_bytes, prepare_quiesce, save_machine_bytes,
+    verify_quiesced,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use snapshot_v4::{load_machine_stream_file, save_machine_stream_file};
 pub use soc::{
     CoreFuzzConfig, CoreFuzzDriver, CoreFuzzRunResult, CoreIntrospection, CoreResetOptions,
     PeerStepPolicy, RegInit,

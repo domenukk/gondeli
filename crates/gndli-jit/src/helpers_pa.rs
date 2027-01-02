@@ -24,6 +24,7 @@ use crate::helpers::{
     helper_mem_store_quad, helper_mem_store_span, helper_sdiv128, helper_shadow_load,
     helper_shadow_store, helper_space_load, helper_space_store, helper_zero_cache_line,
 };
+use crate::helpers_sysop::{helper_csr_read, helper_csr_write};
 
 /// Table of void-return `PreserveAll` helper trampolines referenced by `ShadowJitFrame::pa_helpers`.
 #[repr(C)]
@@ -41,6 +42,8 @@ pub(crate) struct PaJitHelpers {
     pub(crate) store_span: unsafe extern "C" fn(*mut JitContext, u64, u32, u32),
     pub(crate) udiv128: unsafe extern "C" fn(*mut JitContext, u64, u64, u64),
     pub(crate) sdiv128: unsafe extern "C" fn(*mut JitContext, u64, u64, u64),
+    pub(crate) csr_read: unsafe extern "C" fn(*mut JitContext, u32, u64, u32),
+    pub(crate) csr_write: unsafe extern "C" fn(*mut JitContext, u32, u64, u64, u32),
 }
 
 /// Static immutable [`PaJitHelpers`] table installed into every `ShadowJitFrame` on `x86_64` Unix.
@@ -58,6 +61,8 @@ pub(crate) static PA_JIT_HELPERS: PaJitHelpers = PaJitHelpers {
     store_span: pa_mem_store_span,
     udiv128: pa_udiv128,
     sdiv128: pa_sdiv128,
+    csr_read: pa_csr_read,
+    csr_write: pa_csr_write,
 };
 
 /// Context passed to [`emit_pa_call`] carrying pointer type and VM alias-region flags.
@@ -97,6 +102,8 @@ pub(crate) fn emit_pa_call<const OFF: usize>(
         assert!(shadow_frame_off::STORE_SPAN > shadow_frame_off::STORE_QUAD);
         assert!(shadow_frame_off::UDIV128 > shadow_frame_off::STORE_SPAN);
         assert!(shadow_frame_off::SDIV128 > shadow_frame_off::UDIV128);
+        assert!(shadow_frame_off::CSR_READ > shadow_frame_off::SDIV128);
+        assert!(shadow_frame_off::CSR_WRITE > shadow_frame_off::CSR_READ);
     }
     let pa_off = const {
         match OFF {
@@ -113,6 +120,8 @@ pub(crate) fn emit_pa_call<const OFF: usize>(
             shadow_frame_off::STORE_SPAN => offset_of!(PaJitHelpers, store_span),
             shadow_frame_off::UDIV128 => offset_of!(PaJitHelpers, udiv128),
             shadow_frame_off::SDIV128 => offset_of!(PaJitHelpers, sdiv128),
+            shadow_frame_off::CSR_READ => offset_of!(PaJitHelpers, csr_read),
+            shadow_frame_off::CSR_WRITE => offset_of!(PaJitHelpers, csr_write),
             _ => panic!("unsupported helper offset for PreserveAll trampoline"),
         }
     };
@@ -320,3 +329,5 @@ preserve_all_trampoline!(pa_zero_cache_line, helper_zero_cache_line, (ctx: *mut 
 preserve_all_trampoline!(pa_mem_load_pair, helper_mem_load_pair, (ctx: *mut JitContext, addr: u64));
 preserve_all_trampoline!(pa_mem_store_quad, helper_mem_store_quad, (ctx: *mut JitContext, addr: u64, w0: u64, w1: u64, w2: u64, w3: u64));
 preserve_all_trampoline!(pa_mem_store_span, helper_mem_store_span, (ctx: *mut JitContext, addr: u64, src_unique: u32, byte_len: u32));
+preserve_all_trampoline!(pa_csr_read, helper_csr_read, (ctx: *mut JitContext, space: u32, byte_offset: u64, size: u32));
+preserve_all_trampoline!(pa_csr_write, helper_csr_write, (ctx: *mut JitContext, space: u32, byte_offset: u64, value: u64, size: u32));

@@ -13,8 +13,7 @@ use cit::SlabPoolClass;
 use cit::{CodePointerHandle64, DynamicL1Cache, ExecutableSlabSlot, FunctionKind, JitPageArena};
 use gndli_core::{Address, AddressSpaceId, FastHasher};
 use gndli_emu::Emulator;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
-use gndli_sleigh::{ContextState, DecodedInst, PcodeOp};
+use gndli_sleigh::{ContextState, DecodedInst, IsaInfo, PcodeInst, PcodeOp};
 
 use crate::abi::{CompactBlockKey, JitStats};
 use crate::error::JitError;
@@ -28,6 +27,7 @@ pub(crate) const DEFAULT_L1_CACHE_SLOTS: usize = 2_048;
 pub(crate) struct L1Entry {
     pub(crate) cpt_handle: CodePointerHandle64,
     pub(crate) tier: ExecTier,
+    pub(crate) pinned_abi: crate::pinned_abi::PinnedAbiId,
     pub(crate) insn_count: u16,
     pub(crate) pcode_ops: usize,
     pub(crate) min_regs_bytes: usize,
@@ -39,6 +39,7 @@ pub(crate) struct L1Entry {
 struct L1Slot {
     cpt_handle: CodePointerHandle64,
     tier: ExecTier,
+    pinned_abi: crate::pinned_abi::PinnedAbiId,
     insn_count: u16,
     pcode_ops: usize,
     min_regs_bytes: usize,
@@ -52,6 +53,7 @@ impl L1Slot {
         Self {
             cpt_handle: e.cpt_handle,
             tier: e.tier,
+            pinned_abi: e.pinned_abi,
             insn_count: e.insn_count,
             pcode_ops: e.pcode_ops,
             min_regs_bytes: e.min_regs_bytes,
@@ -65,6 +67,7 @@ impl L1Slot {
         L1Entry {
             cpt_handle: self.cpt_handle,
             tier: self.tier,
+            pinned_abi: self.pinned_abi,
             insn_count: self.insn_count,
             pcode_ops: self.pcode_ops,
             min_regs_bytes: self.min_regs_bytes,
@@ -235,7 +238,7 @@ pub(crate) fn build_bp_trampoline(
 /// from `Emulator`'s verified shared decode cache into `insts` (reusing its allocation across
 /// compiles, zero `DecodedInst` clones, zero duplicate fetches), permitting bounded lookahead
 /// across up to 2 early-exit `CBranch`es between paired exclusive loads and stores.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+#[cfg(feature = "cranelift")]
 pub(crate) fn lift_shared_block_into(
     emu: &mut Emulator,
     start: Address,
@@ -243,15 +246,28 @@ pub(crate) fn lift_shared_block_into(
     max_insns: usize,
     insts: &mut Vec<Arc<DecodedInst>>,
 ) -> Result<u64, JitError> {
+    lift_shared_block_with_opts(emu, start, start_ctx, max_insns, false, insts)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+pub(crate) fn lift_shared_block_with_opts(
+    emu: &mut Emulator,
+    start: Address,
+    start_ctx: ContextState,
+    max_insns: usize,
+    allow_arm_excl: bool,
+    insts: &mut Vec<Arc<DecodedInst>>,
+) -> Result<u64, JitError> {
     const MAX_EXCL_LOOKAHEAD: u8 = 12;
     const MAX_EXCL_CBRANCHES: u8 = 2;
 
     let const_space = emu.isa_info().const_space;
     let arch = emu.isa_info().arch;
+    let is_arm_arch = matches!(arch, gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb);
     let track_excl = matches!(
         arch,
         gndli_core::ArchId::Aarch64 | gndli_core::ArchId::Riscv64
-    );
+    ) || (allow_arm_excl && is_arm_arch);
     insts.clear();
     let mut cur_addr = start;
     let mut cur_ctx = start_ctx;
@@ -260,7 +276,8 @@ pub(crate) fn lift_shared_block_into(
     let mut first_cbranch_idx: Option<usize> = None;
     let mut earliest_fwd_exit: Option<u64> = None;
 
-    for _ in 0..max_insns.max(1) {
+    let limit = max_insns.max(1);
+    while insts.len() < limit {
         if !insts.is_empty() && emu.has_breakpoint(cur_addr) {
             break;
         }
@@ -286,6 +303,27 @@ pub(crate) fn lift_shared_block_into(
         let is_term = decoded_terminates_block(&decoded, const_space);
 
         if track_excl {
+            if is_arm_arch
+                && open_excl_rem > 0
+                && !is_term
+                && decoded.mnemonic.eq_ignore_ascii_case("it")
+                && next_ctx != start_ctx
+                && insts.len() + 2 <= limit
+                && !emu.has_breakpoint(next_addr)
+                && let Ok(st_dec) = emu.decode_at_shared(next_addr, next_ctx)
+                && is_excl_store_mnemonic(arch, &st_dec.mnemonic)
+                && st_dec.next_context == start_ctx
+                && !decoded_terminates_block(&st_dec, const_space)
+            {
+                let st_next = st_dec.fallthrough_addr();
+                insts.push(decoded);
+                insts.push(st_dec);
+                cur_addr = st_next;
+                cur_ctx = start_ctx;
+                open_excl_rem = 0;
+                first_cbranch_idx = None;
+                continue;
+            }
             if is_excl_store_mnemonic(arch, &decoded.mnemonic) {
                 insts.push(decoded);
                 cur_addr = next_addr;
@@ -308,7 +346,8 @@ pub(crate) fn lift_shared_block_into(
         }
 
         if is_term {
-            let allow_early_exit = open_excl_rem > 0
+            let allow_early_exit = !is_arm_arch
+                && open_excl_rem > 0
                 && open_excl_cbranches < MAX_EXCL_CBRANCHES
                 && next_ctx == start_ctx;
             let early_target = allow_early_exit
@@ -395,8 +434,10 @@ pub(crate) fn apply_smc_cooldown(
         return desired;
     }
     let shift = churn.saturating_sub(1).saturating_mul(2).min(10);
-    let min_t1 = 4u64 << shift.min(8);
-    let min_t2 = 8u64 << shift;
+    let min_t1 = 8u64 << shift.min(8);
+    // Tier-2 Cranelift compiles are ~100x heavier than Tier-0/Tier-1 on actively-patched SMC
+    // sites, so hold Tier-2 back until mutation settles while hot unpacked loops still promote.
+    let min_t2 = 256u64 << shift;
     match desired {
         ExecTier::Tier2 if hits < min_t2 => {
             if allow_t1 && hits >= min_t1 {
@@ -516,47 +557,7 @@ pub(crate) fn unpack_reg_shadow(shadow: &mut gndli_emu::ShadowState, min_regs: u
     shadow.recompute_reg_mask();
 }
 
-#[cfg(all(target_arch = "aarch64", not(target_os = "windows")))]
-/// # Safety
-/// Same contract as calling `entry_fn(ctx)` in `JitEngine::run_native`; for `ExecTier::Tier2`,
-/// `entry_fn` must obey Cranelift `0.138` AArch64 `CallConv::Tail` (arg 0 and ret 0 in `x2`,
-/// AAPCS64 callee-saved registers preserved).
-#[inline]
-pub(crate) unsafe fn invoke_jit_entry(
-    entry_fn: crate::abi::JitEntryFn,
-    tier: ExecTier,
-    ctx: *mut crate::abi::JitContext,
-) -> u32 {
-    if tier == ExecTier::Tier2 {
-        let mut x2_val: usize = ctx.addr();
-        // SAFETY: Cranelift 0.138 `CallConv::Tail` on AArch64 passes arg 0 in `x2`, returns
-        // result 0 in `x2`, and preserves AAPCS64 callee-saved registers.
-        unsafe {
-            core::arch::asm!(
-                "blr {entry}",
-                entry = in(reg) (entry_fn as usize),
-                inout("x2") x2_val,
-                clobber_abi("C"),
-            );
-        }
-        return x2_val as u32;
-    }
-    // SAFETY: Non-Tier-2 entries obey the standard C ABI.
-    unsafe { entry_fn(ctx) }
-}
-
-/// # Safety
-/// Caller upholds the `JitEntryFn` C-ABI contract.
-#[cfg(not(all(target_arch = "aarch64", not(target_os = "windows"))))]
-#[inline]
-pub(crate) unsafe fn invoke_jit_entry(
-    entry_fn: crate::abi::JitEntryFn,
-    _tier: ExecTier,
-    ctx: *mut crate::abi::JitContext,
-) -> u32 {
-    // SAFETY: Caller upholds the `JitEntryFn` C-ABI contract.
-    unsafe { entry_fn(ctx) }
-}
+pub(crate) use crate::pinned_abi::invoke_jit_entry;
 
 /// Synchronizes `emu`'s default-space software breakpoints into `cache`'s patchable hook sites,
 /// returning `true` when any breakpoint was added or removed.
@@ -748,38 +749,6 @@ pub(crate) fn sync_emu_mode<T: Copy + PartialEq>(
     *last = Some(cur);
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn into_chain_exits(
-    resolved: Vec<crate::tier1_x86::ResolvedChainExit>,
-) -> Vec<crate::runtime::ChainExit> {
-    resolved
-        .into_iter()
-        .map(|e| crate::runtime::ChainExit {
-            target_pc: e.target_pc,
-            patch_offset: e.patch_offset,
-            kind: e.kind,
-            fallback_offset: e.fallback_offset,
-            linked_target: None,
-        })
-        .collect()
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn into_chain_exits(
-    resolved: Vec<crate::tier1_a64::ResolvedChainExit>,
-) -> Vec<crate::runtime::ChainExit> {
-    resolved
-        .into_iter()
-        .map(|e| crate::runtime::ChainExit {
-            target_pc: e.target_pc,
-            patch_offset: e.patch_offset,
-            kind: e.kind,
-            fallback_offset: e.fallback_offset,
-            linked_target: None,
-        })
-        .collect()
-}
-
 #[cfg(feature = "cranelift")]
 pub(crate) fn tier2_into_chain_exits(
     resolved: Vec<crate::tier2_stubs::Tier2ChainExit>,
@@ -818,6 +787,11 @@ fn is_excl_load_mnemonic(arch: gndli_core::ArchId, mnem: &str) -> bool {
                 || mnem.eq_ignore_ascii_case("ldaxp")
         }
         gndli_core::ArchId::Riscv64 => starts_with_ci(mnem, "lr.w") || starts_with_ci(mnem, "lr.d"),
+        gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb => {
+            mnem.eq_ignore_ascii_case("ldrex")
+                || mnem.eq_ignore_ascii_case("ldrexb")
+                || mnem.eq_ignore_ascii_case("ldrexh")
+        }
         _ => false,
     }
 }
@@ -836,6 +810,12 @@ fn is_excl_store_mnemonic(arch: gndli_core::ArchId, mnem: &str) -> bool {
                 || mnem.eq_ignore_ascii_case("stlxp")
         }
         gndli_core::ArchId::Riscv64 => starts_with_ci(mnem, "sc.w") || starts_with_ci(mnem, "sc.d"),
+        gndli_core::ArchId::Arm | gndli_core::ArchId::Thumb => {
+            let base = mnem.split('.').next().unwrap_or(mnem);
+            base.eq_ignore_ascii_case("strex")
+                || base.eq_ignore_ascii_case("strexb")
+                || base.eq_ignore_ascii_case("strexh")
+        }
         _ => false,
     }
 }
@@ -925,4 +905,244 @@ fn decoded_terminates_block(
         }
     }
     false
+}
+
+pub(crate) fn is_arm_excl_store_mnem(mnem: &str, is_it_pred: bool) -> bool {
+    let base = if is_it_pred {
+        let Some((b, cond)) = mnem.split_once('.') else {
+            return false;
+        };
+        if cond.is_empty() {
+            return false;
+        }
+        b
+    } else {
+        mnem
+    };
+    base.eq_ignore_ascii_case("strex")
+        || base.eq_ignore_ascii_case("strexb")
+        || base.eq_ignore_ascii_case("strexh")
+}
+
+pub(crate) fn is_callother_named(op: &PcodeInst, isa: &IsaInfo, want: &str) -> bool {
+    if op.op != PcodeOp::CallOther {
+        return false;
+    }
+    let uid = op.user_op.or_else(|| {
+        op.inputs
+            .first()
+            .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
+    });
+    uid.and_then(|u| isa.user_op_name(u)) == Some(want)
+}
+
+fn resolve_arm_addr_vn(
+    vn: gndli_core::Varnode,
+    isa: &IsaInfo,
+    aliases: &[(gndli_core::Varnode, u64, u32)],
+) -> Option<(u64, u32)> {
+    if vn.space == isa.register_space && vn.size == 4 {
+        return Some((vn.offset, 0));
+    }
+    aliases
+        .iter()
+        .rev()
+        .find(|&&(k, _, _)| k == vn)
+        .map(|&(_, rn, imm)| (rn, imm))
+}
+
+fn track_arm_addr_op(
+    op: &PcodeInst,
+    isa: &IsaInfo,
+    aliases: &mut Vec<(gndli_core::Varnode, u64, u32)>,
+) {
+    let Some(out) = op.output else {
+        return;
+    };
+    if out.space != isa.unique_space || out.size != 4 {
+        return;
+    }
+    match op.op {
+        PcodeOp::Copy => {
+            if let Some(&inp) = op.inputs.first()
+                && let Some((rn, imm)) = resolve_arm_addr_vn(inp, isa, aliases)
+            {
+                aliases.push((out, rn, imm));
+            }
+        }
+        PcodeOp::IntAdd => {
+            if let (Some(&a), Some(&b)) = (op.inputs.first(), op.inputs.get(1)) {
+                if b.space == isa.const_space
+                    && let Some((rn, imm)) = resolve_arm_addr_vn(a, isa, aliases)
+                {
+                    aliases.push((out, rn, imm.wrapping_add(b.offset as u32)));
+                } else if a.space == isa.const_space
+                    && let Some((rn, imm)) = resolve_arm_addr_vn(b, isa, aliases)
+                {
+                    aliases.push((out, rn, imm.wrapping_add(a.offset as u32)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn reg_overlaps_u32(
+    vn: gndli_core::Varnode,
+    reg_space: AddressSpaceId,
+    rn_off: u64,
+) -> bool {
+    vn.space == reg_space
+        && vn.offset < rn_off.saturating_add(4)
+        && rn_off < vn.offset.saturating_add(u64::from(vn.size))
+}
+
+pub(crate) fn arm_excl_load_info(dec: &DecodedInst, isa: &IsaInfo) -> Option<(u64, u32, u32)> {
+    let is_ld = dec.mnemonic.eq_ignore_ascii_case("ldrex")
+        || dec.mnemonic.eq_ignore_ascii_case("ldrexb")
+        || dec.mnemonic.eq_ignore_ascii_case("ldrexh");
+    if !is_ld || dec.delay_slot_bytes != 0 || !dec.context_commits.is_empty() {
+        return None;
+    }
+    let (mut aliases, mut excl_addr, mut load_info) = (Vec::new(), None, None);
+    for op in &dec.ops {
+        track_arm_addr_op(op, isa, &mut aliases);
+        match op.op {
+            PcodeOp::CallOther => {
+                if !is_callother_named(op, isa, "ExclusiveAccess") || excl_addr.is_some() {
+                    return None;
+                }
+                excl_addr = Some(resolve_arm_addr_vn(*op.inputs.get(1)?, isa, &aliases)?);
+            }
+            PcodeOp::Load => {
+                let out = op.output?;
+                if load_info.is_some()
+                    || op.target_space != Some(isa.default_space)
+                    || !matches!(out.size, 1 | 2 | 4)
+                {
+                    return None;
+                }
+                let (rn, imm) = resolve_arm_addr_vn(*op.inputs.get(1)?, isa, &aliases)?;
+                load_info = Some((rn, imm, out.size));
+            }
+            PcodeOp::Store
+            | PcodeOp::Branch
+            | PcodeOp::CBranch
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::BranchInd
+            | PcodeOp::Return => return None,
+            _ => {}
+        }
+    }
+    let (rn, imm, load_bytes) = load_info?;
+    if excl_addr != Some((rn, imm))
+        || dec.ops.iter().any(|op| {
+            op.output
+                .is_some_and(|o| reg_overlaps_u32(o, isa.register_space, rn))
+        })
+    {
+        return None;
+    }
+    Some((rn, imm, load_bytes))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn arm_excl_store_match(
+    dec: &DecodedInst,
+    isa: &IsaInfo,
+    rn_off: u64,
+    imm: u32,
+    load_bytes: u32,
+    is_it_pred: bool,
+) -> Option<(Option<usize>, usize, usize)> {
+    if !is_arm_excl_store_mnem(&dec.mnemonic, is_it_pred)
+        || dec.delay_slot_bytes != 0
+        || !dec.context_commits.is_empty()
+    {
+        return None;
+    }
+    let inst_next = dec.fallthrough_addr().offset & 0xffff_ffff;
+    let is_skip = |op: &PcodeInst| -> bool {
+        op.op == PcodeOp::CBranch
+            && op
+                .inputs
+                .first()
+                .is_some_and(|t| t.space == dec.addr.space && (t.offset & 0xffff_ffff) == inst_next)
+    };
+    let (it_cb_idx, body_start) = if is_it_pred {
+        let pos = dec.ops.iter().position(is_skip)?;
+        if dec.ops[..pos].iter().any(|op| {
+            crate::tier1_cache::is_arm_excl_disallowed_op(op.op)
+                || op.output.is_some_and(|o| o.space == isa.register_space)
+        }) {
+            return None;
+        }
+        (Some(pos), pos + 1)
+    } else {
+        (None, 0)
+    };
+    let (mut aliases, mut has_ex, mut not_acc_vn, mut fail_cb_idx, mut store_cnt) =
+        (Vec::new(), None, None, None, 0usize);
+    for (rel_idx, op) in dec.ops[body_start..].iter().enumerate() {
+        let idx = body_start + rel_idx;
+        track_arm_addr_op(op, isa, &mut aliases);
+        match op.op {
+            PcodeOp::CallOther => {
+                if !is_callother_named(op, isa, "hasExclusiveAccess") || has_ex.is_some() {
+                    return None;
+                }
+                let out = op.output?;
+                if resolve_arm_addr_vn(*op.inputs.get(1)?, isa, &aliases) != Some((rn_off, imm)) {
+                    return None;
+                }
+                has_ex = Some((idx, out));
+            }
+            PcodeOp::BoolNegate => {
+                if let (Some(out), Some(&inp), Some((_, acc))) =
+                    (op.output, op.inputs.first(), has_ex)
+                    && inp == acc
+                {
+                    not_acc_vn = Some(out);
+                }
+            }
+            PcodeOp::IntEqual => {
+                if let (Some(out), Some(&a), Some(&b), Some((_, acc))) =
+                    (op.output, op.inputs.first(), op.inputs.get(1), has_ex)
+                    && ((a == acc && b.space == isa.const_space && b.offset == 0)
+                        || (b == acc && a.space == isa.const_space && a.offset == 0))
+                {
+                    not_acc_vn = Some(out);
+                }
+            }
+            PcodeOp::CBranch => {
+                if fail_cb_idx.is_some() || !is_skip(op) || op.inputs.get(1).copied() != not_acc_vn
+                {
+                    return None;
+                }
+                fail_cb_idx = Some(idx);
+            }
+            PcodeOp::Store => {
+                let (&ptr, &val) = (op.inputs.get(1)?, op.inputs.get(2)?);
+                if fail_cb_idx.is_none()
+                    || op.target_space != Some(isa.default_space)
+                    || ptr.space != isa.unique_space
+                    || val.size != load_bytes
+                    || resolve_arm_addr_vn(ptr, isa, &aliases) != Some((rn_off, imm))
+                {
+                    return None;
+                }
+                store_cnt += 1;
+            }
+            PcodeOp::Load
+            | PcodeOp::Branch
+            | PcodeOp::Call
+            | PcodeOp::CallInd
+            | PcodeOp::BranchInd
+            | PcodeOp::Return => return None,
+            _ => {}
+        }
+    }
+    let (has_ex_idx, _) = has_ex?;
+    (store_cnt == 1).then_some((it_cb_idx, has_ex_idx, fail_cb_idx?))
 }

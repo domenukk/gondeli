@@ -46,6 +46,12 @@ pub struct SandboxPolicy {
     pub reject_symlinks: bool,
     /// Pass `SECCOMP_FILTER_FLAG_TSYNC` so the filter applies across all threads (default `true`).
     pub tsync: bool,
+    /// Optional OS address-space / memory ceiling in bytes (`RLIMIT_AS` / Job memory limit).
+    pub max_as_bytes: Option<u64>,
+    /// Optional OS CPU time ceiling in seconds (`RLIMIT_CPU` / Job user-time limit).
+    pub max_cpu_secs: Option<u64>,
+    /// Optional OS open file descriptor ceiling (`RLIMIT_NOFILE`).
+    pub max_nofile: Option<u64>,
 }
 
 impl Default for SandboxPolicy {
@@ -59,15 +65,34 @@ impl Default for SandboxPolicy {
             require_landlock: true,
             reject_symlinks: true,
             tsync: true,
+            max_as_bytes: None,
+            max_cpu_secs: None,
+            max_nofile: None,
         }
     }
 }
 
 impl SandboxPolicy {
-    /// Validate that every configured path is non-empty and free of interior NUL bytes.
+    /// Validate that every configured path is non-empty and free of interior NUL bytes,
+    /// and that any configured resource limit is strictly positive.
     pub fn validate(&self) -> Result<(), SandboxError> {
         for path in self.ro_paths.iter().chain(self.rw_paths.iter()) {
             validate_path(path)?;
+        }
+        if self.max_as_bytes == Some(0) {
+            return Err(SandboxError::Usage(
+                "max_as_bytes must be > 0 when specified".to_string(),
+            ));
+        }
+        if self.max_cpu_secs == Some(0) {
+            return Err(SandboxError::Usage(
+                "max_cpu_secs must be > 0 when specified".to_string(),
+            ));
+        }
+        if self.max_nofile == Some(0) {
+            return Err(SandboxError::Usage(
+                "max_nofile must be > 0 when specified".to_string(),
+            ));
         }
         Ok(())
     }

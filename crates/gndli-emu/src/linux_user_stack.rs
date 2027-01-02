@@ -182,6 +182,20 @@ pub(crate) const fn align_up(val: u64, align: u64) -> u64 {
     }
 }
 
+/// Checked upward alignment to `align` (returns `None` on overflow or `align == 0`).
+#[inline]
+pub(crate) const fn align_up_checked(val: u64, align: u64) -> Option<u64> {
+    if align == 0 {
+        return None;
+    }
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
 /// Set the TLS pointer register appropriate for `arch` directly on `cpu`.
 pub fn set_tls_pointer(cpu: &mut CpuState, isa: &IsaInfo, addr: u64) {
     match isa.arch {

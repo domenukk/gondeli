@@ -10,8 +10,8 @@ use gndli_core::{Address, AddressSpaceId, MmuMode};
 use super::shared_ram::SharedRamAttachment;
 use super::shared_route::overlaps_any_shared;
 use super::{
-    PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PagePerm, ReadTlbEntry, SoftMmu, SpaceMem, WriteTlbEntry,
-    checked_end,
+    L1_MASK, L1_SHIFT, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PagePerm, ReadTlbEntry, SoftMmu, SpaceMem,
+    WriteTlbEntry, checked_end,
 };
 use crate::error::{MemAccessFault, MemFaultKind};
 
@@ -43,6 +43,21 @@ pub struct VaTranslation {
     pub writable: bool,
     /// Whether the mapping permits instruction fetch.
     pub executable: bool,
+}
+
+impl VaTranslation {
+    /// Log2 of the leaf mapping size in bytes (`12` for `4 KiB`, `14` for `16 KiB`, `16` for
+    /// `64 KiB`, `20` for `1 MiB`, `21` for `2 MiB`, `30` for `1 GiB`).
+    #[inline]
+    #[must_use]
+    pub const fn page_shift(self) -> u8 {
+        let sz = if self.page_size < PAGE_SIZE as u64 {
+            PAGE_SIZE as u64
+        } else {
+            self.page_size
+        };
+        sz.trailing_zeros() as u8
+    }
 }
 
 /// Callback reading physical bytes during a [`VaTranslator`] page-table walk.
@@ -152,19 +167,19 @@ impl SoftMmu {
             let pfn = cursor >> PAGE_SHIFT;
             let page_off = (cursor & PAGE_MASK) as usize;
             let count = ((end - cursor) as usize).min(PAGE_SIZE - page_off);
-            let Some((page, and, _)) = self
+            let Some(view) = self
                 .spaces
                 .get(&addr.space)
-                .and_then(|s| s.get_page_slot(pfn))
+                .and_then(|s| s.get_page_view(pfn))
             else {
                 return Err(MemAccessFault::Fault {
                     addr: Address::new(addr.space, cursor),
                     kind: MemFaultKind::Unmapped,
                 });
             };
-            if (and & PagePerm::MAP.bits()) == 0 {
+            if (view.and & PagePerm::MAP.bits()) == 0 {
                 for i in 0..count {
-                    if (page.perm[page_off + i] & PagePerm::MAP.bits()) == 0 {
+                    if (view.perm[page_off + i] & PagePerm::MAP.bits()) == 0 {
                         return Err(MemAccessFault::Fault {
                             addr: Address::new(addr.space, cursor + i as u64),
                             kind: MemFaultKind::Unmapped,
@@ -191,16 +206,28 @@ impl SoftMmu {
             let page_off = (cursor & PAGE_MASK) as usize;
             let count = ((end - cursor) as usize).min(PAGE_SIZE - page_off);
             let slice = &data[src_off..src_off + count];
-            self.mutate_page(addr.space, pfn, false, |page, and, or| {
-                page.data[page_off..page_off + count].copy_from_slice(slice);
-                page.perm[page_off..page_off + count]
-                    .iter_mut()
-                    .for_each(|p| *p |= PagePerm::INIT.bits());
-                *or |= PagePerm::INIT.bits();
-                if count == PAGE_SIZE {
-                    *and |= PagePerm::INIT.bits();
-                }
-            });
+            if self
+                .try_write_huge_in_place(
+                    addr.space,
+                    pfn,
+                    page_off,
+                    slice,
+                    true,
+                    data.len() >= 256 * 1024,
+                )
+                .is_none()
+            {
+                self.mutate_page(addr.space, pfn, false, |page, and, or| {
+                    page.data[page_off..page_off + count].copy_from_slice(slice);
+                    page.perm[page_off..page_off + count]
+                        .iter_mut()
+                        .for_each(|p| *p |= PagePerm::INIT.bits());
+                    *or |= PagePerm::INIT.bits();
+                    if count == PAGE_SIZE {
+                        *and |= PagePerm::INIT.bits();
+                    }
+                });
+            }
             cursor += count as u64;
             src_off += count;
         }
@@ -351,8 +378,9 @@ impl SoftMmu {
         }
         self.spaces
             .get(&space)
-            .and_then(|s| s.get_page_slot(phys_pfn))
-            .is_some_and(|(_, and, _)| (and & req) == req)
+            .and_then(|s| s.chunks.get(&(phys_pfn >> L1_SHIFT)))
+            .and_then(|c| c.perm_summary((phys_pfn & L1_MASK) as usize))
+            .is_some_and(|(and, _or)| (and & req) == req)
     }
 
     pub(super) fn check_mte_and_strip(
@@ -377,11 +405,31 @@ impl SoftMmu {
         Ok(Address::new(addr.space, untagged))
     }
 
+    #[inline]
+    fn record_phys_fault(
+        &mut self,
+        va_base: Address,
+        pa_base: u64,
+        err: MemAccessFault,
+    ) -> MemAccessFault {
+        if let MemAccessFault::Fault { addr: fault_pa, .. } = err {
+            let delta = fault_pa.offset.saturating_sub(pa_base);
+            self.last_phys_fault_va = Some(Address::new(
+                va_base.space,
+                va_base.offset.wrapping_add(delta),
+            ));
+        }
+        err
+    }
+
     pub(super) fn read_bytes_checked(
         &mut self,
         addr: Address,
         buf: &mut [u8],
     ) -> Result<(), MemAccessFault> {
+        if self.last_phys_fault_va.is_some() {
+            self.last_phys_fault_va = None;
+        }
         let eff = if self.mte_enabled {
             self.check_mte_and_strip(addr, buf.len() as u64)?
         } else {
@@ -408,10 +456,44 @@ impl SoftMmu {
                 && entry.mmu_mode == mode
                 && (entry.uniform_and & req) == req
                 && (entry.uniform_or & watch) == 0
-                && let Some(page) = entry.page.as_ref()
             {
-                buf[dst_off..dst_off + count]
-                    .copy_from_slice(&page.data[page_off..page_off + count]);
+                if let Some(page) = entry.page.as_ref() {
+                    buf[dst_off..dst_off + count]
+                        .copy_from_slice(&page.data[page_off..page_off + count]);
+                    cursor += count as u64;
+                    dst_off += count;
+                    continue;
+                }
+                if let Some(view) = self
+                    .spaces
+                    .get(&eff.space)
+                    .and_then(|s| s.get_page_view(entry.phys_pfn))
+                {
+                    buf[dst_off..dst_off + count]
+                        .copy_from_slice(&view.data[page_off..page_off + count]);
+                    cursor += count as u64;
+                    dst_off += count;
+                    continue;
+                }
+            }
+            let s = self.tlb_meta.shared_va_tlb[idx];
+            if s.valid
+                && s.space == eff.space
+                && s.pfn == vpn_pfn
+                && s.mmu_mode == mode
+                && s.readable
+            {
+                let pa = Address::new(eff.space, (s.phys_pfn << PAGE_SHIFT) | (page_off as u64));
+                let va = Address::new(eff.space, cursor);
+                if let Err(err) = self.read_bytes_ro_inner(
+                    pa,
+                    &mut buf[dst_off..dst_off + count],
+                    req,
+                    watch,
+                    true,
+                ) {
+                    return Err(self.record_phys_fault(va, pa.offset, err));
+                }
                 cursor += count as u64;
                 dst_off += count;
                 continue;
@@ -419,17 +501,22 @@ impl SoftMmu {
             let va = Address::new(eff.space, cursor);
             let tr = self.translate_va(va, VaAccess::Read)?;
             let pa = Address::new(eff.space, tr.paddr);
-            self.read_bytes_ro_inner(pa, &mut buf[dst_off..dst_off + count], req, watch, true)?;
+            if let Err(err) =
+                self.read_bytes_ro_inner(pa, &mut buf[dst_off..dst_off + count], req, watch, true)
+            {
+                return Err(self.record_phys_fault(va, tr.paddr, err));
+            }
             let phys_pfn = tr.paddr >> PAGE_SHIFT;
-            if !self.pfn_overlaps_shared_ram(eff.space, phys_pfn)
-                && let Some((page, and, or)) = self
-                    .spaces
-                    .get(&eff.space)
-                    .and_then(|s| s.get_page_slot(phys_pfn))
-                && (and & req) == req
+            if self.pfn_overlaps_shared_ram(eff.space, phys_pfn) {
+                self.record_shared_va_tlb(idx, eff.space, vpn_pfn, phys_pfn, mode, VaAccess::Read);
+                self.has_paged_tlb = true;
+            } else if let Some((page_opt, and, or)) = self.spaces.get(&eff.space).and_then(|s| {
+                let view = s.get_page_view(phys_pfn)?;
+                let p = s.get_page_slot(phys_pfn).map(|(pg, _, _)| Arc::clone(pg));
+                Some((p, view.and, view.or))
+            }) && (and & req) == req
                 && (or & watch) == 0
             {
-                let cloned = Arc::clone(page);
                 self.set_read_tlb(
                     idx,
                     ReadTlbEntry {
@@ -440,7 +527,8 @@ impl SoftMmu {
                         valid: true,
                         uniform_and: and,
                         uniform_or: or,
-                        page: Some(cloned),
+                        page_shift: tr.page_shift(),
+                        page: page_opt,
                     },
                 );
                 self.has_paged_tlb = true;
@@ -456,6 +544,9 @@ impl SoftMmu {
         addr: Address,
         data: &[u8],
     ) -> Result<(), MemAccessFault> {
+        if self.last_phys_fault_va.is_some() {
+            self.last_phys_fault_va = None;
+        }
         let eff = if self.mte_enabled {
             self.check_mte_and_strip(addr, data.len() as u64)?
         } else {
@@ -482,10 +573,24 @@ impl SoftMmu {
                 && (w.uniform_or & (watch | code)) == 0
             {
                 let pa = (w.phys_pfn << PAGE_SHIFT) | (first_off as u64);
-                return self.write_bytes_slow(Address::new(eff.space, pa), data);
+                return self
+                    .write_bytes_slow(Address::new(eff.space, pa), data)
+                    .map_err(|err| self.record_phys_fault(eff, pa, err));
+            }
+            let s = self.tlb_meta.shared_va_tlb[idx];
+            if s.valid
+                && s.space == eff.space
+                && s.pfn == vpn_pfn
+                && s.mmu_mode == mode
+                && s.writable
+            {
+                let pa = (s.phys_pfn << PAGE_SHIFT) | (first_off as u64);
+                return self
+                    .write_bytes_slow(Address::new(eff.space, pa), data)
+                    .map_err(|err| self.record_phys_fault(eff, pa, err));
             }
         }
-        let mut spans: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let mut spans: Vec<(u64, u64, u64, usize, usize, u8)> = Vec::new();
         let mut cursor = eff.offset;
         let mut off_in_data = 0usize;
         while off_in_data < data.len() {
@@ -500,23 +605,40 @@ impl SoftMmu {
                     kind: MemFaultKind::PermissionDenied,
                 });
             }
-            self.validate_write_phys(Address::new(eff.space, tr.paddr), count, req, watch)?;
-            spans.push((vpn_pfn, tr.paddr, off_in_data, count));
+            if let Err(err) =
+                self.validate_write_phys(Address::new(eff.space, tr.paddr), count, req, watch)
+            {
+                return Err(self.record_phys_fault(va, tr.paddr, err));
+            }
+            spans.push((
+                vpn_pfn,
+                cursor,
+                tr.paddr,
+                off_in_data,
+                count,
+                tr.page_shift(),
+            ));
             cursor += count as u64;
             off_in_data += count;
         }
-        for (vpn_pfn, pa, src_off, count) in spans {
-            self.write_bytes_slow(Address::new(eff.space, pa), &data[src_off..src_off + count])?;
-            let phys_pfn = pa >> PAGE_SHIFT;
-            if !self.pfn_overlaps_shared_ram(eff.space, phys_pfn)
-                && let Some((_, and, or)) = self
-                    .spaces
-                    .get(&eff.space)
-                    .and_then(|s| s.get_page_slot(phys_pfn))
-                && (and & req) == req
-                && (or & (watch | code)) == 0
+        for (vpn_pfn, va_cur, pa, src_off, count, pshift) in spans {
+            if let Err(err) =
+                self.write_bytes_slow(Address::new(eff.space, pa), &data[src_off..src_off + count])
             {
-                let idx = self.tlb_index(eff.space, vpn_pfn);
+                return Err(self.record_phys_fault(Address::new(eff.space, va_cur), pa, err));
+            }
+            let phys_pfn = pa >> PAGE_SHIFT;
+            let idx = self.tlb_index(eff.space, vpn_pfn);
+            if self.pfn_overlaps_shared_ram(eff.space, phys_pfn) {
+                self.record_shared_va_tlb(idx, eff.space, vpn_pfn, phys_pfn, mode, VaAccess::Write);
+                self.has_paged_tlb = true;
+            } else if let Some(view) = self
+                .spaces
+                .get(&eff.space)
+                .and_then(|s| s.get_page_view(phys_pfn))
+                && (view.and & req) == req
+                && (view.or & (watch | code)) == 0
+            {
                 self.set_write_tlb(
                     idx,
                     WriteTlbEntry {
@@ -525,8 +647,9 @@ impl SoftMmu {
                         phys_pfn,
                         mmu_mode: mode,
                         valid: true,
-                        uniform_and: and,
-                        uniform_or: or,
+                        uniform_and: view.and,
+                        uniform_or: view.or,
+                        page_shift: pshift,
                     },
                 );
                 self.has_paged_tlb = true;
@@ -543,6 +666,9 @@ impl SoftMmu {
         buf: &mut [u8],
         check_exec: bool,
     ) -> Result<usize, MemAccessFault> {
+        if self.last_phys_fault_va.is_some() {
+            self.last_phys_fault_va = None;
+        }
         if !self.paging_enabled {
             if !self.mte_enabled && !buf.is_empty() {
                 let page_off = (addr.offset & PAGE_MASK) as usize;
@@ -577,13 +703,14 @@ impl SoftMmu {
                         PagePerm::MAP.bits() | PagePerm::READ.bits() | PagePerm::EXEC.bits();
                     if got == buf.len()
                         && !self.pfn_overlaps_shared_ram(addr.space, pfn)
-                        && let Some((page, and, or)) = self
-                            .spaces
-                            .get(&addr.space)
-                            .and_then(|s| s.get_page_slot(pfn))
+                        && let Some((page_opt, and, or)) =
+                            self.spaces.get(&addr.space).and_then(|s| {
+                                let view = s.get_page_view(pfn)?;
+                                let p = s.get_page_slot(pfn).map(|(pg, _, _)| Arc::clone(pg));
+                                Some((p, view.and, view.or))
+                            })
                         && (and & cache_req) == cache_req
                     {
-                        let cloned = Arc::clone(page);
                         self.set_exec_tlb(
                             idx,
                             ReadTlbEntry {
@@ -594,7 +721,8 @@ impl SoftMmu {
                                 valid: true,
                                 uniform_and: and,
                                 uniform_or: or,
-                                page: Some(cloned),
+                                page_shift: PAGE_SHIFT as u8,
+                                page: page_opt,
                             },
                         );
                     }
@@ -631,18 +759,53 @@ impl SoftMmu {
                 && e.pfn == vpn
                 && e.mmu_mode == mode
                 && (e.uniform_and & exec_req) == exec_req
-                && let Some(page) = e.page.as_ref()
             {
-                let src = &page.data[page_off..page_off + take];
-                let dst = &mut buf[fetched..fetched + take];
-                match take {
-                    4 => dst[..4].copy_from_slice(&src[..4]),
-                    2 => dst[..2].copy_from_slice(&src[..2]),
-                    16 => dst[..16].copy_from_slice(&src[..16]),
-                    _ => dst.copy_from_slice(src),
+                let src_opt = e.page.as_ref().map(|p| &p.data).or_else(|| {
+                    self.spaces
+                        .get(&addr.space)
+                        .and_then(|s| s.get_page_view(e.phys_pfn))
+                        .map(|v| v.data)
+                });
+                if let Some(data_page) = src_opt {
+                    let src = &data_page[page_off..page_off + take];
+                    let dst = &mut buf[fetched..fetched + take];
+                    match take {
+                        4 => dst[..4].copy_from_slice(&src[..4]),
+                        2 => dst[..2].copy_from_slice(&src[..2]),
+                        16 => dst[..16].copy_from_slice(&src[..16]),
+                        _ => dst.copy_from_slice(src),
+                    }
+                    fetched += take;
+                    match cursor.checked_add(take as u64) {
+                        Some(next) => cursor = next,
+                        None => break,
+                    }
+                    continue;
                 }
-                fetched += take;
-                match cursor.checked_add(take as u64) {
+            }
+            let s = self.tlb_meta.shared_va_tlb[idx];
+            if s.valid
+                && s.space == addr.space
+                && s.pfn == vpn
+                && s.mmu_mode == mode
+                && s.executable
+            {
+                let pa = (s.phys_pfn << PAGE_SHIFT) | (page_off as u64);
+                let va = Address::new(addr.space, cursor);
+                let got = match self.fetch_bytes_phys(
+                    Address::new(addr.space, pa),
+                    &mut buf[fetched..fetched + take],
+                    check_exec,
+                ) {
+                    Ok(n) => n,
+                    Err(_e) if fetched > 0 => break,
+                    Err(e) => return Err(self.record_phys_fault(va, pa, e)),
+                };
+                fetched += got;
+                if got < take {
+                    break;
+                }
+                match cursor.checked_add(got as u64) {
                     Some(next) => cursor = next,
                     None => break,
                 }
@@ -670,18 +833,21 @@ impl SoftMmu {
             ) {
                 Ok(n) => n,
                 Err(_e) if fetched > 0 => break,
-                Err(e) => return Err(e),
+                Err(e) => return Err(self.record_phys_fault(va, tr.paddr, e)),
             };
             if tr.executable && got == take {
                 let phys_pfn = tr.paddr >> PAGE_SHIFT;
-                if !self.pfn_overlaps_shared_ram(addr.space, phys_pfn)
-                    && let Some((page, and, or)) = self
-                        .spaces
-                        .get(&addr.space)
-                        .and_then(|s| s.get_page_slot(phys_pfn))
+                if self.pfn_overlaps_shared_ram(addr.space, phys_pfn) {
+                    self.record_shared_va_tlb(idx, addr.space, vpn, phys_pfn, mode, VaAccess::Exec);
+                    self.has_paged_tlb = true;
+                } else if let Some((page_opt, and, or)) =
+                    self.spaces.get(&addr.space).and_then(|s| {
+                        let view = s.get_page_view(phys_pfn)?;
+                        let p = s.get_page_slot(phys_pfn).map(|(pg, _, _)| Arc::clone(pg));
+                        Some((p, view.and, view.or))
+                    })
                     && (and & cache_req) == cache_req
                 {
-                    let cloned = Arc::clone(page);
                     self.set_exec_tlb(
                         idx,
                         ReadTlbEntry {
@@ -692,7 +858,8 @@ impl SoftMmu {
                             valid: true,
                             uniform_and: and,
                             uniform_or: or,
-                            page: Some(cloned),
+                            page_shift: tr.page_shift(),
+                            page: page_opt,
                         },
                     );
                     self.has_paged_tlb = true;
@@ -760,24 +927,23 @@ fn read_spaces_phys(
         let pfn = cursor >> PAGE_SHIFT;
         let page_off = (cursor & PAGE_MASK) as usize;
         let count = (buf.len() - dst_off).min(PAGE_SIZE - page_off);
-        let Some((page, and, _)) = spaces.get(&addr.space).and_then(|s| s.get_page_slot(pfn))
-        else {
+        let Some(view) = spaces.get(&addr.space).and_then(|s| s.get_page_view(pfn)) else {
             return Err(MemAccessFault::Fault {
                 addr: Address::new(addr.space, cursor),
                 kind: MemFaultKind::Unmapped,
             });
         };
-        if (and & PagePerm::MAP.bits()) != 0 {
-            buf[dst_off..dst_off + count].copy_from_slice(&page.data[page_off..page_off + count]);
+        if (view.and & PagePerm::MAP.bits()) != 0 {
+            buf[dst_off..dst_off + count].copy_from_slice(&view.data[page_off..page_off + count]);
         } else {
             for i in 0..count {
-                if (page.perm[page_off + i] & PagePerm::MAP.bits()) == 0 {
+                if (view.perm[page_off + i] & PagePerm::MAP.bits()) == 0 {
                     return Err(MemAccessFault::Fault {
                         addr: Address::new(addr.space, cursor + i as u64),
                         kind: MemFaultKind::Unmapped,
                     });
                 }
-                buf[dst_off + i] = page.data[page_off + i];
+                buf[dst_off + i] = view.data[page_off + i];
             }
         }
         cursor += count as u64;

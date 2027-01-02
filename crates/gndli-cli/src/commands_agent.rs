@@ -379,8 +379,8 @@ pub(crate) fn cmd_emu<W: Write, E: Write>(
     if args.jit {
         args.sandbox.check_jit()?;
     }
-    if let Some(ref script) = args.obs.lua_script {
-        check_lua_cli_allowed(script, args.obs.lua_dir.is_some(), args.sandbox)?;
+    if let Some(label) = args.obs.lua_label() {
+        check_lua_cli_allowed(&label, args.obs.lua_dir.is_some(), args.sandbox)?;
     }
     if args.gdb.is_some() && args.sandbox.is_secure() {
         return Err(CliError::runtime(

@@ -19,6 +19,7 @@ gdb = ["dep:gdbstub"]
 jit = ["gndli-jit/cit-runtime", "gndli-jit/cranelift"]
 wasm-jit = ["gndli-jit/cit-runtime"]
 dynamic-plugins = ["dep:libloading"]
+snapshot-deflate = ["dep:flate2"]
 
 [dependencies]
 gndli-core.workspace = true
@@ -32,6 +33,7 @@ toml.workspace = true
 bitflags.workspace = true
 blake3.workspace = true
 postcard.workspace = true
+flate2 = { workspace = true, optional = true }
 gdbstub = { workspace = true, default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

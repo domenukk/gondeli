@@ -573,6 +573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -719,12 +729,15 @@ version = "0.1.0-dev"
 dependencies = [
  "bitflags",
  "blake3",
+ "flate2",
  "gndli-core",
  "gndli-lift",
  "gndli-sleigh",
  "postcard",
  "rustc_apfloat",
  "serde",
+ "serde_json",
+ "tar",
  "thiserror",
 ]
 
@@ -753,6 +766,7 @@ dependencies = [
 name = "gndli-jit"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "cit",
  "cranelift-codegen",
  "cranelift-frontend",
@@ -761,7 +775,10 @@ dependencies = [
  "gndli-emu",
  "gndli-lift",
  "gndli-sleigh",
+ "postcard",
+ "serde",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1722,6 +1739,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1794,6 +1821,22 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tuple_list"

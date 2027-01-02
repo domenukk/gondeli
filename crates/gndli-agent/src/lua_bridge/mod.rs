@@ -21,11 +21,12 @@ use periph_probe::{install_probe_periph_stubs, try_parse_pure_peripheral_source}
 use gndli_emu::{DefaultUserOpHandler, SyscallHandler};
 use gndli_lua::lua_int_to_u64;
 pub use gndli_lua::{
-    DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_PERIPHERAL_IRQ, ExecutionMode, HookAction,
-    HookId, HookKind, HookRunOutcome, LuaCodeInjector, LuaConfig, LuaEngine, LuaError,
-    LuaHookRegistry, LuaIoMode, LuaModuleId, LuaPayloadTransform, LuaPeripheral, LuaSyscallHandler,
-    LuaTelemetry, LuaUserOpHandler, LuaValue, MAX_TRANSFORM_BYTES, apply_chain,
-    configure_jit_for_lua_userops,
+    DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_PERIPHERAL_IRQ, DEFAULT_SECURE_LUA_FUEL,
+    DEFAULT_SECURE_LUA_MEMORY_BYTES, ExecutionMode, HookAction, HookId, HookKind, HookRunOutcome,
+    LuaCodeInjector, LuaConfig, LuaEngine, LuaError, LuaGuestHookBridge, LuaHookRegistry,
+    LuaIoMode, LuaModuleId, LuaPayloadTransform, LuaPeripheral, LuaSandbox, LuaSyscallHandler,
+    LuaTelemetry, LuaUserOpHandler, LuaValue, MAX_SECURE_LUA_FUEL, MAX_SECURE_LUA_MEMORY_BYTES,
+    MAX_TRANSFORM_BYTES, apply_chain, configure_jit_for_lua_userops,
 };
 use gndli_system::Peripheral;
 use serde::{Deserialize, Serialize};
@@ -203,7 +204,7 @@ pub(crate) fn prepare_secure_lua_config(
 /// `enable_jit = false` and verifying [`ExecutionMode::Interpreter`] (rejecting `lua-jit` and
 /// Cargo feature unification with `cit-lua/jit`, as well as [`LuaIoMode::ScopedDir`]).
 pub fn new_lua_engine(
-    mut config: LuaConfig,
+    config: LuaConfig,
     sandbox: SandboxMode,
     trusted: bool,
 ) -> Result<Arc<LuaEngine>, AgentError> {
@@ -211,12 +212,22 @@ pub fn new_lua_engine(
     ensure_secure_no_lua_jit(sandbox)?;
     check_lua_io_sandbox(&config.io_mode, sandbox)?;
     if sandbox.is_secure() {
-        config.enable_jit = false;
+        let fuel = config.max_fuel.min(MAX_SECURE_LUA_FUEL);
+        let mem = config.max_memory_bytes.min(MAX_SECURE_LUA_MEMORY_BYTES);
+        let sb = LuaSandbox::secure()
+            .with_fuel(fuel)
+            .map_err(map_lua_error)?
+            .with_memory_bytes(mem)
+            .map_err(map_lua_error)?
+            .with_memfs(matches!(config.io_mode, LuaIoMode::Memory));
+        let engine = sb.build_engine().map(Arc::new).map_err(map_lua_error)?;
+        ensure_secure_interpreter_only(&engine, sandbox)?;
+        return Ok(engine);
     }
+    config.validate().map_err(map_lua_error)?;
     let engine = LuaEngine::new(config)
         .map(Arc::new)
         .map_err(map_lua_error)?;
-    ensure_secure_interpreter_only(&engine, sandbox)?;
     Ok(engine)
 }
 
@@ -492,6 +503,9 @@ pub struct LuaSysBootOutcome {
     pub summary: SysBootSummary,
     /// Lua execution telemetry, registrations, and captured output.
     pub lua: LuaRunReport,
+    /// Optional kernel sanitizer findings when combined with `--kasan`/`--kmsan`/`--ktsan`/`--kmemleak`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitizers: Option<gndli_system::sys_sanitizers::SysSanitizerReport>,
 }
 
 struct PeripheralSpec {
@@ -617,6 +631,9 @@ impl LoadedLuaScript {
                 "Lua script is empty".to_string(),
             ));
         }
+        if sandbox.is_secure() {
+            gndli_lua::LuaSandbox::validate_source(&source).map_err(map_lua_error)?;
+        }
         let mut config = LuaConfig {
             max_fuel,
             io_mode,
@@ -677,6 +694,9 @@ impl LoadedLuaScript {
         let has_on_block = engine.has_function("on_block").map_err(map_lua_error)?;
         let has_on_insn = engine.has_function("on_insn").map_err(map_lua_error)?;
         let has_on_edge = engine.has_function("on_edge").map_err(map_lua_error)?;
+        let has_on_mem_read = engine.has_function("on_mem_read").map_err(map_lua_error)?;
+        let has_on_mem_write = engine.has_function("on_mem_write").map_err(map_lua_error)?;
+        let has_on_fault = engine.has_function("on_fault").map_err(map_lua_error)?;
         let has_syscall_handler = engine.has_function("on_syscall").map_err(map_lua_error)?;
         let has_on_read = engine.has_function("on_read").map_err(map_lua_error)?;
         let has_on_write = engine.has_function("on_write").map_err(map_lua_error)?;
@@ -686,7 +706,8 @@ impl LoadedLuaScript {
                     .to_string(),
             ));
         }
-        let has_code_injector = has_on_insn || has_on_edge;
+        let has_code_injector =
+            has_on_insn || has_on_edge || has_on_mem_read || has_on_mem_write || has_on_fault;
         let has_peripheral = has_on_read && has_on_write;
         if has_peripheral
             && (!userops.is_empty()
@@ -785,7 +806,8 @@ impl LoadedLuaScript {
         self.has_peripheral
     }
 
-    pub(crate) fn build_userop_handler(&self) -> Result<Option<LuaUserOpHandler>, AgentError> {
+    /// Build a [`LuaUserOpHandler`] for registered `gndli.on_userop` callbacks, if any.
+    pub fn build_userop_handler(&self) -> Result<Option<LuaUserOpHandler>, AgentError> {
         if self.userops.is_empty() {
             return Ok(None);
         }
@@ -801,7 +823,8 @@ impl LoadedLuaScript {
         Ok(Some(handler))
     }
 
-    pub(crate) fn build_hook_registry(&self) -> Result<Option<LuaHookRegistry>, AgentError> {
+    /// Build a [`LuaHookRegistry`] for `gndli.hook_*` and `on_block` callbacks, if any.
+    pub fn build_hook_registry(&self) -> Result<Option<LuaHookRegistry>, AgentError> {
         if self.hooks.is_empty() && !self.has_on_block {
             return Ok(None);
         }
@@ -827,13 +850,20 @@ impl LoadedLuaScript {
         Ok(Some(registry))
     }
 
-    pub(crate) fn build_code_injector(&self) -> Result<Option<LuaCodeInjector>, AgentError> {
+    /// Build a passive [`LuaCodeInjector`] for `on_insn`/`on_edge`/`on_mem_*`/`on_fault`, if any.
+    pub fn build_code_injector(&self) -> Result<Option<LuaCodeInjector>, AgentError> {
         if !self.has_code_injector {
             return Ok(None);
         }
         LuaCodeInjector::from_engine(Arc::clone(&self.engine))
             .map(Some)
             .map_err(map_lua_error)
+    }
+
+    /// Build a [`LuaGuestHookBridge`] connecting `on_syscall`, `on_syscall_exit`, and
+    /// `on_mock_net` to [`gndli_emu::LinuxUserEnv`].
+    pub fn build_guest_hook_bridge(&self) -> Result<LuaGuestHookBridge, AgentError> {
+        LuaGuestHookBridge::from_engine(Arc::clone(&self.engine)).map_err(map_lua_error)
     }
 
     pub(crate) fn build_syscall_handler(

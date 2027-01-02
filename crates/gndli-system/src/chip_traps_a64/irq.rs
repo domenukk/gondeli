@@ -30,6 +30,34 @@ const DAIF_F: u64 = 1 << 6;
 const DAIF_I: u64 = 1 << 7;
 const DAIF_A: u64 = 1 << 8;
 const EC_SERROR: u64 = 0x2f;
+const A64_TIMER_CTL_ENABLE: u64 = 1 << 0;
+const A64_TIMER_CTL_IMASK: u64 = 1 << 1;
+const A64_TIMER_CTL_ISTATUS: u64 = 1 << 2;
+
+/// Architectural interrupt assertion state of the AArch64 Generic Timer comparators
+/// (`ENABLE == 1 && IMASK == 0 && ISTATUS == 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A64GenericTimerPending {
+    /// EL1 virtual timer (`CNTV_CTL_EL0`) interrupt line is asserted.
+    pub virtual_el1: bool,
+    /// EL1 physical timer (`CNTP_CTL_EL0`) interrupt line is asserted.
+    pub physical_el1: bool,
+    /// EL2 physical timer (`CNTHP_CTL_EL2`) interrupt line is asserted.
+    pub physical_el2: bool,
+}
+
+impl A64GenericTimerPending {
+    /// Return `true` when any EL1/EL2 AArch64 Generic Timer interrupt line is asserted.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.virtual_el1 || self.physical_el1 || self.physical_el2
+    }
+}
+
+const fn a64_timer_line_asserted(ctl: u64) -> bool {
+    (ctl & (A64_TIMER_CTL_ENABLE | A64_TIMER_CTL_IMASK | A64_TIMER_CTL_ISTATUS))
+        == (A64_TIMER_CTL_ENABLE | A64_TIMER_CTL_ISTATUS)
+}
 
 #[derive(Clone, Copy)]
 enum A64AsyncKind {
@@ -105,60 +133,82 @@ impl Chip {
         self.save_extra_sysreg(last_tval_key, u64::from(next_tval));
 
         let mut ctl = self.read_reg_u64_opt(ctl_reg);
-        let enabled = (ctl & 1) != 0;
-        let masked = (ctl & 2) != 0;
+        let enabled = (ctl & A64_TIMER_CTL_ENABLE) != 0;
+        let masked = (ctl & A64_TIMER_CTL_IMASK) != 0;
         let fired = enabled && now_ticks >= cval;
         if fired {
-            ctl |= 1 << 2; // ISTATUS
+            ctl |= A64_TIMER_CTL_ISTATUS;
         } else {
-            ctl &= !(1 << 2);
+            ctl &= !A64_TIMER_CTL_ISTATUS;
         }
         self.set_a64_reg_opt(ctl_reg, ctl);
 
+        if fired && !masked {
+            self.waiting_for_irq = false;
+        }
         if let Some(gic) = self.gic() {
             if fired && !masked {
                 let _r = gic.set_pending(ppi_irq);
-                self.waiting_for_irq = false;
             } else {
                 let _r = gic.clear_pending(ppi_irq);
             }
         }
     }
 
-    fn sync_a64_vgic_maintenance(&mut self) {
-        let Some(sync) = drain_vgic_maintenance(&self.extra_sysregs) else {
-            return;
-        };
-        if let Some(gic) = self.gic() {
-            for pintid in sync.deact_pintids.into_iter().flatten() {
-                let _r = gic.deactivate(pintid);
-            }
-            if let Some(assert_maint) = sync.set_maint {
-                if assert_maint {
-                    let _r = gic.set_pending(VGIC_MAINT_IRQ);
-                    self.waiting_for_irq = false;
-                } else {
-                    let _r = gic.clear_pending(VGIC_MAINT_IRQ);
-                }
-            }
+    /// Inspect whether any AArch64 Generic Timer comparator (`CNTV`, `CNTP`, `CNTHP`) is
+    /// currently asserting its interrupt line (`ENABLE == 1 && IMASK == 0 && ISTATUS == 1`).
+    #[must_use]
+    pub fn a64_generic_timer_pending(&self) -> A64GenericTimerPending {
+        if self.emu.isa_info().arch != ArchId::Aarch64 {
+            return A64GenericTimerPending::default();
+        }
+        let physical_el2 = self
+            .emu
+            .isa_info()
+            .registers
+            .by_name("cnthp_ctl_el2")
+            .is_some()
+            && a64_timer_line_asserted(self.read_reg_u64_opt("cnthp_ctl_el2"));
+        A64GenericTimerPending {
+            virtual_el1: a64_timer_line_asserted(self.read_reg_u64_opt("cntv_ctl_el0")),
+            physical_el1: a64_timer_line_asserted(self.read_reg_u64_opt("cntp_ctl_el0")),
+            physical_el2,
         }
     }
 
-    /// Update AArch64 Generic Timer registers (virtual PPI 27 with `CNTVOFF_EL2`, physical PPI 30,
-    /// and EL2 physical PPI 26), drain `ICC_EOIR*`/`ICC_DIR_EL1` and vGIC maintenance state, and
-    /// deliver a pending physical or virtual interrupt when unmasked.
-    pub(crate) fn tick_a64_timer_and_gic(&mut self, now_ticks: u64) {
+    /// Advance the AArch64 Generic Timer comparators (`CNTV`, `CNTP`, `CNTHP`) to `now_ticks`,
+    /// mirroring `TVAL`/`ISTATUS` and clearing `WFI` wait state when an unmasked timer fires.
+    ///
+    /// Returns [`A64GenericTimerPending`] so boards with custom interrupt controllers (outside
+    /// `GicV3`) can route timer interrupts onto external `FIQ`/`IRQ` lines via
+    /// [`Self::inject_a64_external_fiq`] or [`Self::inject_a64_external_irq`].
+    pub fn sync_a64_generic_timers(&mut self, now_ticks: u64) -> A64GenericTimerPending {
         if !self.auto_sync_paging || self.emu.isa_info().arch != ArchId::Aarch64 {
-            return;
+            return A64GenericTimerPending::default();
         }
         let cntvoff = self.read_a64_cntvoff();
-        let phys_ticks = if cntvoff != 0 {
-            self.emu.icount().max(self.read_reg_u64_opt("cntpct_el0"))
+        let phys_ticks = if let Some(ref shared) = self.a64_shared_counter {
+            let cur = shared
+                .fetch_max(now_ticks, std::sync::atomic::Ordering::AcqRel)
+                .max(now_ticks);
+            if cntvoff != 0 {
+                cur.max(self.read_reg_u64_opt("cntpct_el0"))
+            } else {
+                cur
+            }
+        } else if cntvoff != 0 {
+            self.a64_timer_ticks()
+                .max(self.read_reg_u64_opt("cntpct_el0"))
         } else {
             now_ticks
         };
         let virt_ticks = phys_ticks.wrapping_sub(cntvoff);
-        if cntvoff != 0 {
+        if cntvoff != 0
+            || self.a64_timer_icount_shift > 0
+            || self.a64_timer_offset_ticks > 0
+            || self.a64_shared_counter.is_some()
+        {
+            self.set_a64_reg_opt("cntpct_el0", phys_ticks);
             self.set_a64_reg_opt("cntvct_el0", virt_ticks);
         }
         self.sync_a64_timer_pair(
@@ -196,6 +246,44 @@ impl Chip {
                 PPI_HYP_PHYS_TIMER,
             );
         }
+        let pending = self.a64_generic_timer_pending();
+        if self.a64_timer_fiq_id.is_some() {
+            self.a64_timer_fiq_asserted = pending.physical_el1 || pending.virtual_el1;
+            if self.a64_timer_fiq_asserted {
+                self.waiting_for_irq = false;
+            }
+            self.sync_a64_isr_el1();
+        }
+        pending
+    }
+
+    fn sync_a64_vgic_maintenance(&mut self) {
+        let Some(sync) = drain_vgic_maintenance(&self.extra_sysregs) else {
+            return;
+        };
+        if let Some(gic) = self.gic() {
+            for pintid in sync.deact_pintids.into_iter().flatten() {
+                let _r = gic.deactivate(pintid);
+            }
+            if let Some(assert_maint) = sync.set_maint {
+                if assert_maint {
+                    let _r = gic.set_pending(VGIC_MAINT_IRQ);
+                    self.waiting_for_irq = false;
+                } else {
+                    let _r = gic.clear_pending(VGIC_MAINT_IRQ);
+                }
+            }
+        }
+    }
+
+    /// Update AArch64 Generic Timer registers (virtual PPI 27 with `CNTVOFF_EL2`, physical PPI 30,
+    /// and EL2 physical PPI 26), drain `ICC_EOIR*`/`ICC_DIR_EL1` and vGIC maintenance state, and
+    /// deliver a pending physical or virtual interrupt when unmasked.
+    pub(crate) fn tick_a64_timer_and_gic(&mut self, now_ticks: u64) {
+        if !self.auto_sync_paging || self.emu.isa_info().arch != ArchId::Aarch64 {
+            return;
+        }
+        let _pending = self.sync_a64_generic_timers(now_ticks);
         self.drain_a64_gic_eoi();
         self.try_deliver_a64_irq();
     }
@@ -290,19 +378,154 @@ impl Chip {
         })
     }
 
-    /// Return `true` when an AArch64 `GicV3` IRQ (or virtual IRQ under `HCR_EL2.IMO`) is
-    /// deliverable except that `DAIF.I == 1` at `EL1`/`EL2`.
+    /// Configure the right-shift applied to guest `icount` when synthesizing AArch64 Generic
+    /// Timer ticks (`ticks = (icount >> shift) + offset`). Default is `0` (`1:1` with `icount`);
+    /// setting `shift` (e.g. `7` for a `~3–4 GHz` core with a `24 MHz` timer) models realistic
+    /// `clock_hz / CNTFRQ_EL0` ratios and avoids premature OS driver timeouts.
+    pub fn set_a64_timer_icount_shift(&mut self, shift: u32) {
+        self.a64_timer_icount_shift = shift.min(16);
+    }
+
+    /// Return the configured right-shift applied to guest `icount` for AArch64 Generic Timer ticks.
+    #[must_use]
+    pub const fn a64_timer_icount_shift(&self) -> u32 {
+        self.a64_timer_icount_shift
+    }
+
+    /// When `enable` is `true`, executing AArch64/ARM `WFE` (`WaitForEvent`) yields the remainder
+    /// of the current [`Chip::run_instructions`] slice with `SysExit::QuantumLimit` (without
+    /// setting `waiting_for_irq`), allowing SMP schedulers to run lock-holding peer vCPUs.
+    pub fn set_wfe_yields_slice(&mut self, enable: bool) {
+        self.wfe_yields = enable;
+    }
+
+    /// Attach a cluster-wide shared monotonic ARMv8 Generic Timer system counter (ARMv8-A D11.1)
+    /// so all SMP cores observe one strictly monotonic `CNTPCT_EL0` / `CNTVCT_EL0` timebase.
+    pub fn set_a64_shared_system_counter(
+        &mut self,
+        counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        self.a64_shared_counter = counter;
+    }
+
+    /// Return the current AArch64 Generic Timer physical counter value derived from `icount`,
+    /// the configured [`Self::set_a64_timer_icount_shift`], any WFI fast-forward offset, and
+    /// any attached cluster-wide shared system counter.
+    #[must_use]
+    pub fn a64_timer_ticks(&self) -> u64 {
+        let local = (self.emu.icount() >> self.a64_timer_icount_shift)
+            .saturating_add(self.a64_timer_offset_ticks);
+        if let Some(ref shared) = self.a64_shared_counter {
+            shared
+                .fetch_max(local, std::sync::atomic::Ordering::AcqRel)
+                .max(local)
+        } else {
+            local
+        }
+    }
+
+    /// Advance the AArch64 Generic Timer offset by `delta_ticks` (for example during `WFI`
+    /// fast-forwarding) without inflating executed instruction count (`icount`), and sync the
+    /// architectural `CNTPCT_EL0` / `CNTVCT_EL0` registers.
+    pub fn advance_a64_timer_offset(&mut self, delta_ticks: u64) {
+        if delta_ticks == 0 {
+            return;
+        }
+        self.a64_timer_offset_ticks = self.a64_timer_offset_ticks.saturating_add(delta_ticks);
+        let phys = self.a64_timer_ticks();
+        let virt = phys.wrapping_sub(self.read_a64_cntvoff());
+        self.set_a64_reg_opt("cntpct_el0", phys);
+        self.set_a64_reg_opt("cntvct_el0", virt);
+    }
+
+    /// Configure AArch64 EL1 Generic Timer comparators (`CNTP`/`CNTV`) to drive the core's
+    /// external `FIQ` signal line (for SoCs that route timer interrupts to `FIQ` rather than a
+    /// `GicV3` PPI).
+    pub fn set_a64_timer_routes_to_fiq(&mut self, fiq_id: Option<u32>) {
+        self.a64_timer_fiq_id = fiq_id;
+        if fiq_id.is_none() {
+            self.a64_timer_fiq_asserted = false;
+            self.sync_a64_isr_el1();
+        }
+    }
+
+    fn effective_a64_fiq_pending(&self) -> Option<u32> {
+        self.a64_ext_fiq_pending.or_else(|| {
+            self.a64_timer_fiq_asserted
+                .then_some(self.a64_timer_fiq_id)
+                .flatten()
+        })
+    }
+
+    /// Assert (`Some(irq_id)`) or deassert (`None`) the level-sensitive external AArch64 `IRQ`
+    /// signal line, updating `ISR_EL1.I` and waking `WFI` when asserted.
+    pub fn set_a64_external_irq_line(&mut self, irq: Option<u32>) {
+        self.a64_ext_irq_pending = irq;
+        if irq.is_some() {
+            self.waiting_for_irq = false;
+        }
+        self.sync_a64_isr_el1();
+    }
+
+    /// Assert (`Some(fiq_id)`) or deassert (`None`) the level-sensitive external AArch64 `FIQ`
+    /// signal line, updating `ISR_EL1.F` and waking `WFI` when asserted.
+    pub fn set_a64_external_fiq_line(&mut self, fiq: Option<u32>) {
+        self.a64_ext_fiq_pending = fiq;
+        if fiq.is_some() {
+            self.waiting_for_irq = false;
+        }
+        self.sync_a64_isr_el1();
+    }
+
+    pub(crate) fn sync_a64_isr_el1(&mut self) {
+        if self.emu.isa_info().arch != ArchId::Aarch64 {
+            return;
+        }
+        let mut isr = 0u64;
+        if self.effective_a64_fiq_pending().is_some() {
+            isr |= DAIF_F;
+        }
+        if self.a64_ext_irq_pending.is_some() {
+            isr |= DAIF_I;
+        }
+        self.set_a64_reg_opt("isr_el1", isr);
+    }
+
+    fn refresh_a64_timer_fiq_line(&mut self) {
+        if self.a64_timer_fiq_id.is_some() {
+            let now = self.a64_timer_ticks();
+            let _pending = self.sync_a64_generic_timers(now);
+        }
+    }
+
+    /// Return `true` when an AArch64 `GicV3` IRQ (or virtual IRQ under `HCR_EL2.IMO`) or an
+    /// external board-driven `IRQ`/`FIQ` line is deliverable except that `DAIF.{I,F}` masks it.
     pub(crate) fn has_masked_pending_a64_irq(&mut self) -> bool {
         if !self.auto_sync_paging || self.halted || self.emu.isa_info().arch != ArchId::Aarch64 {
             return false;
         }
+        self.refresh_a64_timer_fiq_line();
         let from_el = self
             .el3
             .as_ref()
             .map_or(ExceptionLevel::El1, |e| e.current_el);
-        if matches!(from_el, ExceptionLevel::El0 | ExceptionLevel::El3)
-            || (self.read_cached_reg(self.irq_regs.daif) & DAIF_I) == 0
+        if matches!(from_el, ExceptionLevel::El0 | ExceptionLevel::El3) {
+            return false;
+        }
+        let daif = self.read_cached_reg(self.irq_regs.daif);
+        let cur_vbar = if from_el == ExceptionLevel::El2 {
+            self.read_cached_reg(self.irq_regs.vbar_el2)
+        } else {
+            self.read_cached_reg(self.irq_regs.vbar_el1)
+        };
+        if cur_vbar != 0
+            && (((daif & DAIF_F) != 0 && self.effective_a64_fiq_pending().is_some())
+                || ((daif & DAIF_I) != 0 && self.a64_ext_irq_pending.is_some()))
         {
+            self.waiting_for_irq = false;
+            return true;
+        }
+        if (daif & DAIF_I) == 0 {
             return false;
         }
         self.sync_a64_vgic_maintenance();
@@ -420,6 +643,9 @@ impl Chip {
         }
         self.set_a64_reg_opt("spsel", 1);
         self.set_a64_reg_opt("daif", 0x3c0);
+        if !to_el2 && (self.read_reg_u64_opt("sctlr_el1") & (1 << 23)) == 0 {
+            self.set_a64_reg_opt("pan", 1);
+        }
         self.priv_level_override = None;
         self.waiting_for_irq = false;
         self.sync_mmu_mode();
@@ -445,6 +671,58 @@ impl Chip {
         {
             let _r = gic.eoir(irq);
         }
+    }
+
+    fn inject_a64_external_async(
+        &mut self,
+        kind: A64AsyncKind,
+        hcr_route_mask: u64,
+        daif_mask: u64,
+        irq_stat: Option<u32>,
+    ) -> bool {
+        if !self.auto_sync_paging || self.halted || self.emu.isa_info().arch != ArchId::Aarch64 {
+            return false;
+        }
+        let from_el = self
+            .el3
+            .as_ref()
+            .map_or(ExceptionLevel::El1, |e| e.current_el);
+        if from_el == ExceptionLevel::El3 {
+            return false;
+        }
+        // Per ARMv8 WFI wakeup rules, any pending external IRQ/FIQ wakes a WFI-sleeping core
+        // even when PSTATE.DAIF masks taking the exception vector.
+        self.waiting_for_irq = false;
+        let hcr = self.read_cached_reg(self.irq_regs.hcr_el2);
+        let route_el2 = (hcr & (hcr_route_mask | HCR_EL2_TGE)) != 0 && self.el3.is_some();
+        let target_el =
+            if matches!(from_el, ExceptionLevel::El0 | ExceptionLevel::El1) && !route_el2 {
+                ExceptionLevel::El1
+            } else {
+                ExceptionLevel::El2
+            };
+        if from_el == target_el && (self.read_cached_reg(self.irq_regs.daif) & daif_mask) != 0 {
+            return false;
+        }
+        self.enter_a64_async(from_el, target_el, kind, None, irq_stat)
+    }
+
+    /// Inject an external board-driven AArch64 `IRQ` without requiring a mounted `GicV3`.
+    ///
+    /// Honors `CurrentEL`, `HCR_EL2.{IMO,TGE}` routing, `DAIF.I` masking, and `VBAR_EL1`/`VBAR_EL2`.
+    /// Clears `WFI` wait state even if `DAIF.I == 1` (architectural `WFI` wakeup semantics) and
+    /// returns `true` when the exception vector was entered.
+    pub fn inject_a64_external_irq(&mut self, irq_stat: Option<u32>) -> bool {
+        self.inject_a64_external_async(A64AsyncKind::Irq, HCR_EL2_IMO, DAIF_I, irq_stat)
+    }
+
+    /// Inject an external board-driven AArch64 `FIQ` without requiring a mounted `GicV3`.
+    ///
+    /// Honors `CurrentEL`, `HCR_EL2.{FMO,TGE}` routing, `DAIF.F` masking, and `VBAR_EL1`/`VBAR_EL2`.
+    /// Clears `WFI` wait state even if `DAIF.F == 1` (architectural `WFI` wakeup semantics) and
+    /// returns `true` when the exception vector was entered.
+    pub fn inject_a64_external_fiq(&mut self, irq_stat: Option<u32>) -> bool {
+        self.inject_a64_external_async(A64AsyncKind::Fiq, HCR_EL2_FMO, DAIF_F, irq_stat)
     }
 
     /// Deliver a pending Group 0 FIQ to AArch64 `EL1` or `EL2` (when `HCR_EL2.FMO`/`TGE` is set).
@@ -561,6 +839,17 @@ impl Chip {
             });
         }
         if self.try_deliver_a64_fiq() {
+            return;
+        }
+        self.refresh_a64_timer_fiq_line();
+        if let Some(fiq_id) = self.effective_a64_fiq_pending()
+            && self.inject_a64_external_fiq(Some(fiq_id))
+        {
+            return;
+        }
+        if let Some(irq_id) = self.a64_ext_irq_pending
+            && self.inject_a64_external_irq(Some(irq_id))
+        {
             return;
         }
         let hcr = self.read_cached_reg(self.irq_regs.hcr_el2);

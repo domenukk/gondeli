@@ -455,6 +455,35 @@ pub(crate) fn arm_tmode_bit(isa: &IsaInfo) -> Option<u32> {
     Some(mask.words[0])
 }
 
+/// Applies constant `setISAMode` (`TMode`) from an ARM/Thumb `Call` onto `*out_next_ctx_w0`
+/// (preserving cleared `IT`/noflow bits from `dec.next_context.words[0]`) and clears bit 0 of the
+/// static branch target. Bails when a conditional `Call` (`has_raw_branch`, e.g. `BLX<cc>` inside
+/// `IT`) would flip `TMode`, since the not-taken fallthrough must keep the original `TMode`.
+pub(crate) fn apply_arm_call_tmode(
+    op: &mut OptOp,
+    want_thumb: bool,
+    tbit: u32,
+    has_raw_branch: bool,
+    out_next_ctx_w0: &mut u32,
+) -> Result<(), &'static str> {
+    let base_ctx = *out_next_ctx_w0;
+    if has_raw_branch && want_thumb != ((base_ctx & tbit) != 0) {
+        return Err("conditional ARM TMode switch");
+    }
+    *out_next_ctx_w0 = if want_thumb {
+        base_ctx | tbit
+    } else {
+        base_ctx & !tbit
+    };
+    if let OptOp::Branch {
+        target: crate::pcode_opt::BranchTarget::ExternalPc(pc),
+    } = op
+    {
+        *pc &= !1;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VersionedBase {
     op: OptOperand,
@@ -535,9 +564,9 @@ struct RecordedStore {
     slot_byte: u32,
 }
 
-/// Coalesces a straight-line run of `2..=64` contiguous little-endian `StoreRam` ops (ascending
-/// or descending, 32-bit or 64-bit `addr_mask`, e.g. ARM/Thumb `push`/`stmdb`/`stmia`/`strd` and
-/// AArch64 `st4`) into `unique` scratch copies plus one atomic [`OptOp::StoreRamSpan`].
+/// Coalesces a straight-line run of `2..=128` contiguous little-endian `StoreRam` ops (ascending
+/// or descending, 32-bit or 64-bit `addr_mask`, e.g. ARM/Thumb `push`/`vpush`/`stmdb`/`stmia`/
+/// `strd` and AArch64 `st4`) into `unique` scratch copies plus one atomic [`OptOp::StoreRamSpan`].
 ///
 /// Runtime emitters require the span to lie within a single `4 KiB` guest page (bailing cleanly
 /// to Tier-0 on cross-page or address-wrap accesses), preserving exact fault addresses and
@@ -782,35 +811,7 @@ pub(crate) fn collect_undo_slots_qword(
 ) -> Result<Vec<UndoSlot>, &'static str> {
     let mut slots: Vec<UndoSlot> = Vec::new();
     for op in ops {
-        let dests: [Option<OptDest>; 2] = match *op {
-            OptOp::Alu { dst, .. }
-            | OptOp::SubPiece { dst, .. }
-            | OptOp::LoadRam { dst, .. }
-            | OptOp::LoadSpace { dst, .. }
-            | OptOp::DivRem { dst, .. }
-            | OptOp::UMulHi { dst, .. }
-            | OptOp::Float { dst, .. }
-            | OptOp::FloatExt { dst, .. } => [Some(dst), None],
-            OptOp::VecFloat {
-                dst: crate::pcode_opt::VecLoc::Reg(off),
-                ..
-            } => [
-                Some(OptDest::Reg {
-                    offset: off,
-                    size: 8,
-                }),
-                Some(OptDest::Reg {
-                    offset: off + 8,
-                    size: 8,
-                }),
-            ],
-            OptOp::LoadRamPair { dst_lo, dst_hi, .. } => [Some(dst_lo), Some(dst_hi)],
-            OptOp::UDiv128 { dst_q, dst_r, .. } | OptOp::SDiv128 { dst_q, dst_r, .. } => {
-                [Some(dst_q), Some(dst_r)]
-            }
-            _ => [None, None],
-        };
-        for dest in dests.into_iter().flatten() {
+        for dest in crate::pcode_types::opt_op_dests(*op).into_iter().flatten() {
             if let OptDest::Reg { offset, size } = dest {
                 let first_q = offset >> 3;
                 let last_q = offset.saturating_add(u32::from(size.saturating_sub(1))) >> 3;
@@ -831,4 +832,200 @@ pub(crate) fn collect_undo_slots_qword(
         }
     }
     Ok(slots)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gndli_core::Address;
+    use gndli_sleigh::{LanguageRegistry, RegistryLoadOptions};
+
+    use crate::pcode_opt::{
+        LowerPolicy, OptInstKind, OptOp, OptOptions, optimize_decoded_with_policy,
+    };
+
+    fn load_isa(id: &str) -> Arc<gndli_sleigh::CompiledIsa> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gndli-specs/data");
+        let mut reg = LanguageRegistry::new();
+        assert!(reg.scan_processors_dir(&dir).expect("scan specs") > 0);
+        Arc::new(
+            reg.load_language_with_options(
+                id,
+                Some("default"),
+                RegistryLoadOptions::with_hot_isa(),
+            )
+            .expect("load isa"),
+        )
+    }
+
+    fn t2_policy() -> LowerPolicy {
+        LowerPolicy {
+            inline_safe_callothers: true,
+            single_vcpu: true,
+            allow_wide_store: true,
+            allow_tier2_ext: true,
+            allow_float: true,
+            allow_fp_ext: true,
+            allow_fma: true,
+            strict_fp: true,
+            ..LowerPolicy::default()
+        }
+    }
+
+    #[test]
+    fn arm_thumb2_it_bl_ctx_and_vpush_88b_span_coalescing() {
+        let v7 = load_isa("ARM:LE:32:v7");
+        let v8m = load_isa("ARM:LE:32:v8-m");
+
+        // 1. `it eq; bleq 0x10020` on both v7 and v8-m: `bleq` must lower (not bail) and clear IT
+        //    bits in `next_ctx_w0` / `fallthrough_ctx_w0` (no `0x401` leak!).
+        for (name, isa) in [("v7", &v7), ("v8m", &v8m)] {
+            let ram = isa.info().default_space;
+            let mut thumb_ctx = isa.info().default_context;
+            isa.info()
+                .set_context_field(&mut thumb_ctx, "TMode", 1)
+                .expect("TMode");
+            let dec_it = isa
+                .decode(Address::new(ram, 0x10_002), &[0x08, 0xbf], thumb_ctx)
+                .expect("decode it eq");
+            let it_ctx = dec_it.next_context;
+            assert_ne!(
+                it_ctx.words[0], thumb_ctx.words[0],
+                "{name}: it eq must set IT state in ctx_w0"
+            );
+            let dec_bl = isa
+                .decode(
+                    Address::new(ram, 0x10_004),
+                    &[0x00, 0xf0, 0x0c, 0xf8],
+                    it_ctx,
+                )
+                .expect("decode bleq");
+            assert_eq!(
+                dec_bl.next_context.words[0], thumb_ctx.words[0],
+                "{name}: bleq dec.next_context must clear IT bits"
+            );
+            let opt = optimize_decoded_with_policy(
+                &[Arc::new(dec_bl)],
+                it_ctx,
+                4,
+                isa.info(),
+                OptOptions::default(),
+                t2_policy(),
+            )
+            .expect("opt bleq");
+            assert!(
+                matches!(opt.insts[0].kind, OptInstKind::Ops { .. }),
+                "{name}: bleq inside IT should lower cleanly: {:?}",
+                opt.insts[0].kind
+            );
+            assert_eq!(
+                opt.insts[0].next_ctx_w0, thumb_ctx.words[0],
+                "{name}: bleq must not leak IT bits into next_ctx_w0"
+            );
+            assert_eq!(
+                opt.fallthrough_ctx_w0, thumb_ctx.words[0],
+                "{name}: bleq must not leak IT bits into fallthrough_ctx_w0"
+            );
+        }
+
+        // 2. `it eq; blxeq 0x10020` (Thumb -> ARM conditional TMode flip) must bail cleanly.
+        {
+            let ram = v7.info().default_space;
+            let mut thumb_ctx = v7.info().default_context;
+            v7.info()
+                .set_context_field(&mut thumb_ctx, "TMode", 1)
+                .expect("TMode");
+            let it_ctx = v7
+                .decode(Address::new(ram, 0x10_002), &[0x08, 0xbf], thumb_ctx)
+                .expect("decode it eq")
+                .next_context;
+            let dec_blx = v7
+                .decode(
+                    Address::new(ram, 0x10_004),
+                    &[0x00, 0xf0, 0x0c, 0xe8],
+                    it_ctx,
+                )
+                .expect("decode blxeq");
+            let opt = optimize_decoded_with_policy(
+                &[Arc::new(dec_blx)],
+                it_ctx,
+                4,
+                v7.info(),
+                OptOptions::default(),
+                t2_policy(),
+            )
+            .expect("opt blxeq");
+            assert!(
+                matches!(opt.insts[0].kind, OptInstKind::Bailout { .. }),
+                "conditional blxeq TMode flip inside IT must bail out: {:?}",
+                opt.insts[0].kind
+            );
+
+            // Direct unit check on `apply_arm_call_tmode` (conditional flip vs unconditional flip
+            // vs same-mode IT call).
+            let mut ctx_w0 = 0x1u32;
+            let mut br = OptOp::Branch {
+                target: crate::pcode_opt::BranchTarget::ExternalPc(0x10_021),
+            };
+            assert_eq!(
+                super::apply_arm_call_tmode(&mut br, false, 1, true, &mut ctx_w0),
+                Err("conditional ARM TMode switch")
+            );
+            assert_eq!(ctx_w0, 0x1);
+            assert_eq!(
+                super::apply_arm_call_tmode(&mut br, true, 1, true, &mut ctx_w0),
+                Ok(())
+            );
+            assert_eq!(ctx_w0, 0x1);
+            assert_eq!(
+                br,
+                OptOp::Branch {
+                    target: crate::pcode_opt::BranchTarget::ExternalPc(0x10_020),
+                }
+            );
+            assert_eq!(
+                super::apply_arm_call_tmode(&mut br, false, 1, false, &mut ctx_w0),
+                Ok(())
+            );
+            assert_eq!(ctx_w0, 0x0);
+        }
+
+        // 3. Cortex-M33 `vpush {d5-d15}` (`88 B`, 22 x 4B stores) coalesces to `StoreRamSpan(88)`.
+        {
+            let ram = v8m.info().default_space;
+            let mut thumb_ctx = v8m.info().default_context;
+            v8m.info()
+                .set_context_field(&mut thumb_ctx, "TMode", 1)
+                .expect("TMode");
+            let dec_vpush = v8m
+                .decode(
+                    Address::new(ram, 0x10_000),
+                    &[0x2d, 0xed, 0x16, 0x5b],
+                    thumb_ctx,
+                )
+                .expect("decode vpush {d5-d15}");
+            let opt = optimize_decoded_with_policy(
+                &[Arc::new(dec_vpush)],
+                thumb_ctx,
+                4,
+                v8m.info(),
+                OptOptions::default(),
+                t2_policy(),
+            )
+            .expect("opt vpush");
+            let OptInstKind::Ops { ops, .. } = &opt.insts[0].kind else {
+                panic!(
+                    "vpush {{d5-d15}} should coalesce, got: {:?}",
+                    opt.insts[0].kind
+                );
+            };
+            assert!(
+                ops.iter()
+                    .any(|op| matches!(op, OptOp::StoreRamSpan { byte_len: 88, .. })),
+                "expected StoreRamSpan(88) in vpush {{d5-d15}} ops: {ops:?}"
+            );
+        }
+    }
 }

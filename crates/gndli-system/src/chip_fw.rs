@@ -144,27 +144,26 @@ impl Chip {
             .map_err(|f| crate::error::SysError::InvalidConfig(f.to_string()))
     }
 
-    pub(crate) fn try_materialize_lazy_mmio_page(&mut self, fault_addr: Address) -> bool {
+    pub(crate) fn try_materialize_lazy_mmio_page(
+        &mut self,
+        fault_addr: Address,
+        fault_is_phys: bool,
+    ) -> bool {
         if !self.has_lazy_mmio_aperture || fault_addr.space != self.default_space() {
             return false;
         }
         let space = self.default_space();
-        let pa = if self.emu.mmu().paging_enabled() {
+        if self.emu.mmu().paging_enabled() {
+            if !fault_is_phys {
+                return false;
+            }
             if let Some(ChipTranslator::Aarch64(ref tr)) = self.translator
                 && tr.ctx.peek_last_a64_fault().is_some()
             {
                 return false;
             }
-            match self
-                .translate_captured_va(fault_addr.offset, false)
-                .or_else(|| self.translate_captured_va(fault_addr.offset, true))
-            {
-                Some(pa) => pa,
-                None => return false,
-            }
-        } else {
-            fault_addr.offset
-        };
+        }
+        let pa = fault_addr.offset;
         let Some((map_base, map_size)) = self.bus.covering_range_or_stub(pa) else {
             return false;
         };
@@ -546,7 +545,8 @@ impl Chip {
                     self.security,
                     priv_lvl,
                 )
-                .with_guarded_level(guarded_lvl);
+                .with_guarded_level(guarded_lvl)
+                .with_initiator_pc(pc.offset);
                 if cur_is_write
                     && let Some(ref ext) = self.guarded_ext
                     && let Err(reason) = ext.check_phys_write(cur_addr, cur_len)
@@ -696,21 +696,76 @@ impl Chip {
         Ok(res)
     }
 
+    /// Handle `EmuExit::MemFault`: materialize post-translation lazy MMIO overlays directly from
+    /// physical addresses, deliver architectural traps using the original faulting VA, or apply
+    /// unmapped-MMIO policy. Returns `Ok(None)` to retry or `Ok(Some(exit))` to stop.
+    pub(crate) fn handle_mem_fault_exit(
+        &mut self,
+        addr: Address,
+        kind: gndli_emu::MemFaultKind,
+        auto_state: &mut (u64, u32),
+        irq_state_dirty: &mut bool,
+    ) -> Result<Option<SysExit>, SysError> {
+        let phys_fault_va = self.emu.mmu().last_phys_fault_va();
+        self.emu.mmu_mut().clear_last_phys_fault();
+        let fault_is_phys = phys_fault_va.is_some();
+        if kind == gndli_emu::MemFaultKind::Unmapped
+            && self.try_materialize_lazy_mmio_page(addr, fault_is_phys)
+        {
+            return Ok(None);
+        }
+        let trap_addr = phys_fault_va.unwrap_or(addr);
+        if self.sync_guest_paging_regs()?
+            || self.try_exec_a64_unpriv_ldst_under_pan(kind)
+            || self.try_deliver_riscv_trap(trap_addr, kind, fault_is_phys)
+            || self.try_deliver_a64_abort(trap_addr, kind)
+            || self.try_deliver_arm_abort(trap_addr, kind)
+            || self.try_deliver_x86_pf(trap_addr, kind)
+        {
+            *irq_state_dirty = true;
+            return Ok(None);
+        }
+        if kind == gndli_emu::MemFaultKind::Unmapped {
+            if let Err(sys_exit) = self.handle_unmapped_mem_fault(addr, auto_state) {
+                return Ok(Some(sys_exit));
+            }
+            return Ok(None);
+        }
+        Ok(Some(SysExit::BusFault {
+            chip: self.id,
+            addr: addr.offset,
+            reason: format!("memory fault ({kind})"),
+        }))
+    }
+
     pub(crate) fn insn_priv_check_required(&self) -> bool {
         if !self.priv_guard.enabled {
             return false;
         }
         let lvl = self.priv_level();
-        // Cortex-M33 has only two privilege levels (0 = unprivileged Thread, 1 = privileged
-        // Thread/Handler) with no EL2/EL3; `enable_cortex_m` sets `priv_level_override = Some(1)`,
-        // so without this check privileged code would single-step every instruction and bypass
-        // both `emu.run()` and `jit.run()`.
-        if self.cortex_m_rt.is_some() && !self.priv_guard.strict_all_levels && lvl >= 1 {
+        // Two-level privilege architectures (Cortex-M, ARM/Thumb, x86/x86_64) permit all
+        // kernel/ring-0/SVC instructions in `PrivGuard`; never single-step or gate kernel code
+        // unless `strict_all_levels` is explicitly enabled.
+        if (self.cortex_m_rt.is_some()
+            || matches!(
+                self.emu.isa_info().arch,
+                gndli_core::ArchId::X86
+                    | gndli_core::ArchId::X86_64
+                    | gndli_core::ArchId::Arm
+                    | gndli_core::ArchId::Thumb
+            ))
+            && !self.priv_guard.strict_all_levels
+            && lvl >= 1
+        {
             return false;
         }
-        lvl == 0
-            || (self.priv_guard.strict_all_levels && lvl < 3)
-            || ((self.el3.is_some() || self.priv_level_override.is_some()) && lvl < 3)
+        if self.has_a64_priv_hook {
+            true
+        } else {
+            lvl == 0
+                || (self.priv_guard.strict_all_levels && lvl < 3)
+                || ((self.el3.is_some() || self.priv_level_override.is_some()) && lvl < 3)
+        }
     }
 
     pub(crate) fn sync_priv_flags(&self) {

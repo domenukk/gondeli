@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -180,6 +180,16 @@ impl Workbench {
         for (name, &val) in &regs {
             emu.set_reg(name, val)?;
         }
+        if let Some(ref bps) = params.breakpoints {
+            let parsed = parse_breakpoints(bps, space)?;
+            let existing: Vec<Address> = emu.breakpoints().iter().copied().collect();
+            for old in existing {
+                emu.remove_breakpoint(old);
+            }
+            for bp in parsed {
+                emu.add_breakpoint(bp);
+            }
+        }
 
         if record_ttd && self.emu_state.ttd.is_none() {
             let snap = emu.snapshot();
@@ -257,27 +267,49 @@ impl Workbench {
         self.jit_state.invalidate_on_reset();
         let isa = self.require_isa()?;
         let action = params.action.as_deref().unwrap_or("seek");
+        let space = isa.info().default_space;
         let emu = self.emu_state.emu.as_mut().ok_or(WebError::NoEmulator)?;
         let ttd = self.emu_state.ttd.as_mut().ok_or(WebError::NoTtdSession)?;
-        let exit = match action {
+        let exit_str = match action {
             "seek" => {
                 let target = params.icount.ok_or_else(|| {
                     WebError::invalid_param("icount", "expected unsigned integer")
                 })?;
-                ttd.seek(emu, TtdCursor::at_icount(target))?
+                ttd.seek(emu, TtdCursor::at_icount(target))?.to_string()
             }
-            "reverse_step" => {
+            "reverse_step" | "bs" => {
                 let count = params.count.unwrap_or(1).clamp(1, MAX_WEB_STEP_INSNS);
-                ttd.reverse_step(emu, count)?
+                ttd.reverse_step(emu, count)?.to_string()
+            }
+            "reverse_continue" | "bc" => {
+                let bp_set = match params.breakpoints.as_ref() {
+                    Some(list) => parse_breakpoints(list, space)?,
+                    None => emu.breakpoints().clone(),
+                };
+                if bp_set.is_empty() {
+                    let min = ttd.min_cursor();
+                    let _seek = ttd.seek(emu, min)?;
+                    "reverse_start".to_string()
+                } else {
+                    match ttd.reverse_continue(emu, &bp_set)? {
+                        Some(_cursor) => "reverse_breakpoint".to_string(),
+                        None => {
+                            let min = ttd.min_cursor();
+                            let _seek = ttd.seek(emu, min)?;
+                            "reverse_start".to_string()
+                        }
+                    }
+                }
             }
             other => {
                 return Err(WebError::invalid_param(
                     "action",
-                    format!("expected `seek` or `reverse_step`, got `{other}`"),
+                    format!(
+                        "expected `seek`, `reverse_step` (`bs`), or `reverse_continue` (`bc`), got `{other}`"
+                    ),
                 ));
             }
         };
-        let exit_str = exit.to_string();
         self.emu_state.last_exit = Some(exit_str.clone());
         self.emu_state.sync_linux_streams();
         if let Some(ref mut emu) = self.emu_state.emu
@@ -486,6 +518,23 @@ fn parse_regs_map(
     for (k, v) in map {
         let parsed = v.into_u64("regs")?;
         let _prev = out.insert(k.clone(), u128::from(parsed));
+    }
+    Ok(out)
+}
+
+fn parse_breakpoints(
+    bps: &[AddrInput],
+    space: gndli_core::AddressSpaceId,
+) -> Result<BTreeSet<Address>, WebError> {
+    let mut out = BTreeSet::new();
+    for raw in bps {
+        if let AddrInput::Str(s) = raw
+            && s.trim().is_empty()
+        {
+            continue;
+        }
+        let addr = raw.into_qualified(space, "breakpoints")?;
+        let _inserted = out.insert(addr);
     }
     Ok(out)
 }

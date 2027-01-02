@@ -386,7 +386,31 @@ fn forward_same_inst_ram_ops(ops: &mut [OptOp]) -> bool {
             | OptOp::UMulHi { dst, .. }
             | OptOp::Float { dst, .. }
             | OptOp::FloatExt { dst, .. } => invalidate(&mut known, &mut read_addrs, dst),
-            OptOp::VecFloat { dst, .. } => {
+            OptOp::CsrAccess { dst: Some(dst), .. } | OptOp::FastSysreg { dst: Some(dst), .. } => {
+                invalidate(&mut known, &mut read_addrs, dst)
+            }
+            OptOp::CallOtherInline { .. }
+            | OptOp::CsrAccess { dst: None, .. }
+            | OptOp::FastSysreg { dst: None, .. }
+            | OptOp::RvvOp { .. }
+            | OptOp::VecInt {
+                dst: crate::pcode_opt::VecIntDest::None,
+                ..
+            }
+            | OptOp::VecMem { .. }
+            | OptOp::AvxGather { .. } => {
+                known.clear();
+                read_addrs.clear();
+            }
+            OptOp::VecInt {
+                dst: crate::pcode_opt::VecIntDest::Scalar(dst),
+                ..
+            } => invalidate(&mut known, &mut read_addrs, dst),
+            OptOp::VecFloat { dst, .. }
+            | OptOp::VecInt {
+                dst: crate::pcode_opt::VecIntDest::Vec(dst),
+                ..
+            } => {
                 if let crate::pcode_opt::VecLoc::Reg(off) = dst {
                     invalidate(
                         &mut known,
@@ -740,6 +764,13 @@ pub(crate) fn coalesce_adjacent_ram_pairs_ext(
             | OptOp::Float { .. }
             | OptOp::FloatExt { .. }
             | OptOp::VecFloat { .. }
+            | OptOp::VecInt { .. }
+            | OptOp::VecMem { .. }
+            | OptOp::CallOtherInline { .. }
+            | OptOp::CsrAccess { .. }
+            | OptOp::FastSysreg { .. }
+            | OptOp::RvvOp { .. }
+            | OptOp::AvxGather { .. }
             | OptOp::Branch { .. }
             | OptOp::CBranch { .. }
             | OptOp::BranchInd { .. }

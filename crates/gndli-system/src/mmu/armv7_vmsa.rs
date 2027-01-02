@@ -12,6 +12,7 @@ use gndli_core::AlignedVpn;
 use gndli_sleigh::ExecutionFidelity;
 use serde::{Deserialize, Serialize};
 
+use crate::mmu::fast_tlb::FastTlbCache;
 use crate::mmu::{
     AddressTranslator, PhysMem, TranslateRequest, TranslationFault, TranslationFaultKind,
     TranslationPerms, TranslationResult,
@@ -55,13 +56,18 @@ pub struct Armv7Mmu {
     /// Context ID Register (`CP15 c13, 0, c0, 1`; low 8 bits = ASID).
     pub contextidr: u32,
     tlb: BTreeMap<(u8, u64), Armv7TlbEntry>,
+    #[serde(skip)]
+    fast_tlb: FastTlbCache<Armv7TlbEntry>,
 }
 
 impl Armv7Mmu {
     /// Create a reset ARMv7 short-descriptor MMU with translation disabled.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            fast_tlb: FastTlbCache::new(),
+            ..Self::default()
+        }
     }
 
     /// Return `true` when `SCTLR.M` is set.
@@ -79,6 +85,13 @@ impl Armv7Mmu {
     /// Invalidate all TLB entries (`TLBIALL`).
     pub fn tlbi_all(&mut self) {
         self.tlb.clear();
+        self.fast_tlb.clear_all();
+    }
+
+    /// Invalidate non-global TLB entries tagged with `asid` (`TLBIASID`).
+    pub fn tlbi_asid(&mut self, asid: u8) {
+        self.tlb.retain(|_, e| e.global || e.asid != asid);
+        self.fast_tlb.retain(|e| e.global || e.asid != asid);
     }
 
     /// Invalidate all TLB entries covering `va` (masked to 32 bits).
@@ -101,6 +114,7 @@ impl Armv7Mmu {
                 true
             }
         });
+        self.fast_tlb.invalidate_va(v);
         evicted
     }
 
@@ -117,8 +131,16 @@ impl Armv7Mmu {
         Ok(u32::from_le_bytes(buf))
     }
 
-    fn lookup_tlb(&self, va: u64) -> Option<Armv7TlbEntry> {
+    fn lookup_tlb(&mut self, va: u64) -> Option<Armv7TlbEntry> {
         let asid = self.asid();
+        let cur_ctx = u64::from(asid);
+        let glob_ctx = u64::MAX;
+        if let Some(hit) = self.fast_tlb.lookup(va, cur_ctx, glob_ctx) {
+            return Some(hit);
+        }
+        if self.fast_tlb.is_complete() || self.tlb.is_empty() {
+            return None;
+        }
         for key_asid in [asid, 0] {
             for shift in [12u32, 16, 20, 24] {
                 let base_vpn = (va & !((1u64 << shift) - 1)) >> 12;
@@ -126,6 +148,12 @@ impl Armv7Mmu {
                     && (e.global || e.asid == asid)
                     && e.page_size == (1u64 << shift)
                 {
+                    let ctx = if e.global {
+                        glob_ctx
+                    } else {
+                        u64::from(e.asid)
+                    };
+                    self.fast_tlb.insert(e.va_base, e.page_size, ctx, e);
                     return Some(e);
                 }
             }
@@ -321,6 +349,13 @@ impl AddressTranslator for Armv7Mmu {
         let res = self.check_perms(req, &entry)?;
         let key_asid = if entry.global { 0 } else { asid };
         let _prev = self.tlb.insert((key_asid, entry.va_base >> 12), entry);
+        let ctx = if entry.global {
+            u64::MAX
+        } else {
+            u64::from(entry.asid)
+        };
+        self.fast_tlb
+            .insert(entry.va_base, entry.page_size, ctx, entry);
         Ok(res)
     }
 

@@ -7,11 +7,25 @@ pub use cit;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub mod a64_asm;
 pub mod abi;
+pub mod block_cache;
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(
+        test,
+        all(
+            feature = "cit-runtime",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod block_cache_validate;
 mod byte_set;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod code_paging;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod compile;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod compile_coalesce;
 mod direct_ram;
 pub mod engine;
 mod engine_ctrl;
@@ -27,6 +41,7 @@ mod helpers_direct;
     not(target_family = "wasm")
 ))]
 mod helpers_pa;
+mod helpers_sysop;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod helpers_tlb;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -35,14 +50,19 @@ mod pcode_liveness;
 pub mod pcode_opt;
 mod pcode_passes;
 mod pcode_types;
+pub mod pinned_abi;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub mod runtime;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod runtime_inv;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod runtime_macos;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod superblock;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub mod tier1_a64;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod tier1_a64_alu;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 mod tier1_a64_ext;
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
@@ -53,6 +73,12 @@ mod tier1_cache;
     not(target_family = "wasm")
 ))]
 pub(crate) mod tier1_x86;
+#[cfg(all(
+    feature = "cit-runtime",
+    target_arch = "x86_64",
+    not(target_family = "wasm")
+))]
+mod tier1_x86_cold;
 #[cfg(all(
     feature = "cit-runtime",
     target_arch = "x86_64",
@@ -84,6 +110,8 @@ mod tier2_mem_ext;
 mod tier2_mem_wide;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_pred;
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+mod tier2_ras;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_shadow;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -92,6 +120,8 @@ mod tier2_shadow_mem;
 mod tier2_shadow_plan;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_simd_fp;
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+mod tier2_simd_int;
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod tier2_stubs;
 pub mod tiering;
@@ -118,19 +148,28 @@ mod tests_tier1;
 #[cfg(all(test, feature = "cit-runtime", not(target_family = "wasm")))]
 mod tests_tier1_a64;
 
-#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
-pub use abi::ShadowJitFrame;
 pub use abi::{
-    BlockKey, CompactBlockKey, DEFAULT_TLB_ENTRIES, GUEST_PAGE_OFFSET_MASK, GUEST_PAGE_SIZE,
-    GUEST_PAGE_TAG_MASK, INTERCEPT_CALLOTHER, JitContext, JitEntryFn, JitExitReason, JitHelpers,
-    JitMmioHook, JitStats, NativeTlbEntry, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC,
-    TLB_INVALID_TAG,
+    BlockKey, CompactBlockKey, DEFAULT_HUGE_TLB_ENTRIES, DEFAULT_TLB_ENTRIES, ENABLE_FAST_SYSREGS,
+    FAST_SYSREG_SLOTS, FastSysregState, GUEST_PAGE_OFFSET_MASK, GUEST_PAGE_SIZE,
+    GUEST_PAGE_TAG_MASK, HUGE_PAGE_OFFSET_MASK, HUGE_PAGE_SHIFT, HUGE_PAGE_SIZE,
+    HUGE_PAGE_TAG_MASK, INTERCEPT_A64_FP_CHECK, INTERCEPT_CALLOTHER, JitContext, JitEntryFn,
+    JitExitReason, JitHelpers, JitMmioHook, JitStats, NativeTlbEntry, PINNED_GPR_COUNT,
+    PinnedAbiId, RAS_ENTRIES, RAS_INVALID_PC, RAS_MASK, RasEntry, SECTION_PAGE_SHIFT,
+    SECTION_PAGE_SIZE, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC, TLB_INVALID_TAG,
+    fast_sysreg_off, ras_off,
 };
+#[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
+pub use abi::{ShadowJitFrame, shadow_frame_off};
+pub use block_cache::{
+    BlockCacheStats, PersistentBlockCache, PersistentBlockCacheConfig, SharedBlockCache,
+};
+pub use direct_ram::sysreg_fast as fast_sysreg_abi;
 pub use engine::JitEngine;
 pub use error::JitError;
 pub use pcode_opt::{
-    BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand,
-    OptOptions, UndoSlot, eval_const_alu, is_scalar_size, optimize_block, sext_to_i64, width_mask,
+    BranchTarget, FastSysregKind, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp,
+    OptOperand, OptOptions, UndoSlot, eval_const_alu, is_scalar_size, optimize_block, sext_to_i64,
+    width_mask,
 };
 #[cfg(all(feature = "cit-runtime", not(target_family = "wasm")))]
 pub use runtime::{ChainExit, ChainKey, CompiledBlock, InsertBlockSpec, JitCodeCache};

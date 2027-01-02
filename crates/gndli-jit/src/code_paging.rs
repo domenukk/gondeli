@@ -35,6 +35,7 @@ const _: () = assert!(NB_MMU_MODES <= 16);
 pub(crate) struct VerifyCtx<'a> {
     pub(crate) cache: &'a mut JitCodeCache,
     pub(crate) unsupported: &'a mut FastSet<(CompactBlockKey, ExecTier)>,
+    pub(crate) ras: &'a mut crate::tier2_ras::ReturnAddressStack,
     pub(crate) stats: &'a mut JitStats,
 }
 
@@ -45,11 +46,26 @@ pub(crate) struct TrackedVaPage {
     pub(crate) va_pfn: u64,
 }
 
-/// Per-`MmuMode` map of cached guest code `va_pfn -> phys_pfn` plus a reverse
+/// Resolved `(va_pfn, pa_pfn, is_huge)` entry recorded during block installation.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedCodePage {
+    pub(crate) va_pfn: u64,
+    pub(crate) pa_pfn: u64,
+    pub(crate) is_huge: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedPaPage {
+    pa_pfn: u64,
+    is_huge: bool,
+}
+
+/// Per-`MmuMode` map of cached guest code `va_pfn -> (phys_pfn, is_huge)` plus a reverse
 /// `phys_pfn -> [(mmu_mode, va_pfn)]` index for selective TLB flushes and paging-mode SMC.
 #[derive(Debug)]
 pub(crate) struct CodePageTracker {
-    by_mode: [BTreeMap<u64, u64>; NB_MMU_MODES],
+    by_mode: [BTreeMap<u64, TrackedPaPage>; NB_MMU_MODES],
     by_phys: BTreeMap<u64, Vec<TrackedVaPage>>,
     dirty_va_pages: [FastSet<u64>; NB_MMU_MODES],
     unverified_modes: u16,
@@ -100,16 +116,23 @@ impl CodePageTracker {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
-    fn insert_mapping(&mut self, mode_idx: usize, va_pfn: u64, pa_pfn: u64) {
+    fn insert_mapping(&mut self, mode_idx: usize, va_pfn: u64, pa_pfn: u64, is_huge: bool) {
         let entry = TrackedVaPage {
             mmu_mode: mode_idx as u8,
             va_pfn,
         };
-        if let Some(prev_pa) = self.by_mode[mode_idx].insert(va_pfn, pa_pfn) {
-            if prev_pa == pa_pfn {
+        let next = TrackedPaPage { pa_pfn, is_huge };
+        if let Some(prev) = self.by_mode[mode_idx].insert(va_pfn, next) {
+            if prev.pa_pfn == pa_pfn {
+                if prev.is_huge
+                    && !is_huge
+                    && let Some(slot) = self.by_mode[mode_idx].get_mut(&va_pfn)
+                {
+                    slot.is_huge = true;
+                }
                 return;
             }
-            self.remove_reverse(prev_pa, entry);
+            self.remove_reverse(prev.pa_pfn, entry);
         }
         let list = self.by_phys.entry(pa_pfn).or_default();
         if !list.contains(&entry) {
@@ -118,9 +141,9 @@ impl CodePageTracker {
     }
 
     fn remove_mapping(&mut self, mode_idx: usize, va_pfn: u64) {
-        if let Some(old_pa) = self.by_mode[mode_idx].remove(&va_pfn) {
+        if let Some(old) = self.by_mode[mode_idx].remove(&va_pfn) {
             self.remove_reverse(
-                old_pa,
+                old.pa_pfn,
                 TrackedVaPage {
                     mmu_mode: mode_idx as u8,
                     va_pfn,
@@ -179,12 +202,15 @@ impl CodePageTracker {
     /// Returns any previously recorded `va_pfn` in `mode` whose stored `phys_pfn` differs from
     /// `resolved` (catching an unannounced remap before installing a new block).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
-    pub(crate) fn find_remapped(&self, mode: MmuMode, resolved: &[(u64, u64)]) -> Vec<u64> {
+    pub(crate) fn find_remapped(&self, mode: MmuMode, resolved: &[ResolvedCodePage]) -> Vec<u64> {
         let map = &self.by_mode[mode.raw() as usize];
         let mut out = Vec::new();
-        for &(va_pfn, pa_pfn) in resolved {
-            if map.get(&va_pfn).is_some_and(|&prev| prev != pa_pfn) {
-                out.push(va_pfn);
+        for &r in resolved {
+            if map
+                .get(&r.va_pfn)
+                .is_some_and(|prev| prev.pa_pfn != r.pa_pfn)
+            {
+                out.push(r.va_pfn);
             }
         }
         out.sort_unstable();
@@ -201,33 +227,41 @@ impl CodePageTracker {
         }
     }
 
-    /// Resolves `(va_pfn, phys_pfn)` into `out` (reusing its allocation) for every `4 KiB` page
-    /// covered by `primary` and `extra`.
+    /// Resolves `(va_pfn, phys_pfn, is_huge)` into `out` (reusing its allocation) for every
+    /// `4 KiB` page covered by `primary` and `extra`.
+    ///
+    /// Already-tracked pages validate via `SoftMmu.exec_tlb`; newly observed pages query the
+    /// architectural translator (`bypass_tlb = true`) once so hugepage-backed entries are never
+    /// misclassified as `4 KiB` pages.
     ///
     /// Returns `Err(JitError::UnsupportedBlock)` if any page cannot be resolved for execution so
     /// an untracked block is never inserted into the cache.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn resolve_ranges_into(
+        &self,
         emu: &Emulator,
+        mode: MmuMode,
         space: AddressSpaceId,
-        entry_pc: u64,
         primary: (u64, u64),
         extra: &[(u64, u64)],
-        out: &mut Vec<(u64, u64)>,
+        out: &mut Vec<ResolvedCodePage>,
     ) -> Result<(), JitError> {
+        let entry_pc = primary.0;
         let mmu = emu.mmu();
         let require_exec = emu.config().check_exec_perm;
+        let tracked = &self.by_mode[mode.raw() as usize];
         out.clear();
         let mut push_span = |start: u64, len: u64| -> Result<(), JitError> {
             let span = len.max(1);
             let first = start >> 12;
             let last = start.saturating_add(span).saturating_sub(1) >> 12;
             for va_pfn in first..=last {
-                if out.iter().any(|&(vp, _)| vp == va_pfn) {
+                if out.iter().any(|r| r.va_pfn == va_pfn) {
                     continue;
                 }
-                let (pa_pfn, _sz, executable) = mmu
-                    .translate_exec_pfn_ro(space, va_pfn, false)
+                let prev = tracked.get(&va_pfn).copied();
+                let (pa_pfn, sz, executable) = mmu
+                    .translate_exec_pfn_ro(space, va_pfn, prev.is_none())
                     .map_err(|_| JitError::UnsupportedBlock {
                         pc: entry_pc,
                         reason: "code page translation unavailable",
@@ -238,7 +272,30 @@ impl CodePageTracker {
                         reason: "code page not executable",
                     });
                 }
-                out.push((va_pfn, pa_pfn));
+                let (final_pa, is_huge) = match prev {
+                    Some(p) if p.pa_pfn == pa_pfn => (pa_pfn, p.is_huge || sz > 4_096),
+                    Some(_) => {
+                        let (pa2, sz2, exec2) = mmu
+                            .translate_exec_pfn_ro(space, va_pfn, true)
+                            .map_err(|_| JitError::UnsupportedBlock {
+                                pc: entry_pc,
+                                reason: "code page translation unavailable",
+                            })?;
+                        if require_exec && !exec2 {
+                            return Err(JitError::UnsupportedBlock {
+                                pc: entry_pc,
+                                reason: "code page not executable",
+                            });
+                        }
+                        (pa2, sz2 > 4_096)
+                    }
+                    None => (pa_pfn, sz > 4_096),
+                };
+                out.push(ResolvedCodePage {
+                    va_pfn,
+                    pa_pfn: final_pa,
+                    is_huge,
+                });
             }
             Ok(())
         };
@@ -249,18 +306,18 @@ impl CodePageTracker {
         Ok(())
     }
 
-    /// Records previously resolved `(va_pfn, phys_pfn)` pairs for `mode`.
+    /// Records previously resolved `(va_pfn, phys_pfn, is_huge)` entries for `mode`.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "cranelift"))]
     pub(crate) fn record_resolved(
         &mut self,
         mode: MmuMode,
         paging_enabled: bool,
-        resolved: &[(u64, u64)],
+        resolved: &[ResolvedCodePage],
     ) {
         self.last_paging_enabled = Some(paging_enabled);
         let mode_idx = mode.raw() as usize;
-        for &(va_pfn, pa_pfn) in resolved {
-            self.insert_mapping(mode_idx, va_pfn, pa_pfn);
+        for &r in resolved {
+            self.insert_mapping(mode_idx, r.va_pfn, r.pa_pfn, r.is_huge);
         }
     }
 
@@ -396,8 +453,8 @@ impl CodePageTracker {
             // when asked to validate a mode other than `emu.mmu().current_mmu_mode()`.
             stale.extend(self.by_mode[mode_idx].keys().copied());
         } else if !cur_paging {
-            for (&va_pfn, &old_pa_pfn) in &self.by_mode[mode_idx] {
-                if va_pfn != old_pa_pfn
+            for (&va_pfn, &tracked) in &self.by_mode[mode_idx] {
+                if va_pfn != tracked.pa_pfn
                     || dirty.contains(&va_pfn)
                     || !mmu.is_phys_page_exec(space, va_pfn, require_exec)
                 {
@@ -408,7 +465,9 @@ impl CodePageTracker {
             let mut span_va_base: u64 = 0;
             let mut span_pa_base: u64 = 0;
             let mut span_va_end: u64 = 0;
-            for (&va_pfn, &old_pa_pfn) in &self.by_mode[mode_idx] {
+            let mut newly_huge: Vec<u64> = Vec::new();
+            for (&va_pfn, &tracked) in &self.by_mode[mode_idx] {
+                let old_pa_pfn = tracked.pa_pfn;
                 let ok = if dirty.contains(&va_pfn) {
                     false
                 } else if va_pfn >= span_va_base && va_pfn < span_va_end {
@@ -416,13 +475,20 @@ impl CodePageTracker {
                     expected_pa == old_pa_pfn
                         && mmu.is_phys_page_exec(space, old_pa_pfn, require_exec)
                 } else {
-                    match mmu.translate_exec_pfn_ro(space, va_pfn, true) {
+                    // Non-huge 4 KiB pages cannot have unannounced hugepage siblings, and both
+                    // `flush_all_tlbs()` and targeted `invalidate_vpn(va_pfn)` always evict
+                    // `SoftMmu.exec_tlb`; hugepage entries always bypass `exec_tlb` to catch
+                    // sibling sub-page remaps even when the architectural TLB was cleared.
+                    match mmu.translate_exec_pfn_ro(space, va_pfn, tracked.is_huge) {
                         Ok((pa_pfn, page_size, executable))
                             if (!require_exec || executable)
                                 && pa_pfn == old_pa_pfn
                                 && mmu.is_phys_page_exec(space, pa_pfn, require_exec) =>
                         {
                             if page_size > 4_096 && page_size.is_power_of_two() {
+                                if !tracked.is_huge {
+                                    newly_huge.push(va_pfn);
+                                }
                                 let pages = page_size >> 12;
                                 let mask = pages - 1;
                                 let vb = va_pfn & !mask;
@@ -440,6 +506,11 @@ impl CodePageTracker {
                 };
                 if !ok {
                     stale.push(va_pfn);
+                }
+            }
+            for vp in newly_huge {
+                if let Some(slot) = self.by_mode[mode_idx].get_mut(&vp) {
+                    slot.is_huge = true;
                 }
             }
         }
@@ -464,8 +535,608 @@ impl CodePageTracker {
         if vctx.stats.flushes != flushes_before {
             self.clear_after_cache_flush();
             vctx.unsupported.clear();
+            vctx.ras.clear_all();
+        } else if removed > 0 {
+            vctx.ras.on_pages_invalidated();
         }
         // `invalidate_pages_in_mode` already bumped `cache.epoch()`, lazily gating `vctx.l1`.
         Ok(removed)
     }
+}
+
+#[cfg(feature = "cranelift")]
+#[inline]
+const fn sext_u64(val: u64, size: u8) -> i64 {
+    let bits = (size as u32) * 8;
+    if bits >= 64 {
+        val as i64
+    } else {
+        ((val << (64 - bits)) as i64) >> (64 - bits)
+    }
+}
+
+#[cfg(feature = "cranelift")]
+pub(crate) fn eval_const_alu(
+    op: gndli_sleigh::PcodeOp,
+    l: u64,
+    lsz: u8,
+    r: Option<(u64, u8)>,
+    dsz: u8,
+) -> Option<u64> {
+    use gndli_sleigh::PcodeOp;
+    let dm = crate::pcode_opt::width_mask(dsz);
+    let bits = u64::from(lsz) * 8;
+    Some(match (op, r) {
+        (PcodeOp::Copy | PcodeOp::IntZExt, None) => l & dm,
+        (PcodeOp::IntSExt, None) => (sext_u64(l, lsz) as u64) & dm,
+        (PcodeOp::IntNegate, None) => (!l) & dm,
+        (PcodeOp::Int2Comp, None) => l.wrapping_neg() & dm,
+        (PcodeOp::BoolNegate, None) => u64::from(l == 0),
+        (PcodeOp::IntAdd, Some((rv, _))) => l.wrapping_add(rv) & dm,
+        (PcodeOp::IntSub, Some((rv, _))) => l.wrapping_sub(rv) & dm,
+        (PcodeOp::IntAnd, Some((rv, _))) => (l & rv) & dm,
+        (PcodeOp::IntOr, Some((rv, _))) => (l | rv) & dm,
+        (PcodeOp::IntXor, Some((rv, _))) => (l ^ rv) & dm,
+        (PcodeOp::IntEqual, Some((rv, _))) => u64::from(l == rv),
+        (PcodeOp::IntNotEqual, Some((rv, _))) => u64::from(l != rv),
+        (PcodeOp::IntLess, Some((rv, _))) => u64::from(l < rv),
+        (PcodeOp::IntLessEqual, Some((rv, _))) => u64::from(l <= rv),
+        (PcodeOp::IntSLess, Some((rv, rsz))) => u64::from(sext_u64(l, lsz) < sext_u64(rv, rsz)),
+        (PcodeOp::IntSLessEqual, Some((rv, rsz))) => {
+            u64::from(sext_u64(l, lsz) <= sext_u64(rv, rsz))
+        }
+        (PcodeOp::BoolAnd, Some((rv, _))) => u64::from(l != 0 && rv != 0),
+        (PcodeOp::BoolOr, Some((rv, _))) => u64::from(l != 0 || rv != 0),
+        (PcodeOp::BoolXor, Some((rv, _))) => u64::from((l != 0) ^ (rv != 0)),
+        (PcodeOp::IntLeft, Some((rv, _))) if rv < bits => (l << rv) & dm,
+        (PcodeOp::IntRight, Some((rv, _))) if rv < bits => (l >> rv) & dm,
+        (PcodeOp::IntSRight, Some((rv, _))) if rv < bits => ((sext_u64(l, lsz) >> rv) as u64) & dm,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "cranelift")]
+#[derive(Default)]
+struct UniqueLive {
+    lo: u128,
+    hi: Vec<u32>,
+}
+
+#[cfg(feature = "cranelift")]
+impl UniqueLive {
+    fn clear(&mut self) {
+        self.lo = 0;
+        self.hi.clear();
+    }
+    fn is_live(&self, off: u32, sz: u8) -> bool {
+        (0..u32::from(sz)).any(|b| {
+            let p = off.wrapping_add(b);
+            if p < 128 {
+                (self.lo & (1u128 << p)) != 0
+            } else {
+                self.hi.contains(&p)
+            }
+        })
+    }
+    fn mark_range(&mut self, off: u32, sz: u32) {
+        for b in 0..sz {
+            let p = off.wrapping_add(b);
+            if p < 128 {
+                self.lo |= 1u128 << p;
+            } else if !self.hi.contains(&p) {
+                self.hi.push(p);
+            }
+        }
+    }
+    fn mark(&mut self, op: crate::pcode_opt::OptOperand) {
+        if let crate::pcode_opt::OptOperand::Unique { offset, size } = op {
+            self.mark_range(offset, u32::from(size));
+        }
+    }
+    fn kill(&mut self, d: crate::pcode_opt::OptDest) {
+        if let crate::pcode_opt::OptDest::Unique { offset, size } = d {
+            for b in 0..u32::from(size) {
+                let p = offset.wrapping_add(b);
+                if p < 128 {
+                    self.lo &= !(1u128 << p);
+                } else {
+                    self.hi.retain(|&x| x != p);
+                }
+            }
+        }
+    }
+}
+
+/// Bit-exact algebraic simplification, constant propagation, accumulator folding (`push`/`pop`),
+/// and dead-`Unique` elimination across straight-line instructions in an [`crate::pcode_opt::OptBlock`].
+/// Every guest `Reg` write is preserved in place so trap/fault/digest semantics stay 100% exact.
+#[cfg(feature = "cranelift")]
+pub(crate) fn simplify_opt_block_algebra(opt: &mut crate::pcode_opt::OptBlock) {
+    use crate::pcode_opt::{BranchTarget, OptDest, OptInstKind, OptOp, OptOperand, width_mask};
+    use crate::tier1_cache::{op_touches_dest, opt_dest_overlaps, opt_op_overlaps_dest};
+    use gndli_sleigh::PcodeOp;
+
+    let (mut reg_consts, mut uniq_consts, mut uniq_alias, mut uniq_bools) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut keep, mut ulive) = (Vec::new(), Vec::new(), UniqueLive::default());
+    let mut delta_ops: isize = 0;
+
+    let inval = |rc: &mut Vec<(u32, u8, u64)>,
+                 uc: &mut Vec<(u32, u8, u64)>,
+                 ua: &mut Vec<(u32, u8, OptOperand)>,
+                 ub: &mut Vec<(u32, u8)>,
+                 d: OptDest| {
+        match d {
+            OptDest::Reg { offset, size } => {
+                let end = offset.saturating_add(u32::from(size));
+                rc.retain(|&(o, s, _)| !(o < end && offset < o.saturating_add(u32::from(s))));
+            }
+            OptDest::Unique { offset, size } => {
+                let end = offset.saturating_add(u32::from(size));
+                uc.retain(|&(o, s, _)| !(o < end && offset < o.saturating_add(u32::from(s))));
+                ub.retain(|&(o, s)| !(o < end && offset < o.saturating_add(u32::from(s))));
+            }
+        }
+        ua.retain(|&(o, s, src)| {
+            !opt_dest_overlaps(OptDest::Unique { offset: o, size: s }, d)
+                && !opt_op_overlaps_dest(src, d)
+        });
+    };
+
+    for inst in &mut opt.insts {
+        let OptInstKind::Ops { ops, .. } = &mut inst.kind else {
+            reg_consts.clear();
+            continue;
+        };
+        if ops.is_empty()
+            || ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OptOp::Branch {
+                        target: BranchTarget::IntraOp(_)
+                    } | OptOp::CBranch {
+                        target: BranchTarget::IntraOp(_),
+                        ..
+                    } | OptOp::BailIfNonZero { .. }
+                        | OptOp::CallOtherInline { .. }
+                        | OptOp::Float { .. }
+                        | OptOp::FloatExt { .. }
+                        | OptOp::VecFloat { .. }
+                        | OptOp::RvvOp { .. }
+                        | OptOp::AvxGather { .. }
+                        | OptOp::VecInt { .. }
+                        | OptOp::VecMem { .. }
+                )
+            })
+        {
+            reg_consts.clear();
+            continue;
+        }
+        let orig_len = ops.len();
+        uniq_consts.clear();
+        uniq_alias.clear();
+        uniq_bools.clear();
+        out.clear();
+        let mut pending_adj: Option<(usize, OptDest, PcodeOp, OptOperand, u64)> = None;
+
+        for &raw_op in ops.iter() {
+            let sub = |x: OptOperand, allow_c: bool| -> OptOperand {
+                let mut cur = x;
+                if let OptOperand::Unique { offset, size } = cur {
+                    if allow_c
+                        && let Some(&(_, _, v)) = uniq_consts
+                            .iter()
+                            .rev()
+                            .find(|&&(o, s, _)| o == offset && s == size)
+                    {
+                        return OptOperand::Const { value: v, size };
+                    }
+                    if let Some(&(_, _, src)) = uniq_alias
+                        .iter()
+                        .rev()
+                        .find(|&&(o, s, _)| o == offset && s == size)
+                    {
+                        cur = src;
+                    }
+                }
+                if allow_c
+                    && let OptOperand::Reg { offset, size } = cur
+                    && let Some(&(_, _, v)) = reg_consts
+                        .iter()
+                        .rev()
+                        .find(|&&(o, s, _)| o == offset && s == size)
+                {
+                    return OptOperand::Const { value: v, size };
+                }
+                cur
+            };
+
+            let op = match raw_op {
+                OptOp::Alu {
+                    op: k,
+                    dst,
+                    lhs,
+                    rhs,
+                } => crate::compile::simplify_alu_op(
+                    k,
+                    dst,
+                    sub(lhs, true),
+                    rhs.map(|r| sub(r, true)),
+                    &uniq_bools,
+                ),
+                OptOp::SubPiece {
+                    dst,
+                    src,
+                    byte_offset,
+                } => {
+                    let (ns, dsz) = (sub(src, true), dst.size());
+                    if let OptOperand::Const { value, size } = ns {
+                        let sh = u32::from(byte_offset) * 8;
+                        let v = if sh < 64 {
+                            ((value & width_mask(size)) >> sh) & width_mask(dsz)
+                        } else {
+                            0
+                        };
+                        OptOp::Alu {
+                            op: PcodeOp::Copy,
+                            dst,
+                            lhs: OptOperand::Const {
+                                value: v,
+                                size: dsz,
+                            },
+                            rhs: None,
+                        }
+                    } else if byte_offset == 0 && ns.size() == dsz {
+                        OptOp::Alu {
+                            op: PcodeOp::Copy,
+                            dst,
+                            lhs: ns,
+                            rhs: None,
+                        }
+                    } else {
+                        OptOp::SubPiece {
+                            dst,
+                            src: ns,
+                            byte_offset,
+                        }
+                    }
+                }
+                OptOp::LoadRam { dst, addr } => OptOp::LoadRam {
+                    dst,
+                    addr: sub(addr, true),
+                },
+                OptOp::LoadRamPair {
+                    addr,
+                    dst_lo,
+                    dst_hi,
+                } => OptOp::LoadRamPair {
+                    addr: sub(addr, true),
+                    dst_lo,
+                    dst_hi,
+                },
+                OptOp::StoreRam { addr, val } => OptOp::StoreRam {
+                    addr: sub(addr, true),
+                    val: sub(val, true),
+                },
+                OptOp::StoreRamPair { addr, lo, hi } => OptOp::StoreRamPair {
+                    addr: sub(addr, true),
+                    lo: sub(lo, true),
+                    hi: sub(hi, true),
+                },
+                OptOp::StoreRamSpan {
+                    addr,
+                    src_unique,
+                    byte_len,
+                } => OptOp::StoreRamSpan {
+                    addr: sub(addr, true),
+                    src_unique,
+                    byte_len,
+                },
+                OptOp::ArmBranchInd {
+                    target,
+                    tmode,
+                    tmode_bit,
+                } => OptOp::ArmBranchInd {
+                    target: sub(target, false),
+                    tmode: sub(tmode, false),
+                    tmode_bit,
+                },
+                OptOp::BranchInd { target } => OptOp::BranchInd {
+                    target: sub(target, false),
+                },
+                OptOp::CBranch { target, cond } => OptOp::CBranch {
+                    target,
+                    cond: sub(cond, false),
+                },
+                other => other,
+            };
+
+            if let OptOp::Alu {
+                op: PcodeOp::Copy,
+                dst,
+                lhs,
+                rhs: None,
+            } = op
+                && lhs == dst.as_operand()
+            {
+                continue;
+            }
+            let mut folded_adj = false;
+            if let OptOp::Alu {
+                op: k @ (PcodeOp::IntAdd | PcodeOp::IntSub),
+                dst,
+                lhs,
+                rhs: Some(OptOperand::Const { value, size }),
+            } = op
+                && dst.size() == size
+                && lhs.size() == size
+                && matches!(size, 4 | 8)
+            {
+                if let Some((p_idx, p_dst, p_op, p_base, p_k)) = pending_adj
+                    && p_dst == dst
+                    && lhs == dst.as_operand()
+                    && p_op == k
+                {
+                    let nk = p_k.wrapping_add(value) & width_mask(size);
+                    out[p_idx] = OptOp::Alu {
+                        op: p_op,
+                        dst,
+                        lhs: p_base,
+                        rhs: Some(OptOperand::Const { value: nk, size }),
+                    };
+                    pending_adj = Some((p_idx, p_dst, p_op, p_base, nk));
+                    folded_adj = true;
+                } else {
+                    pending_adj = Some((out.len(), dst, k, lhs, value & width_mask(size)));
+                }
+            } else if let Some((_, p_dst, _, p_base, _)) = pending_adj {
+                let (rd, wd) = op_touches_dest(op, p_dst);
+                let base_w = match p_base {
+                    OptOperand::Reg { offset, size } => {
+                        op_touches_dest(op, OptDest::Reg { offset, size }).1
+                    }
+                    OptOperand::Unique { offset, size } => {
+                        op_touches_dest(op, OptDest::Unique { offset, size }).1
+                    }
+                    OptOperand::Const { .. } => false,
+                };
+                if rd || wd || base_w || !matches!(op, OptOp::Alu { .. } | OptOp::SubPiece { .. }) {
+                    pending_adj = None;
+                }
+            }
+            match op {
+                OptOp::Alu {
+                    op: k,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    inval(
+                        &mut reg_consts,
+                        &mut uniq_consts,
+                        &mut uniq_alias,
+                        &mut uniq_bools,
+                        dst,
+                    );
+                    if k == PcodeOp::Copy && rhs.is_none() {
+                        match (dst, lhs) {
+                            (OptDest::Reg { offset, size }, OptOperand::Const { value, .. }) => {
+                                reg_consts.push((offset, size, value & width_mask(size)));
+                            }
+                            (OptDest::Unique { offset, size }, OptOperand::Const { value, .. }) => {
+                                uniq_consts.push((offset, size, value & width_mask(size)));
+                            }
+                            (OptDest::Unique { offset, size }, src) if src.size() == size => {
+                                uniq_alias.push((offset, size, src));
+                            }
+                            _ => {}
+                        }
+                    } else if let OptDest::Unique { offset, size } = dst
+                        && matches!(
+                            k,
+                            PcodeOp::BoolAnd
+                                | PcodeOp::BoolOr
+                                | PcodeOp::BoolXor
+                                | PcodeOp::BoolNegate
+                                | PcodeOp::IntEqual
+                                | PcodeOp::IntNotEqual
+                                | PcodeOp::IntLess
+                                | PcodeOp::IntLessEqual
+                                | PcodeOp::IntSLess
+                                | PcodeOp::IntSLessEqual
+                                | PcodeOp::IntCarry
+                                | PcodeOp::IntSCarry
+                                | PcodeOp::IntSBorrow
+                        )
+                    {
+                        uniq_bools.push((offset, size));
+                    }
+                }
+                OptOp::SubPiece { dst, .. }
+                | OptOp::LoadRam { dst, .. }
+                | OptOp::LoadSpace { dst, .. }
+                | OptOp::DivRem { dst, .. }
+                | OptOp::UMulHi { dst, .. } => {
+                    inval(
+                        &mut reg_consts,
+                        &mut uniq_consts,
+                        &mut uniq_alias,
+                        &mut uniq_bools,
+                        dst,
+                    );
+                }
+                OptOp::LoadRamPair { dst_lo, dst_hi, .. } => {
+                    for d in [dst_lo, dst_hi] {
+                        inval(
+                            &mut reg_consts,
+                            &mut uniq_consts,
+                            &mut uniq_alias,
+                            &mut uniq_bools,
+                            d,
+                        );
+                    }
+                }
+                OptOp::StoreRam { .. }
+                | OptOp::StoreRamPair { .. }
+                | OptOp::StoreRamQuad { .. }
+                | OptOp::StoreRamSpan { .. }
+                | OptOp::StoreSpace { .. }
+                | OptOp::ZeroCacheLine { .. } => {}
+                _ => {
+                    reg_consts.clear();
+                    uniq_consts.clear();
+                    uniq_alias.clear();
+                    uniq_bools.clear();
+                }
+            }
+            if !folded_adj {
+                out.push(op);
+            }
+        }
+
+        // Backward pass: fuse `PureOp u, ..; Copy dst, u` (when `u` is dead) & drop dead `Unique`s.
+        ulive.clear();
+        keep.clear();
+        keep.resize(out.len(), true);
+        for idx in (0..out.len()).rev() {
+            let cur = out[idx];
+            if let OptOp::Alu {
+                op: PcodeOp::Copy,
+                dst,
+                lhs:
+                    OptOperand::Unique {
+                        offset: uo,
+                        size: usz,
+                    },
+                rhs: None,
+            } = cur
+                && dst.size() == usz
+                && idx > 0
+                && !ulive.is_live(uo, usz)
+                && let OptOp::Alu { dst: pd, .. } | OptOp::SubPiece { dst: pd, .. } =
+                    &mut out[idx - 1]
+                && *pd
+                    == (OptDest::Unique {
+                        offset: uo,
+                        size: usz,
+                    })
+            {
+                *pd = dst;
+                keep[idx] = false;
+                continue;
+            }
+            match cur {
+                OptOp::Alu { dst, lhs, rhs, .. } => {
+                    if let OptDest::Unique { offset, size } = dst
+                        && !ulive.is_live(offset, size)
+                    {
+                        keep[idx] = false;
+                        continue;
+                    }
+                    ulive.kill(dst);
+                    ulive.mark(lhs);
+                    if let Some(r) = rhs {
+                        ulive.mark(r);
+                    }
+                }
+                OptOp::SubPiece { dst, src, .. } => {
+                    if let OptDest::Unique { offset, size } = dst
+                        && !ulive.is_live(offset, size)
+                    {
+                        keep[idx] = false;
+                        continue;
+                    }
+                    ulive.kill(dst);
+                    ulive.mark(src);
+                }
+                OptOp::UMulHi { dst, lhs, rhs } | OptOp::DivRem { dst, lhs, rhs, .. } => {
+                    ulive.kill(dst);
+                    ulive.mark(lhs);
+                    ulive.mark(rhs);
+                }
+                OptOp::LoadRam { dst, addr } | OptOp::LoadSpace { dst, addr, .. } => {
+                    ulive.kill(dst);
+                    ulive.mark(addr);
+                }
+                OptOp::LoadRamPair {
+                    addr,
+                    dst_lo,
+                    dst_hi,
+                } => {
+                    ulive.kill(dst_lo);
+                    ulive.kill(dst_hi);
+                    ulive.mark(addr);
+                }
+                OptOp::StoreRam { addr, val } | OptOp::StoreSpace { addr, val, .. } => {
+                    ulive.mark(addr);
+                    ulive.mark(val);
+                }
+                OptOp::StoreRamPair { addr, lo, hi } => {
+                    for o in [addr, lo, hi] {
+                        ulive.mark(o);
+                    }
+                }
+                OptOp::StoreRamQuad { addr, words } => {
+                    ulive.mark(addr);
+                    for w in words {
+                        ulive.mark(w);
+                    }
+                }
+                OptOp::StoreRamSpan {
+                    addr,
+                    src_unique,
+                    byte_len,
+                } => {
+                    ulive.mark(addr);
+                    ulive.mark_range(src_unique, u32::from(byte_len));
+                }
+                OptOp::ZeroCacheLine { addr }
+                | OptOp::BranchInd { target: addr }
+                | OptOp::CBranch { cond: addr, .. } => ulive.mark(addr),
+                OptOp::ArmBranchInd { target, tmode, .. } => {
+                    ulive.mark(target);
+                    ulive.mark(tmode);
+                }
+                OptOp::UDiv128 {
+                    dst_q,
+                    dst_r,
+                    lo,
+                    hi,
+                    div,
+                }
+                | OptOp::SDiv128 {
+                    dst_q,
+                    dst_r,
+                    lo,
+                    hi,
+                    div,
+                } => {
+                    for d in [dst_q, dst_r] {
+                        ulive.kill(d);
+                    }
+                    for o in [lo, hi, div] {
+                        ulive.mark(o);
+                    }
+                }
+                OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+                    if let Some(d) = dst {
+                        ulive.kill(d);
+                    }
+                    if let Some(v) = val {
+                        ulive.mark(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ops.clear();
+        for (ri, &op) in out.iter().enumerate() {
+            if keep[ri] {
+                ops.push(op);
+            }
+        }
+        delta_ops += ops.len() as isize - orig_len as isize;
+    }
+
+    opt.opt_op_count = (opt.opt_op_count as isize + delta_ops).max(0) as usize;
 }

@@ -695,8 +695,8 @@ impl SoftMmu {
                     let ok = self
                         .spaces
                         .get(&space)
-                        .and_then(|s| s.get_page_slot(phys_pfn))
-                        .is_some_and(|(_, and, _)| (and & req) == req);
+                        .and_then(|s| s.get_page_view(phys_pfn))
+                        .is_some_and(|v| (v.and & req) == req);
                     if !ok {
                         return false;
                     }
@@ -745,16 +745,14 @@ impl SoftMmu {
                     let pfn = pa >> PAGE_SHIFT;
                     let off = (pa & PAGE_MASK) as usize;
                     let n = len as usize;
-                    if let Some((page, _, _)) =
-                        self.spaces.get(&space).and_then(|s| s.get_page_slot(pfn))
-                    {
+                    if let Some(view) = self.spaces.get(&space).and_then(|s| s.get_page_view(pfn)) {
                         out.push(MemUndoChunk {
                             space,
                             pfn,
                             offset: off as u16,
                             len: len as u16,
-                            data: page.data[off..off + n].to_vec(),
-                            perm: page.perm[off..off + n].to_vec(),
+                            data: view.data[off..off + n].to_vec(),
+                            perm: view.perm[off..off + n].to_vec(),
                         });
                     }
                 }

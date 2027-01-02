@@ -475,6 +475,15 @@ pub(crate) fn forward_unique_subslices(
                 }
             }
             OptOp::VecFloat { .. } => {}
+            OptOp::VecInt { dst, scalar, .. } => {
+                if let crate::pcode_opt::VecIntDest::Scalar(d) = dst {
+                    chk_d(d);
+                }
+                if let Some(s) = scalar {
+                    chk_r(s);
+                }
+            }
+            OptOp::VecMem { addr, .. } => chk_r(addr),
             OptOp::SubPiece { dst, src, .. } => {
                 chk_d(dst);
                 chk_r(src);
@@ -539,7 +548,21 @@ pub(crate) fn forward_unique_subslices(
                 chk_r(target);
                 chk_r(tmode);
             }
-            OptOp::Branch { .. } => {}
+            OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+                if let Some(d) = dst {
+                    chk_d(d);
+                }
+                if let Some(v) = val {
+                    chk_r(v);
+                }
+            }
+            OptOp::RvvOp { scalar, .. } => {
+                if let Some(s) = scalar {
+                    chk_r(s);
+                }
+            }
+            OptOp::AvxGather { base_addr, .. } => chk_r(base_addr),
+            OptOp::Branch { .. } | OptOp::CallOtherInline { .. } => {}
         }
         if has_wide_write && has_narrow_read {
             break;
@@ -636,6 +659,12 @@ pub(crate) fn forward_unique_subslices(
                     }
                 }
                 OptOp::VecFloat { .. } => {}
+                OptOp::VecInt { scalar, .. } => {
+                    if let Some(s) = scalar.as_mut() {
+                        rewrite_in(s, &active, &mut prefix, uniq_end);
+                    }
+                }
+                OptOp::VecMem { addr, .. } => rewrite_in(addr, &active, &mut prefix, uniq_end),
                 OptOp::SubPiece { src, .. } => rewrite_in(src, &active, &mut prefix, uniq_end),
                 OptOp::LoadRam { addr, .. }
                 | OptOp::LoadSpace { addr, .. }
@@ -676,7 +705,20 @@ pub(crate) fn forward_unique_subslices(
                     rewrite_in(target, &active, &mut prefix, uniq_end);
                     rewrite_in(tmode, &active, &mut prefix, uniq_end);
                 }
-                OptOp::Branch { .. } => {}
+                OptOp::CsrAccess { val, .. } | OptOp::FastSysreg { val, .. } => {
+                    if let Some(v) = val.as_mut() {
+                        rewrite_in(v, &active, &mut prefix, uniq_end);
+                    }
+                }
+                OptOp::RvvOp { scalar, .. } => {
+                    if let Some(s) = scalar.as_mut() {
+                        rewrite_in(s, &active, &mut prefix, uniq_end);
+                    }
+                }
+                OptOp::AvxGather { base_addr, .. } => {
+                    rewrite_in(base_addr, &active, &mut prefix, uniq_end);
+                }
+                OptOp::Branch { .. } | OptOp::CallOtherInline { .. } => {}
             }
         }
         match op {
@@ -688,8 +730,15 @@ pub(crate) fn forward_unique_subslices(
             | OptOp::UMulHi { dst, .. }
             | OptOp::Float { dst, .. }
             | OptOp::FloatExt { dst, .. } => record_write(&mut active, dst),
+            OptOp::CsrAccess { dst: Some(dst), .. } | OptOp::FastSysreg { dst: Some(dst), .. } => {
+                record_write(&mut active, dst)
+            }
             OptOp::VecFloat {
                 dst: crate::pcode_opt::VecLoc::Unique(off),
+                ..
+            }
+            | OptOp::VecInt {
+                dst: crate::pcode_opt::VecIntDest::Vec(crate::pcode_opt::VecLoc::Unique(off)),
                 ..
             } => {
                 record_write(
@@ -706,6 +755,35 @@ pub(crate) fn forward_unique_subslices(
                         size: 8,
                     },
                 );
+            }
+            OptOp::VecInt {
+                dst: crate::pcode_opt::VecIntDest::Scalar(d),
+                ..
+            } => record_write(&mut active, d),
+            OptOp::VecMem {
+                is_store: false,
+                lo,
+                hi,
+                ..
+            } => {
+                for loc in [Some(lo), hi].into_iter().flatten() {
+                    if let crate::pcode_opt::VecLoc::Unique(off) = loc {
+                        record_write(
+                            &mut active,
+                            OptDest::Unique {
+                                offset: off,
+                                size: 8,
+                            },
+                        );
+                        record_write(
+                            &mut active,
+                            OptDest::Unique {
+                                offset: off + 8,
+                                size: 8,
+                            },
+                        );
+                    }
+                }
             }
             OptOp::LoadRamPair { dst_lo, dst_hi, .. } => {
                 record_write(&mut active, dst_lo);

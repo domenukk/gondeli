@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use gndli_agent::gndli_emu::{MockNetEvent, SyscallTraceEntry};
 use gndli_agent::gndli_loader::{MigrationOptions, PackerInfo};
 use gndli_agent::gndli_sleigh::DisasmInsn;
 use gndli_agent::{AgentError, DisasmLine, parse_address};
@@ -505,6 +506,31 @@ pub(crate) struct FfiSanitizerOptions {
     pub(crate) asan_quarantine_limit: Option<u64>,
 }
 
+/// Canonical safe-mode & untrusted execution configuration parsed by
+/// `gndli_emu_set_safe_mode_json`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct FfiSafeModeOptions {
+    pub(crate) safe_mode: Option<bool>,
+    pub(crate) rootfs: Option<String>,
+    pub(crate) rootfs_tar_hex: Option<String>,
+    pub(crate) net_mode: Option<String>,
+    pub(crate) host_fs: Option<bool>,
+    pub(crate) sysroot: Option<String>,
+    pub(crate) max_steps: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) max_ram_mb: Option<u64>,
+    pub(crate) max_vfs_mb: Option<u64>,
+    pub(crate) max_fds: Option<usize>,
+    pub(crate) max_procs: Option<usize>,
+    pub(crate) max_output_bytes: Option<usize>,
+    pub(crate) deterministic: Option<bool>,
+    pub(crate) clear_env: Option<bool>,
+    pub(crate) lua_script: Option<String>,
+    pub(crate) lua_fuel: Option<u64>,
+    pub(crate) lua_memfs: Option<bool>,
+}
+
 /// Typed Linux-user ELF load options parsed by `gndli_emu_load_elf`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -513,6 +539,49 @@ pub(crate) struct FfiLoadElfOptions {
     pub(crate) envp: Option<Vec<String>>,
     pub(crate) stdin_hex: Option<String>,
     pub(crate) stack_size: Option<u64>,
+    pub(crate) safe_mode: Option<bool>,
+    pub(crate) rootfs: Option<String>,
+    pub(crate) rootfs_tar_hex: Option<String>,
+    pub(crate) net_mode: Option<String>,
+    pub(crate) host_fs: Option<bool>,
+    pub(crate) sysroot: Option<String>,
+    pub(crate) max_steps: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) max_ram_mb: Option<u64>,
+    pub(crate) max_vfs_mb: Option<u64>,
+    pub(crate) max_fds: Option<usize>,
+    pub(crate) max_procs: Option<usize>,
+    pub(crate) max_output_bytes: Option<usize>,
+    pub(crate) deterministic: Option<bool>,
+    pub(crate) clear_env: Option<bool>,
+    pub(crate) lua_script: Option<String>,
+    pub(crate) lua_fuel: Option<u64>,
+    pub(crate) lua_memfs: Option<bool>,
+}
+
+impl FfiLoadElfOptions {
+    pub(crate) fn safe_mode_options(&self) -> FfiSafeModeOptions {
+        FfiSafeModeOptions {
+            safe_mode: self.safe_mode,
+            rootfs: self.rootfs.clone(),
+            rootfs_tar_hex: self.rootfs_tar_hex.clone(),
+            net_mode: self.net_mode.clone(),
+            host_fs: self.host_fs,
+            sysroot: self.sysroot.clone(),
+            max_steps: self.max_steps,
+            timeout_ms: self.timeout_ms,
+            max_ram_mb: self.max_ram_mb,
+            max_vfs_mb: self.max_vfs_mb,
+            max_fds: self.max_fds,
+            max_procs: self.max_procs,
+            max_output_bytes: self.max_output_bytes,
+            deterministic: self.deterministic,
+            clear_env: self.clear_env,
+            lua_script: self.lua_script.clone(),
+            lua_fuel: self.lua_fuel,
+            lua_memfs: self.lua_memfs,
+        }
+    }
 }
 
 /// Typed ELF load report serialized by `gndli_emu_load_elf`.
@@ -533,6 +602,12 @@ pub(crate) struct FfiLinuxStdioReport {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lua_output: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) mock_net_events: Vec<MockNetEvent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) syscalls: Vec<SyscallTraceEntry>,
 }
 
 /// Typed JIT statistics serialized when the JIT engine has been initialized.

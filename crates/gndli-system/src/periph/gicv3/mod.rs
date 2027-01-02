@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use core::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,12 @@ use crate::trust::{BusTxn, SecurityState};
 /// Total number of supported interrupt IDs (`0..256`: SGI + PPI + SPI).
 pub const GICV3_MAX_IRQS: usize = 256;
 
+/// Lowest architectural Locality-specific Peripheral Interrupt (`LPI`) INTID.
+pub const GICV3_LPI_MIN_INTID: u32 = 8192;
+
+/// `GICR_CTLR` bit 0: enable LPI delivery on this redistributor.
+pub const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
+
 /// Spurious interrupt ID returned by `IAR` when no deliverable IRQ is pending.
 pub const GICV3_SPURIOUS_IRQ: u32 = 1023;
 
@@ -28,11 +35,22 @@ pub const GICD_SIZE: u64 = 0x1_0000;
 /// Default `GICR` redistributor aperture size (`128 KiB`).
 pub const GICR_SIZE: u64 = 0x2_0000;
 
+pub mod its;
 mod vgic;
 
+pub use its::{
+    GITS_BASER_BASE, GITS_BASER_COUNT, GITS_BASER_TYPE_COLLECTION, GITS_BASER_TYPE_DEVICE,
+    GITS_BASER_TYPE_SHIFT, GITS_BASER_VALID, GITS_CBASER, GITS_CREADR, GITS_CTLR,
+    GITS_CTLR_ENABLED, GITS_CTLR_QUIESCENT, GITS_CWRITER, GITS_IIDR, GITS_PIDR2, GITS_SIZE,
+    GITS_TRANSLATER, GITS_TYPER, GicV3Its, ITS_CMD_CLEAR, ITS_CMD_DISCARD, ITS_CMD_INT,
+    ITS_CMD_INV, ITS_CMD_INVALL, ITS_CMD_MAPC, ITS_CMD_MAPD, ITS_CMD_MAPI, ITS_CMD_MAPTI,
+    ITS_CMD_SIZE, ITS_CMD_SYNC, ItsCommand, ItsDeviceEntry, ItsIttEntry,
+};
 pub use vgic::{VGIC_ICH_VTR_EL2, VGIC_MAINT_IRQ, VGIC_NUM_LRS, VgicV3};
 
 const BITMAP_WORDS: usize = GICV3_MAX_IRQS / 32;
+const MAX_LPI_ENTRIES: usize = 65_536;
+const LPI_BASE_MASK: u64 = 0x000f_ffff_ffff_f000;
 const HINT_ANY_PENDING: u8 = 1 << 0;
 const HINT_ENABLED_PENDING: u8 = 1 << 1;
 
@@ -48,8 +66,14 @@ fn compute_hint(st: &GicV3State) -> u8 {
         any_pending |= p;
         any_enabled |= st.enabled[w] & p & !st.active[w];
     }
-    (u8::from(any_pending != 0) * HINT_ANY_PENDING)
-        | (u8::from(any_enabled != 0) * HINT_ENABLED_PENDING)
+    let lpi_any = !st.lpi_pending.is_empty();
+    let lpi_en = (st.gicr_ctlr & GICR_CTLR_ENABLE_LPIS) != 0
+        && st
+            .lpi_pending
+            .iter()
+            .any(|id| (st.lpi_config.get(id).copied().unwrap_or(0) & 1) != 0);
+    (u8::from(any_pending != 0 || lpi_any) * HINT_ANY_PENDING)
+        | (u8::from(any_enabled != 0 || lpi_en) * HINT_ENABLED_PENDING)
 }
 
 /// GICv3 interrupt security/delivery group.
@@ -82,6 +106,16 @@ struct GicV3State {
     igrpen1_ns: bool,
     /// Stack of `(irq, priority)` representing currently active preempting IRQs.
     active_stack: Vec<(u32, u8)>,
+    #[serde(default)]
+    gicr_ctlr: u32,
+    #[serde(default)]
+    gicr_propbaser: u64,
+    #[serde(default)]
+    gicr_pendbaser: u64,
+    #[serde(default)]
+    lpi_config: BTreeMap<u32, u8>,
+    #[serde(default)]
+    lpi_pending: BTreeSet<u32>,
 }
 
 impl Default for GicV3State {
@@ -100,6 +134,11 @@ impl Default for GicV3State {
             igrpen1_s: true,
             igrpen1_ns: true,
             active_stack: Vec::new(),
+            gicr_ctlr: 0,
+            gicr_propbaser: 0,
+            gicr_pendbaser: 0,
+            lpi_config: BTreeMap::new(),
+            lpi_pending: BTreeSet::new(),
         }
     }
 }
@@ -181,6 +220,22 @@ impl GicV3State {
                 }
             }
         }
+        if (self.gicr_ctlr & GICR_CTLR_ENABLE_LPIS) != 0
+            && filter.is_none_or(|g| g == IrqGroup::Group1Ns)
+            && self.group_enabled(IrqGroup::Group1Ns)
+        {
+            for &irq in &self.lpi_pending {
+                let cfg = self.lpi_config.get(&irq).copied().unwrap_or(0);
+                if (cfg & 1) == 0 {
+                    continue;
+                }
+                let prio = cfg & 0xfc;
+                if prio < limit && best.is_none_or(|(b_irq, b_prio)| (prio, irq) < (b_prio, b_irq))
+                {
+                    best = Some((irq, prio));
+                }
+            }
+        }
         best
     }
 
@@ -188,16 +243,22 @@ impl GicV3State {
         let Some((irq, prio)) = self.highest_pending(filter) else {
             return GICV3_SPURIOUS_IRQ;
         };
-        let idx = irq as usize;
-        let bit = 1u32 << (idx % 32);
-        self.pending[idx / 32] &= !bit;
-        self.active[idx / 32] |= bit;
-        self.active_stack.push((irq, prio));
+        if irq >= GICV3_LPI_MIN_INTID {
+            let _removed = self.lpi_pending.remove(&irq);
+        } else {
+            let idx = irq as usize;
+            let bit = 1u32 << (idx % 32);
+            self.pending[idx / 32] &= !bit;
+            self.active[idx / 32] |= bit;
+        }
+        if self.active_stack.len() < GICV3_MAX_IRQS + 64 {
+            self.active_stack.push((irq, prio));
+        }
         irq
     }
 
     fn priority_drop(&mut self, irq: u32) {
-        if (irq as usize) >= GICV3_MAX_IRQS {
+        if (irq as usize) >= GICV3_MAX_IRQS && irq < GICV3_LPI_MIN_INTID {
             return;
         }
         if let Some(pos) = self.active_stack.iter().rposition(|&(i, _)| i == irq) {
@@ -729,8 +790,11 @@ impl GicV3 {
         Ok(())
     }
 
-    /// Return `true` if `irq` is currently pending.
+    /// Return `true` if `irq` (SGI/PPI/SPI or LPI `>= 8192`) is currently pending.
     pub fn is_pending(&self, irq: u32) -> Result<bool, BusError> {
+        if irq >= GICV3_LPI_MIN_INTID {
+            return Ok(self.lock()?.lpi_pending.contains(&irq));
+        }
         if (irq as usize) >= GICV3_MAX_IRQS {
             return Ok(false);
         }
@@ -815,7 +879,11 @@ impl Peripheral for GicV3 {
                 component: self.name.clone(),
                 msg: e.to_string(),
             })?;
-        if decoded.priority.len() != GICV3_MAX_IRQS || decoded.active_stack.len() > GICV3_MAX_IRQS {
+        if decoded.priority.len() != GICV3_MAX_IRQS
+            || decoded.active_stack.len() > GICV3_MAX_IRQS + 64
+            || decoded.lpi_config.len() > MAX_LPI_ENTRIES
+            || decoded.lpi_pending.len() > MAX_LPI_ENTRIES
+        {
             return Err(BusError::SnapshotCorrupt {
                 component: self.name.clone(),
                 msg: format!(
@@ -870,55 +938,84 @@ impl Peripheral for GicV3Redist {
             component: self.name.clone(),
             msg: format!("mutex poisoned: {err}"),
         })?;
-        let val = if offset < 0x1_0000 {
-            match offset {
-                0x0004 => 0x0000_043b, // GICR_IIDR
-                0x0008 => 1 << 4,      // GICR_TYPER.Last = 1
-                0xffe8 => 0x0000_003b, // GICR_PIDR2 (GICv3)
+        if offset < 0x1_0000 {
+            let val64 = match offset & !0x7 {
+                0x0000 if offset == 0x0000 => u64::from(st.gicr_ctlr),
+                0x0000 => u64::from(0x0000_043bu32), // GICR_IIDR at 0x0004
+                0x0008 => (1u64 << 4) | 1u64,        // GICR_TYPER: Last=1 | PLPIS=1
+                0x0070 => st.gicr_propbaser,
+                0x0078 => st.gicr_pendbaser,
+                0xffe8 => 0x0000_003b,
                 _ => 0,
-            }
-        } else {
-            let sgi_off = offset - 0x1_0000;
-            if sgi_off == 0x0080
-                || sgi_off == 0x0100
-                || sgi_off == 0x0180
-                || sgi_off == 0x0200
-                || sgi_off == 0x0280
-                || sgi_off == 0x0300
-                || sgi_off == 0x0380
-                || sgi_off == 0x0d00
-                || (0x0400..0x0420).contains(&sgi_off)
-            {
-                st.read_reg(sgi_off, is_sec)
-            } else {
+            };
+            let shift = if matches!(offset, 0x0004 | 0xffe8) {
                 0
+            } else {
+                (offset & 0x7) * 8
+            };
+            let raw = (val64 >> shift).to_le_bytes();
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = raw.get(i).copied().unwrap_or(0);
             }
+            return Ok(());
+        }
+        let sgi_off = offset - 0x1_0000;
+        let val = if sgi_off == 0x0080
+            || sgi_off == 0x0100
+            || sgi_off == 0x0180
+            || sgi_off == 0x0200
+            || sgi_off == 0x0280
+            || sgi_off == 0x0300
+            || sgi_off == 0x0380
+            || sgi_off == 0x0d00
+            || (0x0400..0x0420).contains(&sgi_off)
+        {
+            st.read_reg(sgi_off, is_sec)
+        } else {
+            0
         };
         write_le_u32(val, buf);
         Ok(())
     }
 
     fn write(&mut self, offset: u64, txn: &BusTxn, data: &[u8]) -> Result<(), BusError> {
-        if offset >= 0x1_0000 {
-            let is_sec = matches!(txn.security, SecurityState::Secure | SecurityState::Root);
-            let sgi_off = offset - 0x1_0000;
-            if sgi_off == 0x0080
-                || sgi_off == 0x0100
-                || sgi_off == 0x0180
-                || sgi_off == 0x0200
-                || sgi_off == 0x0280
-                || sgi_off == 0x0300
-                || sgi_off == 0x0380
-                || sgi_off == 0x0d00
-                || (0x0400..0x0420).contains(&sgi_off)
-            {
-                let mut st = self.state.lock().map_err(|err| BusError::DeviceFault {
-                    component: self.name.clone(),
-                    msg: format!("mutex poisoned: {err}"),
-                })?;
-                st.write_reg(sgi_off, read_le_u32(data), data.len(), is_sec);
-                self.hint.store(compute_hint(&st), Ordering::Release);
+        let mut st = self.state.lock().map_err(|err| BusError::DeviceFault {
+            component: self.name.clone(),
+            msg: format!("mutex poisoned: {err}"),
+        })?;
+        if offset < 0x1_0000 {
+            match offset {
+                0x0000 => st.gicr_ctlr = read_le_u32(data) & GICR_CTLR_ENABLE_LPIS,
+                0x0070 | 0x0074 => merge_le_u64(&mut st.gicr_propbaser, offset - 0x0070, data),
+                0x0078 | 0x007c => merge_le_u64(&mut st.gicr_pendbaser, offset - 0x0078, data),
+                0x00a0 => {
+                    let id = read_le_u32(data);
+                    if id >= GICV3_LPI_MIN_INTID && st.lpi_pending.len() < MAX_LPI_ENTRIES {
+                        let _ins = st.lpi_pending.insert(id);
+                    }
+                }
+                0x00b0 => {
+                    let _rem = st.lpi_pending.remove(&read_le_u32(data));
+                }
+                _ => {}
             }
+            self.hint.store(compute_hint(&st), Ordering::Release);
+            return Ok(());
+        }
+        let is_sec = matches!(txn.security, SecurityState::Secure | SecurityState::Root);
+        let sgi_off = offset - 0x1_0000;
+        if sgi_off == 0x0080
+            || sgi_off == 0x0100
+            || sgi_off == 0x0180
+            || sgi_off == 0x0200
+            || sgi_off == 0x0280
+            || sgi_off == 0x0300
+            || sgi_off == 0x0380
+            || sgi_off == 0x0d00
+            || (0x0400..0x0420).contains(&sgi_off)
+        {
+            st.write_reg(sgi_off, read_le_u32(data), data.len(), is_sec);
+            self.hint.store(compute_hint(&st), Ordering::Release);
         }
         Ok(())
     }
@@ -980,6 +1077,17 @@ fn write_le_u32(val: u32, buf: &mut [u8]) {
     for (i, slot) in buf.iter_mut().enumerate() {
         *slot = raw.get(i).copied().unwrap_or(0);
     }
+}
+
+fn merge_le_u64(target: &mut u64, byte_off: u64, data: &[u8]) {
+    let mut raw = target.to_le_bytes();
+    for (i, &b) in data.iter().enumerate() {
+        let idx = (byte_off as usize).saturating_add(i);
+        if idx < 8 {
+            raw[idx] = b;
+        }
+    }
+    *target = u64::from_le_bytes(raw);
 }
 
 #[cfg(test)]

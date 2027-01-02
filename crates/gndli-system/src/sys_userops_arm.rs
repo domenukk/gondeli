@@ -25,6 +25,7 @@ pub(crate) const ARM_CP15_DFAR: u32 = 0x000f_6000;
 pub(crate) const ARM_CP15_IFAR: u32 = 0x000f_6002;
 pub(crate) const ARM_CP15_VBAR: u32 = 0x000f_c000;
 pub(crate) const ARM_CP15_CONTEXTIDR: u32 = 0x000f_d001;
+pub(crate) const ARM_CP15_TPIDRPRW: u32 = ARM_CP_GENERIC_BASE | (15 << 16) | (13 << 8) | 4;
 pub(crate) const ARM_CP15_CSSELR: u32 = 0x000f_0200;
 pub(crate) const ARM_CP15_ACTLR: u32 = 0x000f_1001;
 pub(crate) const ARM_CP15_CPACR: u32 = 0x000f_1002;
@@ -99,8 +100,8 @@ pub(crate) enum ArmSysOpAction {
     Unhandled,
     /// Handled directly without exiting the emulation loop.
     Outcome(UserOpOutcome),
-    /// Flush TLB (optionally single VA) and resume at `next_addr`.
-    FlushTlb { va: Option<u64> },
+    /// Flush TLB (optionally single VA or single ASID) and resume at `next_addr`.
+    FlushTlb { va: Option<u64>, asid: Option<u8> },
     /// Synchronize paging registers (`SCTLR`/`TTBR*`/`TTBCR`/`DACR`) and resume at `next_addr`.
     SyncPaging,
     /// ARMv7 `HVC #imm` (e.g. PSCI call).
@@ -391,6 +392,7 @@ fn arm_cp15_named_key(name: &str) -> u32 {
         "Fault_Address" => ARM_CP15_DFAR,
         "Instruction_Fault_Address" => ARM_CP15_IFAR,
         "Context_ID" => ARM_CP15_CONTEXTIDR,
+        "Privileged_only_Thread_and_Process_ID" => ARM_CP15_TPIDRPRW,
         _ => {
             let mut h = 0x811c_9dc5u32;
             for b in suffix.bytes() {
@@ -457,6 +459,8 @@ fn write_named_cp15(
             | ARM_CP15_TTBCR
             | ARM_CP15_DACR
             | ARM_CP15_CONTEXTIDR
+            | ARM_CP15_TPIDRPRW
+            | ARM_CP15_CNTFRQ
     ) {
         return ArmSysOpAction::SyncPaging;
     }
@@ -711,10 +715,11 @@ fn handle_arm_coproc_write(
     ctx.fidelity.record(name, ExecutionFidelity::Behavioral);
 
     if reg.cpn == 15 {
-        // CP15 c8: TLB maintenance operations.
+        // CP15 c8: TLB maintenance operations (`opc2=1|3` VA, `opc2=2` ASID, `opc2=0` all).
         if reg.crn == 8 {
             let va = matches!(reg.opc2, 1 | 3).then_some(rt_val & !0xfff);
-            return ArmSysOpAction::FlushTlb { va };
+            let asid = (reg.opc2 == 2).then_some((rt_val & 0xff) as u8);
+            return ArmSysOpAction::FlushTlb { va, asid };
         }
         // CP15 c7: instruction cache & branch predictor invalidations + ISB.
         if reg.crn == 7 {
@@ -752,6 +757,8 @@ fn handle_arm_coproc_write(
             | ARM_CP15_TTBCR
             | ARM_CP15_DACR
             | ARM_CP15_CONTEXTIDR
+            | ARM_CP15_TPIDRPRW
+            | ARM_CP15_CNTFRQ
     ) {
         return ArmSysOpAction::SyncPaging;
     }

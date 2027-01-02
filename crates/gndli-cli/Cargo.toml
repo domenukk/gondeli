@@ -18,7 +18,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["bundled-specs"]
+default = ["bundled-specs", "lua"]
 bundled-specs = ["gndli-agent/bundled-specs"]
 dynamic-plugins = ["gndli-agent/dynamic-plugins"]
 lua = ["gndli-agent/lua"]

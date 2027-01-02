@@ -16,6 +16,7 @@ use gndli_agent::LuaRunReport;
 use gndli_agent::gndli_system::SimpleFbConfig;
 use gndli_agent::gndli_system::sys_sanitizers::{SysSanitizerConfig, SysSanitizerReport};
 use gndli_agent::{
+    DEFAULT_SECURE_SYS_MAX_RAM_MB, DEFAULT_SECURE_SYS_MAX_STEPS, DEFAULT_SECURE_SYS_TIMEOUT_MS,
     GpuFrame, MAX_LOAD_BYTES, ProjectSession, SysBootRequest, SysGpuSpec, SysInputBatch,
     SysInteractiveConfig, SysInteractiveHooks, SysKeyEvent, SysPointerEvent, SysPointerKind,
     SysSliceStatus,
@@ -317,17 +318,39 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
             "sandbox violation: --gdb TCP listener is forbidden in --secure mode",
         ));
     }
+    if args.gdb.is_some() && args.obs.record_ttd_explicit_false {
+        return Err(CliError::usage(
+            "--gdb cannot be combined with --record-ttd=false",
+        ));
+    }
     if (args.workbench_ws.is_some() || attached_hub.is_some()) && args.sandbox.is_secure() {
         return Err(CliError::runtime(
             "sandbox violation: --workbench-ws is forbidden in --secure mode",
         ));
+    }
+    if args.sandbox.is_secure() {
+        if args.tap.is_some() {
+            return Err(CliError::runtime(
+                "sandbox violation: host TAP interface (--tap) is forbidden in --secure mode",
+            ));
+        }
+        if args.slirp {
+            return Err(CliError::runtime(
+                "sandbox violation: host SLIRP network egress (--slirp) is forbidden in --secure mode",
+            ));
+        }
+        if args.share_9p.is_some() {
+            return Err(CliError::runtime(
+                "sandbox violation: host 9p share (--share-9p) is forbidden in --secure mode",
+            ));
+        }
     }
     args.obs.check_sandbox(args.sandbox)?;
     if args.gdb_source.is_some() {
         args.decompile_policy.check("gdb-source")?;
         args.sandbox.check_host_write("--gdb-source")?;
     }
-    if args.obs.lua_script.is_some()
+    if args.obs.has_lua()
         && (args.interactive
             || args.display.is_some()
             || args.simplefb
@@ -336,11 +359,11 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
             || attached_hub.is_some())
     {
         return Err(CliError::usage(
-            "--lua-script/--lua-path cannot be combined with --interactive, --display, --simplefb, --quanta 0, or --workbench-ws",
+            "--lua/--lua-script/--lua-path cannot be combined with --interactive, --display, --simplefb, --quanta 0, or --workbench-ws",
         ));
     }
-    if let Some(ref script) = args.obs.lua_script {
-        check_lua_cli_allowed(script, args.obs.lua_dir.is_some(), args.sandbox)?;
+    if let Some(label) = args.obs.lua_label() {
+        check_lua_cli_allowed(&label, args.obs.lua_dir.is_some(), args.sandbox)?;
     }
     reject_unsupported_sys_obs(&args.obs, args.gdb.is_some())?;
     #[cfg(feature = "lua")]
@@ -348,10 +371,7 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
 
     if let Some(ref atk) = args.obs.attack
         && atk != "none"
-        && (args.gdb.is_some()
-            || args.interactive
-            || args.quanta == 0
-            || args.obs.lua_script.is_some())
+        && (args.gdb.is_some() || args.interactive || args.quanta == 0 || args.obs.has_lua())
     {
         return Err(CliError::usage(format!(
             "--attack `{atk}` cannot be combined with `--gdb`, `--interactive`, `--quanta 0`, or `--lua-script`"
@@ -419,6 +439,21 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         )?),
         None => None,
     };
+    let effective_max_steps = if args.sandbox.is_secure() {
+        Some(args.max_steps.unwrap_or(DEFAULT_SECURE_SYS_MAX_STEPS))
+    } else {
+        args.max_steps
+    };
+    let effective_timeout_ms = if args.sandbox.is_secure() {
+        Some(args.timeout_ms.unwrap_or(DEFAULT_SECURE_SYS_TIMEOUT_MS))
+    } else {
+        args.timeout_ms
+    };
+    let effective_max_ram_mb = if args.sandbox.is_secure() {
+        Some(args.max_ram_mb.unwrap_or(DEFAULT_SECURE_SYS_MAX_RAM_MB))
+    } else {
+        args.max_ram_mb
+    };
     let req = SysBootRequest {
         board: args.board.as_str().to_string(),
         image,
@@ -433,6 +468,13 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         dtb,
         num_cpus: args.smp,
         exec_mode: args.exec_mode.clone(),
+        max_steps: effective_max_steps,
+        timeout_ms: effective_timeout_ms,
+        max_ram_mb: effective_max_ram_mb,
+        record_ttd: args.obs.record_ttd,
+        tap: args.tap.clone(),
+        slirp: args.slirp,
+        share_9p: args.share_9p.clone(),
         ..SysBootRequest::default()
     };
     let san_cfg = SysSanitizerConfig::from_flags(args.kasan, args.kmsan, args.ktsan, args.kmemleak);
@@ -454,13 +496,10 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
     let unbounded = args.interactive || args.quanta == 0;
     let wants_display = hub.is_some() || args.display.is_some() || args.simplefb;
     let use_interactive_loop = unbounded || wants_display;
-    if any_san
-        && (use_interactive_loop
-            || args.obs.lua_script.is_some()
-            || args.obs.attack.as_deref().is_some_and(|a| a != "none"))
+    if any_san && (use_interactive_loop || args.obs.attack.as_deref().is_some_and(|a| a != "none"))
     {
         return Err(CliError::usage(
-            "--kasan/--kmsan/--ktsan/--kmemleak cannot be combined with --interactive, --display, --simplefb, --quanta 0, --workbench-ws, --lua-script, or --attack",
+            "--kasan/--kmsan/--ktsan/--kmemleak cannot be combined with --interactive, --display, --simplefb, --quanta 0, --workbench-ws, or --attack",
         ));
     }
     if use_interactive_loop
@@ -478,18 +517,23 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
     #[cfg(feature = "lua")]
     let mut lua_report: Option<LuaRunReport> = None;
     #[cfg(feature = "lua")]
-    let summary = if any_san {
-        let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
-        san_report = Some(outcome.sanitizers);
-        outcome.summary
-    } else if let Some(script) = loaded_lua.as_ref() {
-        let outcome = session.sys_boot_with_lua(req, script)?;
+    let summary = if let Some(script) = loaded_lua.as_ref() {
+        let outcome = if any_san {
+            session.sys_boot_with_lua_and_sanitizers(req, script, san_cfg)?
+        } else {
+            session.sys_boot_with_lua(req, script)?
+        };
         lua_report = Some(outcome.lua);
+        san_report = outcome.sanitizers;
         if let Some(h) = hub.as_ref()
             && let Some(frame) = session.sys_virtio_gpu_framebuffer()?
         {
             publish_gpu_frame(h, &frame);
         }
+        outcome.summary
+    } else if any_san {
+        let outcome = session.sys_boot_with_sanitizers(req, san_cfg)?;
+        san_report = Some(outcome.sanitizers);
         outcome.summary
     } else if use_interactive_loop {
         let mut hooks = WorkbenchHooks {
@@ -552,6 +596,9 @@ pub fn cmd_sys_with_hub_and_stop<W: Write, E: Write>(
         writeln!(out, "jit:     {}", summary.jit_used)?;
         writeln!(out, "poc_ok:  {}", summary.valid_for_memory_corruption_poc)?;
         writeln!(out, "digest:  {}", summary.state_digest)?;
+        if let Some(ckp) = summary.ttd_checkpoints {
+            writeln!(out, "ttd_ckp: {ckp}")?;
+        }
         if !summary.plugins_loaded.is_empty() {
             writeln!(out, "plugins: {}", summary.plugins_loaded.join(", "))?;
         }

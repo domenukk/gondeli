@@ -216,8 +216,6 @@ fn unsupported_obs_combinations_fail_closed_with_usage_error() {
 
     for extra in [
         vec!["--record-ttd"],
-        vec!["--lua-script", &script_s],
-        vec!["--taint"],
         vec!["--sanitize", "lsan"],
         vec!["--attack", "glitch"],
     ] {

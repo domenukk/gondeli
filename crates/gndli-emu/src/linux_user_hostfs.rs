@@ -282,6 +282,134 @@ impl ConfinedRoot {
         file.write_all(data).map_err(|e| map_io_error(&e))?;
         Ok(data.len())
     }
+
+    /// Create a confined directory inside a writable host sysroot.
+    pub fn mkdir(&self, guest: &str) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        let node = self.resolve(guest, false)?;
+        if node.kind.is_some() {
+            return Err(EEXIST);
+        }
+        fs::create_dir(&node.host_path).map_err(|e| map_io_error(&e))
+    }
+
+    /// Remove an empty confined directory inside a writable host sysroot.
+    pub fn rmdir(&self, guest: &str) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        let node = self.resolve(guest, false)?;
+        match node.kind {
+            None => Err(ENOENT),
+            Some(HostNodeKind::Dir) => {
+                if node.host_path == self.root {
+                    return Err(crate::linux_user::EINVAL);
+                }
+                fs::remove_dir(&node.host_path).map_err(|e| map_io_error(&e))
+            }
+            Some(_) => Err(ENOTDIR),
+        }
+    }
+
+    /// Remove a confined non-directory entry (file or symlink) inside a writable host sysroot.
+    pub fn unlink(&self, guest: &str) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        let node = self.resolve(guest, false)?;
+        match node.kind {
+            None => Err(ENOENT),
+            Some(HostNodeKind::Dir) => Err(EISDIR),
+            Some(HostNodeKind::File | HostNodeKind::Symlink) => {
+                fs::remove_file(&node.host_path).map_err(|e| map_io_error(&e))
+            }
+        }
+    }
+
+    /// Rename `old_guest` to `new_guest`, both strictly confined inside the writable sysroot.
+    pub fn rename(&self, old_guest: &str, new_guest: &str, noreplace: bool) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        let src = self.resolve(old_guest, false)?;
+        if src.kind.is_none() {
+            return Err(ENOENT);
+        }
+        if src.host_path == self.root {
+            return Err(crate::linux_user::EINVAL);
+        }
+        let dst = self.resolve(new_guest, false)?;
+        if noreplace && dst.kind.is_some() {
+            return Err(EEXIST);
+        }
+        if dst.host_path == self.root {
+            return Err(crate::linux_user::EINVAL);
+        }
+        fs::rename(&src.host_path, &dst.host_path).map_err(|e| map_io_error(&e))
+    }
+
+    /// Truncate a confined regular file inside a writable host sysroot.
+    pub fn truncate(&self, guest: &str, len: u64) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        if len > MAX_HOST_FILE_BYTES {
+            return Err(EFBIG);
+        }
+        let node = self.resolve(guest, true)?;
+        match node.kind {
+            None => Err(ENOENT),
+            Some(HostNodeKind::Dir) => Err(EISDIR),
+            Some(HostNodeKind::Symlink) => Err(ELOOP),
+            Some(HostNodeKind::File) => {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&node.host_path)
+                    .map_err(|e| map_io_error(&e))?;
+                file.set_len(len).map_err(|e| map_io_error(&e))
+            }
+        }
+    }
+
+    /// Truncate an already-resolved writable host file by host path.
+    pub fn truncate_path(&self, host_path: &Path, len: u64) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        if len > MAX_HOST_FILE_BYTES {
+            return Err(EFBIG);
+        }
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(host_path)
+            .map_err(|e| map_io_error(&e))?;
+        file.set_len(len).map_err(|e| map_io_error(&e))
+    }
+
+    /// Create a confined symbolic link inside a writable host sysroot (Unix only).
+    pub fn symlink(&self, target: &str, link_guest: &str) -> Result<(), i64> {
+        if !self.writable {
+            return Err(crate::linux_user_fs::EROFS);
+        }
+        if target.contains('\0') {
+            return Err(crate::linux_user::EINVAL);
+        }
+        let node = self.resolve(link_guest, false)?;
+        if node.kind.is_some() {
+            return Err(EEXIST);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, &node.host_path).map_err(|e| map_io_error(&e))
+        }
+        #[cfg(not(unix))]
+        {
+            let _unused = target;
+            Err(crate::linux_user_fs::EROFS)
+        }
+    }
 }
 
 /// Split a guest path into components, dropping empty and `.` components.

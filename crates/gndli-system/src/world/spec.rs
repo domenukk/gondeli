@@ -372,6 +372,7 @@ impl From<FirewallRuleSpec> for FirewallRule {
             rule_id: s.rule_id,
             locked: s.locked,
             dma_only: false,
+            ..Self::default()
         }
     }
 }

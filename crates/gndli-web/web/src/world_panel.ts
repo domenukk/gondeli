@@ -2,10 +2,11 @@
 // Interactive World tab controller: dual-mode Local Wasm / Remote `gndli world serve`,
 // toolbar controls, interactive SVG topology canvas, inspector drawer, and snapshots shelf.
 
+import { WORLD_PRESET_SEEDS, type WorldSeedImage } from "./demos.js";
 import { clearNode, downloadBlob, el } from "./dom.js";
 import { decodeGdfb } from "./player.js";
 import type { AppState } from "./types.js";
-import { decoder, errorMessage } from "./wasm.js";
+import { decoder, errorMessage, hexToBytes } from "./wasm.js";
 import {
   LocalWorldTransport,
   RemoteWorldTransport,
@@ -475,7 +476,12 @@ export class WorldPanel {
           await this.hooks.ensureIsaForBoard(board);
         }
       }
-      await this.loadSpecText(JSON.stringify(preset.spec), "json", preset.label);
+      await this.loadSpecText(
+        JSON.stringify(preset.spec),
+        "json",
+        preset.label,
+        WORLD_PRESET_SEEDS[preset.id],
+      );
     } catch (err: unknown) {
       this.hooks.setStatus(`Preset load failed: ${errorMessage(err)}`, true);
     }
@@ -491,7 +497,12 @@ export class WorldPanel {
     }
   }
 
-  private async loadSpecText(text: string, format: "json" | "toml", label: string): Promise<void> {
+  private async loadSpecText(
+    text: string,
+    format: "json" | "toml",
+    label: string,
+    seeds?: readonly WorldSeedImage[],
+  ): Promise<void> {
     const startMode = this.mode;
     const epoch = startMode === "remote" ? ++this.remoteEpoch : this.remoteEpoch;
     const isStale = (): boolean => this.mode !== startMode || epoch !== this.remoteEpoch;
@@ -513,7 +524,18 @@ export class WorldPanel {
       const transport = startMode === "remote" ? this.remoteTransport : this.localTransport;
       let nextStatus = await transport.loadSpec(text, format);
       if (isStale()) return;
-      if (!nextStatus.active) {
+      if (startMode === "local" && seeds && seeds.length > 0) {
+        for (const seed of seeds) {
+          const raw = hexToBytes(seed.hex);
+          if (!raw || raw.byteLength === 0) continue;
+          const copy = new Uint8Array(new ArrayBuffer(raw.byteLength));
+          copy.set(raw);
+          await this.localTransport.loadChipImage(seed.machine, seed.chip, seed.loadAddr, copy.buffer);
+          if (isStale()) return;
+        }
+        nextStatus = await transport.status();
+        if (isStale()) return;
+      } else if (!nextStatus.active) {
         nextStatus = await transport.status();
         if (isStale()) return;
       }

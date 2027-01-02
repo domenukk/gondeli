@@ -73,7 +73,7 @@ class TestWave13Sdk(unittest.TestCase):
                 header_syms.add(m.group(1))
 
         py_syms = set(re.findall(r'_bind\(lib,\s*"(gndli_[A-Za-z0-9_]+)"', py_ffi))
-        self.assertEqual(len(header_syms), 146)
+        self.assertEqual(len(header_syms), 147)
         self.assertEqual(header_syms, py_syms)
 
         lib = _ffi.get_lib()

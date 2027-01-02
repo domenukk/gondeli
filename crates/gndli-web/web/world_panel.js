@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Interactive World tab controller: dual-mode Local Wasm / Remote `gndli world serve`,
 // toolbar controls, interactive SVG topology canvas, inspector drawer, and snapshots shelf.
+import { WORLD_PRESET_SEEDS } from "./demos.js";
 import { clearNode, downloadBlob, el } from "./dom.js";
 import { decodeGdfb } from "./player.js";
-import { decoder, errorMessage } from "./wasm.js";
+import { decoder, errorMessage, hexToBytes } from "./wasm.js";
 import { LocalWorldTransport, RemoteWorldTransport, WORLD_PRESETS, defaultRemoteAddress, normalizeWorldStatus, resolveRemoteBaseUrl, } from "./world_adapter.js";
 import { renderWorldInspector } from "./world_inspector.js";
 import { renderWorldSvg, syncWorldSvgMetrics, worldCanvasSignature } from "./world_svg.js";
@@ -408,7 +409,7 @@ export class WorldPanel {
                     await this.hooks.ensureIsaForBoard(board);
                 }
             }
-            await this.loadSpecText(JSON.stringify(preset.spec), "json", preset.label);
+            await this.loadSpecText(JSON.stringify(preset.spec), "json", preset.label, WORLD_PRESET_SEEDS[preset.id]);
         }
         catch (err) {
             this.hooks.setStatus(`Preset load failed: ${errorMessage(err)}`, true);
@@ -424,7 +425,7 @@ export class WorldPanel {
             this.hooks.setStatus(`Spec upload failed: ${errorMessage(err)}`, true);
         }
     }
-    async loadSpecText(text, format, label) {
+    async loadSpecText(text, format, label, seeds) {
         const startMode = this.mode;
         const epoch = startMode === "remote" ? ++this.remoteEpoch : this.remoteEpoch;
         const isStale = () => this.mode !== startMode || epoch !== this.remoteEpoch;
@@ -448,7 +449,22 @@ export class WorldPanel {
             let nextStatus = await transport.loadSpec(text, format);
             if (isStale())
                 return;
-            if (!nextStatus.active) {
+            if (startMode === "local" && seeds && seeds.length > 0) {
+                for (const seed of seeds) {
+                    const raw = hexToBytes(seed.hex);
+                    if (!raw || raw.byteLength === 0)
+                        continue;
+                    const copy = new Uint8Array(new ArrayBuffer(raw.byteLength));
+                    copy.set(raw);
+                    await this.localTransport.loadChipImage(seed.machine, seed.chip, seed.loadAddr, copy.buffer);
+                    if (isStale())
+                        return;
+                }
+                nextStatus = await transport.status();
+                if (isStale())
+                    return;
+            }
+            else if (!nextStatus.active) {
                 nextStatus = await transport.status();
                 if (isStale())
                     return;

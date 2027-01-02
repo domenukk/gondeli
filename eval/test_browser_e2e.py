@@ -440,6 +440,46 @@ def test_chrome(
         jit_stats = str(ch.evaluate("document.querySelector('#emu-jit-stats')?.textContent || ''"))
         s.chk("chrome", "emu_jit_fib_parity", jit_ok and "blocks" in jit_stats, jit_stats)
 
+        # Built-in Emu demo + TTD reverse step (`bs`) + reverse continue (`bc`) check.
+        ch.evaluate(
+            "(() => { const t = document.querySelector('#emu-ttd'); t.checked = true; "
+            "const s = document.querySelector('#emu-demo-select'); s.value = 'x86-fib'; "
+            "s.dispatchEvent(new Event('change')); })()"
+        )
+        demo_ttd_ok = wait_js(
+            "(document.querySelector('#emu-regs')?.textContent || '').includes('0xcb228') && "
+            "!document.querySelector('#emu-rev')?.disabled",
+            timeout=20.0,
+        )
+        bs_ok = False
+        bc_ok = False
+        bc_clear_ok = False
+        if demo_ttd_ok:
+            ch.evaluate("document.querySelector('#emu-rev')?.click()")
+            bs_ok = wait_js(
+                "(document.querySelector('#emu-status')?.textContent || '').includes('153/154')",
+                timeout=10.0,
+            )
+            ch.evaluate("document.querySelector('#emu-bp').value = '0x100c'")
+            ch.evaluate("document.querySelector('#emu-rev-cont')?.click()")
+            bc_ok = wait_js(
+                "(document.querySelector('#emu-status')?.textContent || '').includes('reverse_breakpoint') && "
+                "(document.querySelector('#emu-status')?.textContent || '').includes('0x100c')",
+                timeout=10.0,
+            )
+            ch.evaluate("document.querySelector('#emu-bp').value = ''")
+            ch.evaluate("document.querySelector('#emu-rev-cont')?.click()")
+            bc_clear_ok = wait_js(
+                "(document.querySelector('#emu-status')?.textContent || '').includes('reverse_start') && "
+                "(document.querySelector('#emu-status')?.textContent || '').includes('0/154')",
+                timeout=10.0,
+            )
+        ch.evaluate(
+            "(() => { const t = document.querySelector('#emu-ttd'); t.checked = false; "
+            "document.querySelector('#emu-bp').value = ''; })()"
+        )
+        s.chk("chrome", "emu_ttd_reverse_step_and_continue", demo_ttd_ok and bs_ok and bc_ok and bc_clear_ok, f"demo={demo_ttd_ok} bs={bs_ok} bc={bc_ok} clear={bc_clear_ok}")
+
         ch.evaluate("document.querySelector('[data-view-tab=\"player\"]')?.click()")
         ch.evaluate(
             "(() => { const s = document.querySelector('#vm-kernel-select'); "
@@ -473,6 +513,29 @@ def test_chrome(
         if screenshot is not None:
             screenshot.parent.mkdir(parents=True, exist_ok=True)
             screenshot.write_bytes(ch.screenshot_png())
+
+        # Built-in zero-dependency Browser VM demo (RISC-V64 Console + Color Bars).
+        ch.evaluate(
+            "(() => { const s = document.querySelector('#vm-kernel-select'); "
+            "s.value = 'builtin:riscv64-demo'; s.dispatchEvent(new Event('change')); })()"
+        )
+        wait_js("(document.querySelector('#vm-kernel-label')?.textContent || '').includes('RISC-V64')", timeout=15.0)
+        ch.evaluate("document.querySelector('#vm-boot')?.click()")
+        bi_banner = wait_js("(document.querySelector('#player-terminal')?.textContent || '').includes('GONDELI_BUILTIN_RISCV64_OK')", timeout=20.0)
+        bi_canvas = wait_js(
+            "(() => { const c = document.querySelector('#player-canvas'); "
+            "if (!c || c.width < 64) return false; "
+            "const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; "
+            "let nz = 0; for (let i = 0; i < d.length; i += 64) { if (d[i] || d[i+1] || d[i+2]) nz++; } "
+            "return nz > 200; })()",
+            timeout=20.0,
+        )
+        ch.evaluate(
+            "(() => { const t = document.querySelector('#player-terminal'); "
+            "t.focus(); t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Q', bubbles: true })); })()"
+        )
+        bi_echo = wait_js("(document.querySelector('#player-terminal')?.textContent || '').includes('echo> Q')", timeout=15.0)
+        s.chk("chrome", "display_builtin_riscv64_demo", bi_banner and bi_canvas and bi_echo, f"b={bi_banner} c={bi_canvas} e={bi_echo}")
 
         ch.drain_events(0.2)
         s.chk("chrome", "zero_console_errors", len(ch.console_errors) == 0, "; ".join(ch.console_errors[:4]))

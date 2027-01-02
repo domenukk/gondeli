@@ -289,6 +289,8 @@ export interface SysBootParams {
   enable_gpu: boolean;
   enable_input: boolean;
   enable_simplefb: boolean;
+  simplefb_base?: string;
+  simplefb_format?: "rgba8888" | "xrgb8888";
   is_raw_bin: boolean;
   load_addr?: string;
 }
@@ -562,11 +564,14 @@ export interface DomRefs {
   emuRun: HTMLButtonElement;
   emuStep: HTMLButtonElement;
   emuRev: HTMLButtonElement;
+  emuRevCont: HTMLButtonElement | null;
   emuReset: HTMLButtonElement;
   emuTtd: HTMLInputElement;
   emuJit: HTMLInputElement | null;
   emuJitStats: HTMLElement | null;
   emuMax: HTMLInputElement;
+  emuBp: HTMLInputElement | null;
+  emuDemoSelect: HTMLSelectElement | null;
   emuHex: HTMLInputElement;
   emuScrub: HTMLInputElement;
   emuStatus: HTMLElement;

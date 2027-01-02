@@ -49,6 +49,7 @@ jobs:
         run: >-
           cargo test -p gndli-system
           --test world_and_boot --test w13_a64_hv --test w14b_hv_san --test w7_gui_input_serial
+          --test w21_pkvm_and_lazy_mmio
           -- --test-threads=2
       - name: Test gndli-lua no-default-features & agent/cli lua wiring
         run: |

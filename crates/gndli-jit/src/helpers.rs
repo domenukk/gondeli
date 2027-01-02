@@ -10,11 +10,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use gndli_core::{Address, AddressSpaceId};
-use gndli_emu::{EmuExit, MemAccessFault, ShadowState, SoftMmu};
+use gndli_emu::{EmuExit, Emulator, MemAccessFault, ShadowState, SoftMmu};
+use gndli_sleigh::ContextState;
 
 use crate::abi::{
-    GUEST_PAGE_TAG_MASK, JitContext, JitExitReason, JitHelpers, JitMmioHook, NativeTlbEntry,
-    STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC,
+    JitContext, JitExitReason, JitHelpers, JitMmioHook, NativeTlbEntry, STORE_STATUS_ABORT,
+    STORE_STATUS_OK, STORE_STATUS_SMC,
 };
 
 pub(crate) use crate::helpers_direct::{SharedDirectState, SharedTlbToken, collect_shared_slots};
@@ -27,7 +28,12 @@ pub(crate) use crate::helpers_tlb::{
 /// Strictly disjoint from `regs_ptr` and `unique_ptr` (obtained via
 /// `Emulator::split_for_jit_mut`).
 pub(crate) struct JitHostState<'a, 'm, 'r> {
-    pub(crate) mmu: &'a mut SoftMmu,
+    /// Non-null raw handle to the active `Emulator` (used when `!shadow_inline` so in-place
+    /// `CallOtherInline` can invoke `Emulator::step_insn()` without overlapping `&mut` borrows).
+    pub(crate) emu_raw: *mut Emulator,
+    /// Non-null raw handle to `SoftMmu` when `shadow_inline` is active (mutually exclusive with
+    /// `emu_raw`).
+    pub(crate) mmu_ptr: *mut SoftMmu,
     pub(crate) shadow: Option<&'a mut ShadowState>,
     pub(crate) shadow_tlb: *mut NativeTlbEntry,
     pub(crate) shadow_pins: Option<&'a mut ShadowPins>,
@@ -40,14 +46,52 @@ pub(crate) struct JitHostState<'a, 'm, 'r> {
     pub(crate) tlb_rw: *mut NativeTlbEntry,
     pub(crate) tlb_occ: *mut u64,
     pub(crate) tlb_len: usize,
+    pub(crate) huge_tlb_read: *mut NativeTlbEntry,
+    pub(crate) huge_tlb_write: *mut NativeTlbEntry,
+    pub(crate) huge_tlb_rw: *mut NativeTlbEntry,
+    pub(crate) huge_tlb_occ: *mut u64,
+    pub(crate) huge_tlb_len: usize,
+    pub(crate) huge_tlb_shift: u8,
     pub(crate) allow_tlb: bool,
     pub(crate) shared_direct: &'a mut SharedDirectState<'r>,
     pub(crate) mmio: Option<&'a mut (dyn JitMmioHook + 'm)>,
     pub(crate) pending_exit: Option<EmuExit>,
+    pub(crate) inline_exit: Option<EmuExit>,
+    pub(crate) inline_pc_ctx_synced: bool,
+    pub(crate) icount_flushed: u64,
+    pub(crate) entry_ctx: ContextState,
+    pub(crate) min_regs: usize,
+    pub(crate) min_unique: usize,
+    pub(crate) track_fp: bool,
+    pub(crate) strict_fp: bool,
 }
 
 impl JitHostState<'_, '_, '_> {
-    fn wordsize_of(&self, space: AddressSpaceId) -> u32 {
+    #[inline]
+    pub(crate) fn mmu(&self) -> &SoftMmu {
+        if !self.emu_raw.is_null() {
+            // SAFETY: `emu_raw` points to the live `Emulator` for this synchronous JIT call, and
+            // no other `&mut` to `Emulator::mmu` exists while inside a Rust helper.
+            unsafe { (*self.emu_raw).mmu() }
+        } else {
+            // SAFETY: `mmu_ptr` points to the live `SoftMmu` split from `Emulator` for this call.
+            unsafe { &*self.mmu_ptr }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mmu_mut(&mut self) -> &mut SoftMmu {
+        if !self.emu_raw.is_null() {
+            // SAFETY: `emu_raw` points to the live `Emulator` for this synchronous JIT call, and
+            // `SoftMmu` is strictly disjoint from `regs_ptr`/`unique_ptr` heap buffers.
+            unsafe { (*self.emu_raw).mmu_mut() }
+        } else {
+            // SAFETY: `mmu_ptr` points to the live `SoftMmu` split from `Emulator` for this call.
+            unsafe { &mut *self.mmu_ptr }
+        }
+    }
+
+    pub(crate) fn wordsize_of(&self, space: AddressSpaceId) -> u32 {
         match self
             .space_wordsizes
             .binary_search_by_key(&space, |&(s, _)| s)
@@ -106,185 +150,6 @@ impl JitHostState<'_, '_, '_> {
         }
         self.mark_tlb_occ(idx);
     }
-
-    #[inline]
-    fn promote_read_to_rw(&mut self, pfn: u64, page_base: u64) -> Option<usize> {
-        if self.tlb_write.is_null() && self.tlb_rw.is_null() {
-            return None;
-        }
-        // Obtain mutable provenance + `Arc::make_mut` acquire fence; defensively guard against
-        // any unexpected `tlb_epoch` bump (matching `fill_write_tlb`).
-        let epoch_before = self.mmu.tlb_epoch();
-        let (wpage, true) = self.mmu.fast_page_write_rw(self.default_space, pfn)? else {
-            return None;
-        };
-        let host_base = wpage.data.as_mut_ptr().addr();
-        if self.mmu.tlb_epoch() != epoch_before {
-            self.invalidate_read_range(page_base, 1);
-        }
-        Some(host_base)
-    }
-
-    #[inline]
-    fn try_fast_load_and_fill(
-        &mut self,
-        guest_addr: u64,
-        page_off: usize,
-        sz: usize,
-    ) -> Option<u64> {
-        let pfn = guest_addr >> 12;
-        let Some((val, mut host_base, mut also_writable)) = self
-            .mmu
-            .fast_page_read_rw(self.default_space, pfn)
-            .map(|hit| {
-                let mut buf = [0u8; 8];
-                buf[..sz].copy_from_slice(&hit.page.data[page_off..page_off + sz]);
-                (
-                    u64::from_le_bytes(buf),
-                    hit.page.data.as_ptr().addr(),
-                    hit.also_writable,
-                )
-            })
-        else {
-            return self.try_shared_load_and_fill(guest_addr, page_off, sz);
-        };
-        let page_base = guest_addr & GUEST_PAGE_TAG_MASK;
-        if also_writable {
-            if let Some(wbase) = self.promote_read_to_rw(pfn, page_base) {
-                host_base = wbase;
-            } else {
-                also_writable = false;
-            }
-        }
-        self.install_read_entry(page_base, pfn, host_base, also_writable);
-        Some(val)
-    }
-
-    fn fill_read_tlb(&mut self, guest_addr: u64) {
-        if !self.allow_tlb || self.observes_ram() || self.tlb_read.is_null() || self.tlb_len == 0 {
-            return;
-        }
-        let page_base = guest_addr & GUEST_PAGE_TAG_MASK;
-        let pfn = guest_addr >> 12;
-        if let Some((mut host_base, mut also_writable)) = self
-            .mmu
-            .fast_page_read_rw(self.default_space, pfn)
-            .map(|hit| (hit.page.data.as_ptr().addr(), hit.also_writable))
-        {
-            if also_writable {
-                if let Some(wbase) = self.promote_read_to_rw(pfn, page_base) {
-                    host_base = wbase;
-                } else {
-                    also_writable = false;
-                }
-            }
-            self.install_read_entry(page_base, pfn, host_base, also_writable);
-        }
-    }
-
-    /// Invalidates `tlb_read` and `tlb_rw` slots for every `4 KiB` guest page overlapping
-    /// `[addr, addr + len)` (or all occupied slots when live paging is enabled, so aliased VAs
-    /// mapping the same physical page cannot retain stale pre-CoW pointers after `Arc::make_mut`).
-    fn invalidate_read_range(&mut self, addr: u64, len: u64) {
-        if (self.tlb_read.is_null() && self.tlb_rw.is_null()) || self.tlb_len == 0 || len == 0 {
-            return;
-        }
-        if self.mmu.paging_enabled() {
-            self.clear_occupied_pair(self.tlb_read, self.tlb_rw);
-            return;
-        }
-        let end = addr.saturating_add(len).saturating_sub(1);
-        let first_pfn = addr >> 12;
-        let last_pfn = end >> 12;
-        let mask = self.tlb_len - 1;
-        for pfn in first_pfn..=last_pfn {
-            let idx = (pfn as usize) & mask;
-            // SAFETY: `self.tlb_read` and `self.tlb_rw` (when non-null) point to `self.tlb_len`
-            // writable `NativeTlbEntry` slots owned exclusively by `JitEngine` for this call.
-            unsafe {
-                if !self.tlb_read.is_null() {
-                    ptr::write(self.tlb_read.add(idx), NativeTlbEntry::INVALID);
-                }
-                if !self.tlb_rw.is_null() {
-                    ptr::write(self.tlb_rw.add(idx), NativeTlbEntry::INVALID);
-                }
-            }
-        }
-    }
-
-    /// Invalidates `tlb_write` and `tlb_rw` slots for every `4 KiB` guest page overlapping
-    /// `[addr, addr + len)` (or the entire tables when live paging is enabled, covering SMC
-    /// across aliased VAs sharing the same physical page).
-    fn invalidate_write_range(&mut self, addr: u64, len: u64) {
-        if (self.tlb_write.is_null() && self.tlb_rw.is_null()) || self.tlb_len == 0 || len == 0 {
-            return;
-        }
-        if self.mmu.paging_enabled() {
-            self.clear_occupied_pair(self.tlb_write, self.tlb_rw);
-            return;
-        }
-        let end = addr.saturating_add(len).saturating_sub(1);
-        let first_pfn = addr >> 12;
-        let last_pfn = end >> 12;
-        let mask = self.tlb_len - 1;
-        for pfn in first_pfn..=last_pfn {
-            let idx = (pfn as usize) & mask;
-            // SAFETY: `self.tlb_write` and `self.tlb_rw` (when non-null) point to `self.tlb_len`
-            // writable `NativeTlbEntry` slots owned exclusively by `JitEngine` for this call.
-            unsafe {
-                if !self.tlb_write.is_null() {
-                    ptr::write(self.tlb_write.add(idx), NativeTlbEntry::INVALID);
-                }
-                if !self.tlb_rw.is_null() {
-                    ptr::write(self.tlb_rw.add(idx), NativeTlbEntry::INVALID);
-                }
-            }
-        }
-    }
-
-    fn fill_write_tlb(&mut self, guest_addr: u64) {
-        if !self.allow_tlb || self.observes_ram() || self.tlb_write.is_null() || self.tlb_len == 0 {
-            return;
-        }
-        let page_base = guest_addr & GUEST_PAGE_TAG_MASK;
-        let pfn = guest_addr >> 12;
-        let epoch_before = self.mmu.tlb_epoch();
-        let rw_host = if let Some((page, also_readable)) =
-            self.mmu.fast_page_write_rw(self.default_space, pfn)
-        {
-            let host_base = page.data.as_mut_ptr().addr();
-            let addend = host_base.wrapping_sub(page_base as usize);
-            let idx = (pfn as usize) & (self.tlb_len - 1);
-            if self.mmu.tlb_epoch() != epoch_before {
-                self.invalidate_read_range(page_base, 1);
-            }
-            let entry = NativeTlbEntry {
-                tag: page_base,
-                addend,
-            };
-            // SAFETY: `tlb_write`, `tlb_read`, and `tlb_rw` point to `self.tlb_len` writable
-            // `NativeTlbEntry` slots owned exclusively by `JitEngine` for this synchronous JIT
-            // call; `fast_page_write_rw` broke CoW (`strong_count == 1`) and verified `MAP|WRITE`,
-            // no watchpoints, no `IN_CODE_CACHE`, and `!check_uninit` (plus `READ` when
-            // `also_readable` is `true`).
-            unsafe {
-                ptr::write(self.tlb_write.add(idx), entry);
-                if also_readable {
-                    if !self.tlb_read.is_null() {
-                        ptr::write(self.tlb_read.add(idx), entry);
-                    }
-                    if !self.tlb_rw.is_null() {
-                        ptr::write(self.tlb_rw.add(idx), entry);
-                    }
-                }
-            }
-            self.mark_tlb_occ(idx);
-            also_readable
-        } else {
-            false
-        };
-        let _populated_rw = rw_host;
-    }
 }
 
 /// Pointer to the `PreserveAll` helper table on `x86_64` Unix (null elsewhere).
@@ -314,7 +179,7 @@ pub(crate) static JIT_HELPERS: JitHelpers = JitHelpers {
 };
 
 #[inline]
-fn record_panic(ctx: *mut JitContext) {
+pub(crate) fn record_panic(ctx: *mut JitContext) {
     if !ctx.is_null() {
         // SAFETY: `ctx` is non-null and points to the caller's live stack-pinned `JitContext`.
         unsafe {
@@ -336,7 +201,7 @@ const fn crosses_tbi_tag_byte(addr: u64, sz: usize) -> bool {
 }
 
 #[inline]
-fn record_mem_fault(
+pub(crate) fn record_mem_fault(
     ctx: &mut JitContext,
     host: &mut JitHostState<'_, '_, '_>,
     err: MemAccessFault,
@@ -350,6 +215,24 @@ fn record_mem_fault(
             host.pending_exit = Some(EmuExit::MemFault { addr, kind });
             ctx.exit_reason = JitExitReason::Fault as u32;
         }
+    }
+}
+
+#[inline]
+fn crosses_u32_wrap(host: &JitHostState<'_, '_, '_>, addr: u64, len: usize) -> bool {
+    if addr >= 0x1_0000_0000
+        || addr.saturating_add(len as u64) <= 0x1_0000_0000
+        || host.emu_raw.is_null()
+    {
+        return false;
+    }
+    // SAFETY: `emu_raw` is non-null and valid for the live JIT invocation; `isa_info` is
+    // immutable for the lifetime of `Emulator`.
+    unsafe {
+        (*host.emu_raw)
+            .isa_info()
+            .space(host.default_space)
+            .is_some_and(|sp| sp.addr_bytes == 4)
     }
 }
 
@@ -383,9 +266,11 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
             space: host.default_space,
             offset: addr,
         };
-        if host.mmu.mte_enabled() && crosses_tbi_tag_byte(addr, sz) {
+        if (host.mmu().mte_enabled() && crosses_tbi_tag_byte(addr, sz))
+            || crosses_u32_wrap(host, addr, sz)
+        {
             // Force rollback + Tier-0 replay so coalesced post-inc loads observe exact TBI tag
-            // carry across bit 56.
+            // carry across bit 56 or 32-bit address wraparound.
             record_mem_fault(
                 ctx_ref,
                 host,
@@ -396,24 +281,25 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
             );
             return 0u64;
         }
-        let is_shared = host.shared_direct.is_active()
-            && host
-                .mmu
-                .is_unpaged_shared_page(host.default_space, addr >> 12);
-        let read_res = if is_shared || (!in_page && host.shared_direct.is_active()) {
-            host.with_shared_released(|h| h.mmu.read_bytes(guest, &mut buf[..sz]))
+        let must_release = host.shared_direct.is_active()
+            && (host.mmu().paging_enabled()
+                || !in_page
+                || host
+                    .mmu()
+                    .is_unpaged_shared_page(host.default_space, addr >> 12));
+        let read_res = if must_release {
+            host.with_shared_released(|h| h.mmu_mut().read_bytes(guest, &mut buf[..sz]))
         } else {
-            host.mmu.read_bytes(guest, &mut buf[..sz])
+            host.mmu_mut().read_bytes(guest, &mut buf[..sz])
         };
         match read_res {
             Ok(()) => {
                 if observes {
                     host.notify_ram_read(ctx_ref.next_pc, addr, size);
                 } else if in_page
-                    && (!tried_fast || host.mmu.paging_enabled())
-                    && !host
-                        .mmu
-                        .is_unpaged_shared_page(host.default_space, addr >> 12)
+                    && (!tried_fast
+                        || host.mmu().paging_enabled()
+                        || host.shared_direct.is_active())
                 {
                     host.fill_read_tlb(addr);
                 }
@@ -424,7 +310,7 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
                 is_write: false,
             }) if in_page
                 && wp_addr.space == host.default_space
-                && (if host.mmu.paging_enabled() {
+                && (if host.mmu().paging_enabled() {
                     (wp_addr.offset & 0xFFF) == page_off
                 } else {
                     wp_addr.offset == addr
@@ -432,10 +318,11 @@ pub(crate) unsafe extern "C" fn helper_mem_load(ctx: *mut JitContext, addr: u64,
                 && host.mmio.is_some() =>
             {
                 let mmio_pa = wp_addr.offset;
+                let init_pc = ctx_ref.next_pc;
                 let mmio_val = host
                     .mmio
                     .as_deref_mut()
-                    .and_then(|hook| hook.try_read(mmio_pa, size));
+                    .and_then(|hook| hook.try_read_at_pc(init_pc, mmio_pa, size));
                 if let Some(val) = mmio_val {
                     val
                 } else {
@@ -498,38 +385,45 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
             space: host.default_space,
             offset: addr,
         };
+        if crosses_u32_wrap(host, addr, sz) {
+            record_mem_fault(
+                ctx_ref,
+                host,
+                MemAccessFault::Fault {
+                    addr: guest,
+                    kind: gndli_emu::MemFaultKind::AddressOverflow,
+                },
+            );
+            return STORE_STATUS_ABORT;
+        }
         let in_page = (addr & (4_096 - 1)) + u64::from(size) <= 4_096;
         // Only drop cached read/rw TLB entries when a CoW break bumped `tlb_epoch` (avoids
         // wiping the entire paged read+rw TLB on every store miss with `strong_count == 1`).
-        let epoch_before = host.mmu.tlb_epoch();
-        let is_shared = host.shared_direct.is_active()
-            && (!in_page
+        let epoch_before = host.mmu().tlb_epoch();
+        let must_release = host.shared_direct.is_active()
+            && (host.mmu().paging_enabled()
+                || !in_page
                 || host
-                    .mmu
+                    .mmu()
                     .is_unpaged_shared_page(host.default_space, addr >> 12));
-        let write_res = if is_shared {
-            host.with_shared_released(|h| h.mmu.write_bytes(guest, &bytes[..sz]))
+        let write_res = if must_release {
+            host.with_shared_released(|h| h.mmu_mut().write_bytes(guest, &bytes[..sz]))
         } else {
-            host.mmu.write_bytes(guest, &bytes[..sz])
+            host.mmu_mut().write_bytes(guest, &bytes[..sz])
         };
         match write_res {
             Ok(()) => {
-                if host.mmu.tlb_epoch() != epoch_before {
-                    host.invalidate_read_range(addr, u64::from(size));
+                if host.mmu().tlb_epoch() != epoch_before {
+                    host.clear_all_native_tlbs();
                 }
                 if observes {
                     host.notify_ram_write(ctx_ref.next_pc, addr, size);
                 }
-                if host.mmu.has_smc_events() {
+                if host.mmu().has_smc_events() {
                     host.invalidate_write_range(addr, u64::from(size));
                     STORE_STATUS_SMC
                 } else {
-                    if !observes
-                        && in_page
-                        && !host
-                            .mmu
-                            .is_unpaged_shared_page(host.default_space, addr >> 12)
-                    {
+                    if !observes && in_page {
                         host.fill_write_tlb(addr);
                     }
                     STORE_STATUS_OK
@@ -540,7 +434,7 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
                 is_write: true,
             }) if in_page
                 && wp_addr.space == host.default_space
-                && (if host.mmu.paging_enabled() {
+                && (if host.mmu().paging_enabled() {
                     (wp_addr.offset & 0xFFF) == (addr & 0xFFF)
                 } else {
                     wp_addr.offset == addr
@@ -548,10 +442,11 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
                 && host.mmio.is_some() =>
             {
                 let mmio_pa = wp_addr.offset;
+                let init_pc = ctx_ref.next_pc;
                 let handled = host.with_shared_released(|h| {
                     h.mmio
                         .as_deref_mut()
-                        .is_some_and(|hook| hook.try_write(mmio_pa, value, size))
+                        .is_some_and(|hook| hook.try_write_at_pc(init_pc, mmio_pa, value, size))
                 });
                 if handled {
                     STORE_STATUS_OK
@@ -568,8 +463,8 @@ pub(crate) unsafe extern "C" fn helper_mem_store(
                 }
             }
             Err(err) => {
-                if host.mmu.tlb_epoch() != epoch_before {
-                    host.invalidate_read_range(addr, u64::from(size));
+                if host.mmu().tlb_epoch() != epoch_before {
+                    host.clear_all_native_tlbs();
                 }
                 record_mem_fault(ctx_ref, host, err);
                 STORE_STATUS_ABORT
@@ -614,7 +509,7 @@ pub(crate) unsafe extern "C" fn helper_space_load(
         let mut buf = [0u8; 8];
         let sz = size as usize;
         match host.with_shared_released(|h| {
-            h.mmu
+            h.mmu_mut()
                 .read_space_bytes(space, addr, wordsize, &mut buf[..sz])
         }) {
             Ok(()) => {
@@ -673,15 +568,16 @@ pub(crate) unsafe extern "C" fn helper_space_store(
             host.invalidate_read_range(byte_addr, u64::from(size));
             host.invalidate_write_range(byte_addr, u64::from(size));
         }
-        match host
-            .with_shared_released(|h| h.mmu.write_space_bytes(space, addr, wordsize, &bytes[..sz]))
-        {
+        match host.with_shared_released(|h| {
+            h.mmu_mut()
+                .write_space_bytes(space, addr, wordsize, &bytes[..sz])
+        }) {
             Ok(()) => {
                 if space == host.default_space && host.observes_ram() {
                     let byte_addr = addr.saturating_mul(u64::from(wordsize));
                     host.notify_ram_write(ctx_ref.next_pc, byte_addr, size);
                 }
-                if host.mmu.has_smc_events() {
+                if host.mmu().has_smc_events() {
                     STORE_STATUS_SMC
                 } else {
                     STORE_STATUS_OK
@@ -878,7 +774,9 @@ pub(crate) unsafe extern "C" fn helper_mem_load_pair(ctx: *mut JitContext, addr:
             space: host.default_space,
             offset: addr,
         };
-        if host.mmu.mte_enabled() && crosses_tbi_tag_byte(addr, buf.len()) {
+        if (host.mmu().mte_enabled() && crosses_tbi_tag_byte(addr, buf.len()))
+            || crosses_u32_wrap(host, addr, buf.len())
+        {
             record_mem_fault(
                 ctx_ref,
                 host,
@@ -889,7 +787,7 @@ pub(crate) unsafe extern "C" fn helper_mem_load_pair(ctx: *mut JitContext, addr:
             );
             return 0u64;
         }
-        match host.with_shared_released(|h| h.mmu.read_bytes(guest, &mut buf)) {
+        match host.with_shared_released(|h| h.mmu_mut().read_bytes(guest, &mut buf)) {
             Ok(()) => {
                 if host.observes_ram() {
                     host.notify_ram_read(ctx_ref.next_pc, addr, 16);
@@ -961,13 +859,14 @@ pub(crate) unsafe extern "C" fn helper_mem_store_quad(
 
 /// # Safety
 /// Same contract as [`helper_mem_load`]; additionally `src_unique..src_unique+byte_len` must lie
-/// within `ctx.unique_ptr[..ctx.unique_len]` and `byte_len <= 64`.
+/// within `ctx.unique_ptr[..ctx.unique_len]` and `byte_len <= 128`.
 pub(crate) unsafe extern "C" fn helper_mem_store_span(
     ctx: *mut JitContext,
     addr: u64,
     src_unique: u32,
     byte_len: u32,
 ) -> u32 {
+    const MAX_SPAN_BYTES: usize = 128;
     let res = catch_unwind(AssertUnwindSafe(|| {
         if ctx.is_null() {
             return STORE_STATUS_ABORT;
@@ -975,7 +874,7 @@ pub(crate) unsafe extern "C" fn helper_mem_store_span(
         // SAFETY: validated non-null; `ctx` is exclusively owned by the active JIT invocation.
         let ctx_ref = unsafe { &mut *ctx };
         let len = byte_len as usize;
-        if len == 0 || len > 64 {
+        if len == 0 || len > MAX_SPAN_BYTES {
             ctx_ref.exit_reason = JitExitReason::BailoutToInterp as u32;
             return STORE_STATUS_ABORT;
         }
@@ -988,7 +887,7 @@ pub(crate) unsafe extern "C" fn helper_mem_store_span(
             ctx_ref.exit_reason = JitExitReason::BailoutToInterp as u32;
             return STORE_STATUS_ABORT;
         }
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; MAX_SPAN_BYTES];
         // SAFETY: `unique_ptr[off..end]` is in-bounds and disjoint from `emu_ptr` / `bytes`.
         let status = unsafe {
             ptr::copy_nonoverlapping(ctx_ref.unique_ptr.add(off), bytes.as_mut_ptr(), len);
@@ -1117,17 +1016,28 @@ unsafe fn helper_write_default_bytes(ctx: *mut JitContext, addr: u64, bytes: &[u
             space: host.default_space,
             offset: addr,
         };
+        if crosses_u32_wrap(host, addr, bytes.len()) {
+            record_mem_fault(
+                ctx_ref,
+                host,
+                MemAccessFault::Fault {
+                    addr: guest,
+                    kind: gndli_emu::MemFaultKind::AddressOverflow,
+                },
+            );
+            return STORE_STATUS_ABORT;
+        }
         let len = bytes.len() as u64;
-        let epoch_before = host.mmu.tlb_epoch();
-        match host.with_shared_released(|h| h.mmu.write_bytes(guest, bytes)) {
+        let epoch_before = host.mmu().tlb_epoch();
+        match host.with_shared_released(|h| h.mmu_mut().write_bytes(guest, bytes)) {
             Ok(()) => {
-                if host.mmu.tlb_epoch() != epoch_before {
-                    host.invalidate_read_range(addr, len);
+                if host.mmu().tlb_epoch() != epoch_before {
+                    host.clear_all_native_tlbs();
                 }
                 if observes {
                     host.notify_ram_write(ctx_ref.next_pc, addr, bytes.len() as u32);
                 }
-                if host.mmu.has_smc_events() {
+                if host.mmu().has_smc_events() {
                     host.invalidate_write_range(addr, len);
                     STORE_STATUS_SMC
                 } else {
@@ -1138,8 +1048,8 @@ unsafe fn helper_write_default_bytes(ctx: *mut JitContext, addr: u64, bytes: &[u
                 }
             }
             Err(err) => {
-                if host.mmu.tlb_epoch() != epoch_before {
-                    host.invalidate_read_range(addr, len);
+                if host.mmu().tlb_epoch() != epoch_before {
+                    host.clear_all_native_tlbs();
                 }
                 record_mem_fault(ctx_ref, host, err);
                 STORE_STATUS_ABORT

@@ -261,6 +261,12 @@ impl Emulator {
         std::mem::replace(&mut self.nondet, source)
     }
 
+    /// Return `true` when a TTD [`NondetSource`] is attached (inline JIT counters must defer to it).
+    #[must_use]
+    pub fn has_nondet_source(&self) -> bool {
+        self.nondet.is_some()
+    }
+
     /// Install an optional [`CodeInjector`] instrumentation callback.
     pub fn set_code_injector(&mut self, injector: Option<Box<dyn CodeInjector>>) {
         self.injector = injector;

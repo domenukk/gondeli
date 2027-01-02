@@ -189,16 +189,14 @@ impl StagedOutputs {
     }
 }
 
-/// Execute `argv` inside `bwrap` (or fallback `gndli-sandbox-launch`), inheriting stdio,
-/// and return the child exit code, or fail closed if neither backend is available/supported.
+/// Execute `argv` inside the host OS-enforced sandbox, inheriting stdio, and return the child exit
+/// code, or fail closed if no OS sandbox backend is available or supported.
+///
+/// - Linux: prefers `bubblewrap` (`bwrap`) with `gndli-sandbox-launch` (Landlock + seccomp-BPF)
+///   fallback.
+/// - macOS / Windows / OpenBSD: invokes `gndli-sandbox-launch` (Seatbelt `(deny default)`,
+///   AppContainer + Job Object + restricted token, or `unveil` + `pledge`).
 pub fn exec_in_os_sandbox_inherit(argv: &[String], cmd: &CliCommand) -> Result<i32, CliError> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _unused = (argv, cmd);
-        Err(CliError::runtime(
-            "OS sandbox (--secure-os) requires Linux (bwrap or gndli-sandbox-launch); unsupported on this OS",
-        ))
-    }
     #[cfg(target_os = "linux")]
     {
         let exe = std::env::current_exe().map_err(|err| {
@@ -212,6 +210,32 @@ pub fn exec_in_os_sandbox_inherit(argv: &[String], cmd: &CliCommand) -> Result<i
                 run_in_launcher_inherit(&launcher, &exe, argv, cmd)
             }
         }
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "openbsd"))]
+    {
+        let exe = std::env::current_exe().map_err(|err| {
+            CliError::runtime(format!(
+                "OS sandbox (--secure-os) failed to locate current executable: {err}"
+            ))
+        })?;
+        let launcher = find_sandbox_launcher(&exe).ok_or_else(|| {
+            CliError::runtime(format!(
+                "OS sandbox (--secure-os) failed: `{SANDBOX_LAUNCHER_BIN}` was not found next to `gndli` or in PATH; refusing to run without OS-enforced isolation"
+            ))
+        })?;
+        run_in_launcher_inherit(&launcher, &exe, argv, cmd)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "openbsd"
+    )))]
+    {
+        let _unused = (argv, cmd);
+        Err(CliError::runtime(
+            "OS sandbox (--secure-os) requires Linux, macOS, Windows, or OpenBSD; unsupported on this OS",
+        ))
     }
 }
 
@@ -564,7 +588,9 @@ fn collect_sandbox_io(
                             &mut staged_out_file,
                             &mut staged_out_dir,
                         )?
-                    } else if flag == "--file" && val == "-" {
+                    } else if (flag == "--file" && val == "-")
+                        || (flag == "--lua-script" && crate::obs::looks_like_inline_lua(&val))
+                    {
                         val
                     } else {
                         bind_input_path(
@@ -623,14 +649,20 @@ fn collect_sandbox_io(
                 continue;
             }
             if pos_files_bound < expected_pos_files {
-                let rewritten = bind_input_path(
-                    &cwd,
-                    Path::new(raw),
-                    pos_allows_dir,
-                    remap_to_guest,
-                    &mut next_in_idx,
-                    &mut binds,
-                )?;
+                let in_rootfs_guest_bin = matches!(cmd, CliCommand::Run(r) if r.rootfs.is_some())
+                    && is_in_rootfs_guest_binary(&cwd, raw);
+                let rewritten = if in_rootfs_guest_bin {
+                    raw.clone()
+                } else {
+                    bind_input_path(
+                        &cwd,
+                        Path::new(raw),
+                        pos_allows_dir,
+                        remap_to_guest,
+                        &mut next_in_idx,
+                        &mut binds,
+                    )?
+                };
                 if pos_allows_dir {
                     saw_project_dir = true;
                 }
@@ -713,6 +745,23 @@ struct SleighEnvBind {
     env_key: &'static str,
     host: PathBuf,
     guest: &'static str,
+}
+
+fn is_in_rootfs_guest_binary(cwd: &Path, raw: &str) -> bool {
+    if raw.starts_with("/bin/")
+        || raw.starts_with("/sbin/")
+        || raw.starts_with("/usr/bin/")
+        || raw.starts_with("/usr/sbin/")
+        || raw.starts_with("/lib/")
+        || raw.starts_with("/lib64/")
+    {
+        return true;
+    }
+    let abs = strip_trailing_seps(&resolve_abs(cwd, Path::new(raw)));
+    matches!(
+        fs::symlink_metadata(&abs),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 fn resolve_one_sleigh_env(cwd: &Path, env_key: &'static str) -> Result<Option<PathBuf>, CliError> {

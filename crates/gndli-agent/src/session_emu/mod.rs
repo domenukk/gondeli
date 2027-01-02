@@ -34,7 +34,7 @@ use crate::session_emu_obs::{
     install_emu_injectors, parse_sanitize_mode, perms_to_page_perm, seed_taint_sources,
     serialize_emu_fidelity_dto, validate_guest_argv_envp, validate_taint_spec,
 };
-use crate::session_sys::{build_board_machine, collect_board_uart, load_board_images};
+use crate::session_sys::{collect_board_uart, load_board_images};
 
 /// Default Linux user-mode stack size mapped for `emu_run` (`64 KiB`).
 const DEFAULT_EMU_STACK_SIZE: u64 = 64 * 1024;
@@ -929,6 +929,7 @@ pub(crate) fn build_sys_boot_summary(parts: SysSummaryParts<'_>) -> SysBootSumma
         plugins_loaded: parts.plugins_loaded,
         attack_report: None,
         decode_problem_id: parts.decode_problem_id,
+        ttd_checkpoints: None,
     }
 }
 
@@ -988,14 +989,10 @@ pub(crate) fn run_sys_boot_with_display<F>(
 where
     F: FnMut(&GpuFrame),
 {
-    if req.use_jit {
-        inner.sandbox_mode.check_jit()?;
-    }
-    if !req.plugins.is_empty() {
-        inner.sandbox_mode.check_dynamic_plugins()?;
-    }
+    crate::session_sys_safe::check_sys_request_sandbox(&req, inner.sandbox_mode)?;
     let attack_mode = SysAttackMode::parse_optional(req.attack.as_deref())?;
     let parsed_mode = crate::session_sys::validate_sys_boot_request(&req)?;
+    let ram_bytes = crate::session_sys_safe::resolve_sys_ram_bytes(&req, inner.sandbox_mode)?;
     if parsed_mode.use_mttcg {
         if gpu.is_some() || attack_mode.is_some() {
             return Err(AgentError::InvalidArgument(
@@ -1020,9 +1017,16 @@ where
         }
     }
     let quanta = req.quanta.clamp(1, 10_000);
-    let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
+    let (mut machine, default_load, is_dual) =
+        crate::session_sys_safe::build_board_machine_with_ram(
+            inner,
+            &req.board,
+            req.use_jit,
+            ram_bytes,
+        )?;
     let plugins_loaded =
         crate::session_sys::attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    crate::session_sys_safe::attach_sys_host_devices(&mut machine, &req, inner.sandbox_mode)?;
     if let Some(spec) = gpu {
         let slots = crate::session_sys::board_virtio_slots(&req.board);
         let base = spec
@@ -1045,6 +1049,8 @@ where
     };
     let sys_attack_probe = install_sys_attack_probe(attack_mode, &mut machine);
 
+    let mut exit_override = None;
+    let mut ttd_checkpoints = None;
     let report = if gpu.is_some() {
         let mut last_flush = read_machine_virtio_gpu_flush_count(&machine).unwrap_or(0);
         let mut executed = 0u64;
@@ -1075,7 +1081,16 @@ where
         }
         last_rep
     } else {
-        machine.run_quanta(quanta)?
+        let bounded = crate::session_sys_safe::run_machine_bounded(
+            &mut machine,
+            quanta,
+            req.max_steps,
+            req.timeout_ms,
+            req.record_ttd,
+        )?;
+        exit_override = bounded.exit_override;
+        ttd_checkpoints = bounded.ttd_checkpoints;
+        bounded.report
     };
     let attack_report = run_sys_attack_if_enabled(
         attack_mode,
@@ -1093,6 +1108,10 @@ where
         plugins_loaded,
         &report,
     );
+    if let Some(ov) = exit_override {
+        summary.exit = ov;
+    }
+    summary.ttd_checkpoints = ttd_checkpoints;
     summary.attack_report = match attack_report {
         Some(rep) => Some(serde_json::to_value(rep)?),
         None => None,

@@ -306,6 +306,7 @@ export function renderEmuState(dom: DomRefs, data: EmuData): void {
   dom.emuScrub.value = String(curI);
   dom.emuScrub.disabled = !data.ttd_active || maxI <= minI;
   dom.emuRev.disabled = !data.ttd_active || curI <= minI;
+  if (dom.emuRevCont) dom.emuRevCont.disabled = !data.ttd_active || curI <= minI;
   dom.emuStatus.textContent = `${data.exit ?? "ok"} · pc ${data.pc ?? "—"} · ${curI}/${maxI}`;
   if (dom.emuJitStats) {
     const j = data.jit;

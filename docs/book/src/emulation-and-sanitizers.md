@@ -22,6 +22,45 @@ gndli emu ./static_arm64.elf --strace --env MODE=test -- input_arg
 
 `--sysroot DIR` mounts the guest root filesystem read-only (symlink paths outside `DIR` are re-rooted inside the sysroot); `--rw-sysroot DIR` enables guest writes capped at 256 MiB per file. Both require explicit `--host-fs` opt-in and are refused under `--secure`.
 
+## VM-Less Linux-on-macOS & OCI Rootfs Execution
+
+Because Gondeli's Linux user-mode runtime (`LinuxUserEnv`) is pure Rust with zero Linux-kernel dependency, `gndli run` executes Linux ELF binaries (`x86_64`, `aarch64`, `arm`, `riscv64`, `i386`, `mips`, `ppc64`, `loongarch64`) directly on **macOS (Apple Silicon & Intel)**, Windows, Linux, and WebAssembly — no Docker Desktop, Colima, or Linux VM required:
+
+- **`--rootfs <tar|tar.gz>`:** unpacks an OCI image layer or Linux rootfs tarball into a bounded, in-memory **Copy-on-Write VFS (`CowVfs`)**. All guest reads, writes, `unlink`, `rename`, `mkdir`, and `/proc`/`/dev` lookups stay strictly in memory with zero host disk mutation, and archive extraction rejects path traversal (`..`), absolute paths, symlink escapes, and oversized tar bombs (`--max-vfs-mb`).
+- **Processes, TTY, and Networking:** supports cooperative multi-process `fork`/`vfork`/`clone` + `execve` (resolving binaries directly inside `CowVfs`), `wait4`/`waitpid`, pipes, `epoll`/`poll`, PTY/TTY ioctls (`TIOCGWINSZ`, `TCGETS`), and BSD sockets (`--net none` default, `--net mock` in-memory deterministic TCP/UDP/UNIX fabric, or `--net host` explicit opt-in outside `--secure`).
+
+```bash
+# Run a Linux ELF from an OCI rootfs tarball directly on macOS or Linux (zero VM, zero host writes)
+gndli run --rootfs ./alpine-arm64.tar.gz --net mock /bin/sh -- -c "echo hello from CoW VFS"
+
+# Run a Linux network tool with host networking (outside --secure)
+gndli run --rootfs ./tools.tar.gz --net host /usr/bin/probe -- 127.0.0.1 8080
+```
+
+## Safe Mode (`--secure` & `--secure-os`) for Untrusted Software
+
+Pass **`--secure`** (in-process fail-closed lockdown) or **`--secure-os`** (adds OS-kernel confinement via Linux `bwrap` / Landlock + seccomp-BPF, macOS Seatbelt `(deny default)`, Windows AppContainer + Job Object, or OpenBSD `unveil` + `pledge`, plus `RLIMIT_*`) to emulate, test, and Lua-hook untrusted binaries and malware with **zero host side-effects**:
+
+| Protection | `--secure` / `--secure-os` Behavior |
+| --- | --- |
+| **Execution Engine** | Pure Tier-0 interpreter only (`--jit` strictly denied, zero RWX pages, zero native JIT attack surface). |
+| **Filesystem** | Zero host writes (`--host-fs`, `--sysroot`, `--rw-sysroot`, `--drcov`, `--lua-dir` denied). `--rootfs <tar|tar.gz>` is **allowed** in bounded in-memory `CowVfs` (default `64 MiB`). |
+| **Networking** | Zero host network (`--net host` denied). `--net none` is default; `--net mock` is **allowed** for deterministic in-memory socket testing and Lua `on_mock_net` interception. |
+| **Environment & Determinism** | Host environment scrubbed (`--clear-env` forced ON); deterministic clock, RNG, and PIDs enabled. |
+| **Hard Resource Caps** | Bounded defaults prevent infinite loops, OOM, fork bombs, FD exhaustion, and stdout floods: `--max-steps 50000000`, `--timeout-ms 30000`, `--max-ram-mb 256`, `--max-vfs-mb 64`, `--max-fds 128`, `--max-procs 16`, `--max-output-bytes 16777216`. |
+| **Sandboxed Lua Hooks & Diagnostics** | `--lua FILE`, `--lua-script FILE\|INLINE`, `--lua-memfs`, `--asan` / `--sanitize`, `--taint`, `--trace`, and `--dump-syscalls` all work cleanly inside `LuaSandbox::secure()` (pure interpreter, bounded fuel & memory, zero host I/O). |
+
+```bash
+# Safely analyze and hook an untrusted Linux binary inside an OS sandbox with mock networking
+gndli run --secure-os \
+  --rootfs ./sample-rootfs.tar.gz \
+  --net mock \
+  --max-ram-mb 64 --timeout-ms 5000 --max-procs 4 \
+  --asan --dump-syscalls \
+  --lua ./intercept_c2.lua \
+  /bin/untrusted_sample
+```
+
 ## Multi-Tier W^X JIT
 
 Execution tiers automatically from the deterministic P-Code interpreter to native machine code while keeping host pages strictly **W^X** (no page is ever mapped writable and executable simultaneously):

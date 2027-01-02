@@ -145,6 +145,10 @@ pub(crate) struct SuperBlock {
     pub(crate) has_store_ram: bool,
     /// `true` if any node executes an `OptOp::Float` operation.
     pub(crate) has_float: bool,
+    /// `true` if any node executes an in-place [`OptOp::CallOtherInline`] trampoline.
+    pub(crate) has_callother_inline: bool,
+    /// `true` if any node executes a native Tier-2 [`OptOp::RvvOp`].
+    pub(crate) has_rvv: bool,
     /// `true` when compiled under `strict_softfloat` (emits strict subnormal/NaN flag guards).
     pub(crate) strict_fp: bool,
     /// `true` if any node executes a non-tail store (or intra-branch store) requiring `smc_var`.
@@ -721,11 +725,8 @@ fn finalize_superblock_inner(
     let mut total_opt_ops = 0usize;
     let mut min_regs_bytes = 0usize;
     let mut min_unique_bytes = 0usize;
-    let mut has_load_ram = false;
-    let mut has_store_ram = false;
-    let mut has_float = false;
+    let mut flags = crate::tier2_mem_ext::SbOpFlags::default();
     let mut needs_smc_var = false;
-    let mut needs_unique_ptr = false;
     let mut needs_unique_ptr_for_shadow = false;
 
     let mut nodes: Vec<SuperBlockNode> = Vec::with_capacity(raw.len());
@@ -737,55 +738,20 @@ fn finalize_superblock_inner(
         min_unique_bytes = min_unique_bytes.max(opt.min_unique_bytes);
         for inst in &opt.insts {
             if let OptInstKind::Ops { ops, has_store, .. } = &inst.kind {
-                for &op in ops {
-                    match op {
-                        OptOp::LoadRam { .. } | OptOp::LoadRamPair { .. } => has_load_ram = true,
-                        OptOp::StoreRam { .. }
-                        | OptOp::StoreRamPair { .. }
-                        | OptOp::StoreRamQuad { .. }
-                        | OptOp::StoreRamSpan { .. }
-                        | OptOp::ZeroCacheLine { .. } => {
-                            has_store_ram = true;
-                            if matches!(op, OptOp::StoreRamSpan { .. }) {
-                                needs_unique_ptr = true;
-                            }
-                        }
-                        OptOp::Float { .. } | OptOp::FloatExt { .. } => has_float = true,
-                        OptOp::VecFloat {
-                            kind, dst, a, b, c, ..
-                        } => {
-                            if !kind.is_pure_move() {
-                                has_float = true;
-                            }
-                            let is_u = |loc| matches!(loc, crate::pcode_opt::VecLoc::Unique(_));
-                            if is_u(dst) || is_u(a) || b.is_some_and(is_u) || c.is_some_and(is_u) {
-                                needs_unique_ptr = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                flags.scan_ops(ops);
                 let is_intra = crate::pcode_passes::is_inst_intra_branch(ops);
                 let is_pred_skip =
                     is_intra && crate::pcode_passes::single_guard_skip_idx(ops).is_some();
                 if is_intra && !is_pred_skip && opt.min_unique_bytes > 0 {
-                    needs_unique_ptr = true;
+                    flags.needs_unique_ptr = true;
                 } else if is_pred_skip && opt.min_unique_bytes > 0 {
                     needs_unique_ptr_for_shadow = true;
                 }
                 if *has_store {
                     let is_tail_store = (!is_intra || is_pred_skip)
-                        && matches!(
-                            ops.last(),
-                            Some(
-                                OptOp::StoreRam { .. }
-                                    | OptOp::StoreSpace { .. }
-                                    | OptOp::StoreRamPair { .. }
-                                    | OptOp::StoreRamQuad { .. }
-                                    | OptOp::StoreRamSpan { .. }
-                                    | OptOp::ZeroCacheLine { .. }
-                            )
-                        );
+                        && ops
+                            .last()
+                            .is_some_and(|op| crate::tier2_mem_ext::is_tail_store_op(*op));
                     if !is_tail_store {
                         needs_smc_var = true;
                     }
@@ -813,9 +779,9 @@ fn finalize_superblock_inner(
             can_fallthrough_same_ctx: can_ft,
         });
     }
-    if min_unique_bytes > 0 && !needs_unique_ptr {
+    if min_unique_bytes > 0 && !flags.needs_unique_ptr {
         // Conservatively keep `unique_ptr` if any straight-line instruction has overlapping uniques.
-        needs_unique_ptr = nodes.iter().any(|n| {
+        flags.needs_unique_ptr = nodes.iter().any(|n| {
             n.opt.insts.iter().any(|inst| {
                 let OptInstKind::Ops { ops, .. } = &inst.kind else {
                     return false;
@@ -916,7 +882,7 @@ fn finalize_superblock_inner(
             .collect();
         return finalize_superblock_inner(filtered, flag_bytes, false);
     }
-    assign_entry_budgets(&mut nodes, &rpo, has_store_ram);
+    assign_entry_budgets(&mut nodes, &rpo, flags.has_store_ram);
     if prune_cold_exits && let Some(keep) = find_kept_without_cold_exits(&nodes) {
         let filtered: Vec<(OptBlock, u64)> = nodes
             .into_iter()
@@ -936,12 +902,14 @@ fn finalize_superblock_inner(
         total_opt_ops,
         min_regs_bytes,
         min_unique_bytes,
-        has_load_ram,
-        has_store_ram,
-        has_float,
+        has_load_ram: flags.has_load_ram,
+        has_store_ram: flags.has_store_ram,
+        has_float: flags.has_float,
+        has_callother_inline: flags.has_callother_inline,
+        has_rvv: flags.has_rvv,
         strict_fp: false,
         needs_smc_var,
-        needs_unique_ptr,
+        needs_unique_ptr: flags.needs_unique_ptr,
         needs_unique_ptr_for_shadow,
         covered_ranges,
         primary_byte_len,
@@ -1112,7 +1080,7 @@ fn find_kept_without_cold_exits(nodes: &[SuperBlockNode]) -> Option<Vec<bool>> {
         }
         let is_tiny_reg_leaf = node.succs.is_empty()
             && node.opt.opt_op_count <= MAX_COLD_LEAF_EXIT_OPS
-            && !node_has_mem_op(node)
+            && !crate::tier2_mem_ext::node_has_mem_op(&node.opt)
             && preds[idx].iter().any(|&p| reaches_loop[p]);
         if !is_tiny_reg_leaf {
             dropped[idx] = true;
@@ -1134,28 +1102,6 @@ fn find_kept_without_cold_exits(nodes: &[SuperBlockNode]) -> Option<Vec<bool>> {
         }
     }
     Some(keep)
-}
-
-fn node_has_mem_op(node: &SuperBlockNode) -> bool {
-    node.opt.insts.iter().any(|inst| {
-        let OptInstKind::Ops { ops, .. } = &inst.kind else {
-            return false;
-        };
-        ops.iter().any(|op| {
-            matches!(
-                op,
-                OptOp::LoadRam { .. }
-                    | OptOp::LoadRamPair { .. }
-                    | OptOp::StoreRam { .. }
-                    | OptOp::LoadSpace { .. }
-                    | OptOp::StoreSpace { .. }
-                    | OptOp::StoreRamPair { .. }
-                    | OptOp::StoreRamQuad { .. }
-                    | OptOp::StoreRamSpan { .. }
-                    | OptOp::ZeroCacheLine { .. }
-            )
-        })
-    })
 }
 
 fn compute_rpo(nodes: &[SuperBlockNode]) -> Vec<usize> {

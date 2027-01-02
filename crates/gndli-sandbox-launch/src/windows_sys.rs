@@ -614,7 +614,7 @@ fn create_job(plan: &WindowsSandboxPlan) -> Result<OwnedHandle, SandboxError> {
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     let info = JobExtendedLimitInformation {
         basic: JobBasicLimitInformation {
-            per_process_user_time_limit: 0,
+            per_process_user_time_limit: plan.per_process_user_time_limit,
             per_job_user_time_limit: 0,
             limit_flags: plan.job_limit_flags,
             minimum_working_set_size: 0,
@@ -632,7 +632,7 @@ fn create_job(plan: &WindowsSandboxPlan) -> Result<OwnedHandle, SandboxError> {
             write_transfer_count: 0,
             other_transfer_count: 0,
         },
-        process_memory_limit: 0,
+        process_memory_limit: plan.process_memory_limit,
         job_memory_limit: 0,
         peak_process_memory_used: 0,
         peak_job_memory_used: 0,

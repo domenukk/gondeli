@@ -117,15 +117,46 @@ pub fn probe() -> ProbeReport {
             ready,
         }
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "arm",
-            target_arch = "x86"
-        )
+    #[cfg(target_os = "macos")]
+    {
+        let ready = std::path::Path::new(seatbelt::SANDBOX_EXEC_PATH).is_file();
+        ProbeReport {
+            platform_supported: true,
+            arch: std::env::consts::ARCH,
+            landlock_abi: None,
+            landlock_net_supported: false,
+            seccomp_filter_supported: false,
+            no_new_privs_active: false,
+            ready,
+        }
+    }
+    #[cfg(any(target_os = "windows", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        ProbeReport {
+            platform_supported: true,
+            arch: std::env::consts::ARCH,
+            landlock_abi: None,
+            landlock_net_supported: false,
+            seccomp_filter_supported: false,
+            no_new_privs_active: false,
+            ready: true,
+        }
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "arm",
+                target_arch = "x86"
+            )
+        ),
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "openbsd"
     )))]
     {
         ProbeReport {

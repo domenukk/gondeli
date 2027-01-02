@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Guest file-descriptor table and path-based syscalls (`openat`, `read`, `pread64`, `write`,
-//! `close`, `fstat`, `newfstatat`, `statx`, `lseek`, `faccessat`, `readlinkat`, `getdents64`,
-//! file-backed `mmap`) for [`LinuxUserEnv`].
+//! `close`, `fstat`, `newfstatat`, `statx`, `lseek`, `faccessat`, `readlinkat`, `getdents64`)
+//! for [`LinuxUserEnv`].
 //!
-//! Files come from two sources, consulted in order:
-//! 1. in-memory guest files registered with [`LinuxUserEnv::register_guest_file`] (hermetic,
-//!    available on every target including `wasm32`);
-//! 2. the confined host sysroot (only on non-`wasm32` targets and only when explicitly enabled
-//!    via [`crate::linux_user_config::LinuxUserConfig`]).
-//!
-//! Without either source every path lookup fails closed with `ENOENT`, preserving the
-//! historical hermetic behaviour.
+//! Files are consulted in priority order:
+//! 1. mounted bounded in-memory [`CowVfs`] overlay (with whiteouts hiding lower layers);
+//! 2. in-memory read-only files registered with [`LinuxUserEnv::register_guest_file`];
+//! 3. confined host sysroot (`ConfinedRoot`, non-`wasm32`, opt-in via [`LinuxUserConfig`]).
 
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,27 +17,32 @@ use gndli_core::{Address, AddressSpaceId, ArchId};
 use gndli_sleigh::IsaInfo;
 
 use crate::linux_abi_ext::ExtLinuxAbi;
-use crate::linux_user::{EBADF, EFAULT, EINVAL, LinuxUserEnv, SysOp};
+use crate::linux_user::{EBADF, EFAULT, EINVAL, LinuxUserEnv};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::linux_user_hostfs::{ConfinedRoot, HostNodeKind};
 use crate::linux_user_stat::{
-    MODE_DIR_PERMS, MODE_FILE_PERMS, S_IFDIR, S_IFREG, StatInfo, guest_inode, write_guest_stat,
-    write_guest_statx,
+    MODE_DIR_PERMS, MODE_FILE_PERMS, S_IFDIR, S_IFLNK_PORTABLE, S_IFREG, StatInfo, guest_inode,
+    write_guest_stat, write_guest_statx,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::linux_user_stat::{MODE_LINK_PERMS, S_IFLNK};
+use crate::linux_user_syscalls::SysOp;
+use crate::linux_user_vfs::{
+    CowVfs, DevKind, MODE_CHARDEV, MODE_SYMLINK_PERMS, VfsNodeKind, normalize_vfs_path,
+};
 use crate::mem::SoftMmu;
 
 const ENOENT: i64 = -2;
-const EEXIST: i64 = -17;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
-const ESPIPE: i64 = -29;
-const ENAMETOOLONG: i64 = -36;
-const ENOSYS: i64 = -38;
-const ERANGE: i64 = -34;
+const EMFILE: i64 = -24;
 const EFBIG: i64 = -27;
-/// Largest guest file size a writable descriptor may grow to (bounds the in-memory mirror).
+const ESPIPE: i64 = -29;
+const ERANGE: i64 = -34;
+const ENAMETOOLONG: i64 = -36;
+const ELOOP: i64 = -40;
+
+/// Largest guest file size a writable descriptor may grow to.
 pub(crate) const MAX_GUEST_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Read-only filesystem errno (negated).
 pub(crate) const EROFS: i64 = -30;
@@ -49,80 +50,24 @@ pub(crate) const EROFS: i64 = -30;
 pub(crate) const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
-const O_ACCMODE: u64 = 3;
-const O_WRONLY: u64 = 1;
 const W_OK: u64 = 2;
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
 const SEEK_END: u64 = 2;
+const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
-#[cfg(not(target_arch = "wasm32"))]
 const DT_LNK: u8 = 10;
-/// Fixed `linux_dirent64` header bytes (`d_ino`, `d_off`, `d_reclen`, `d_type`).
 const DIRENT64_HEADER: usize = 19;
-/// `linux_dirent64.d_off` offset.
 const DIRENT64_OFF_OFF: usize = 8;
-/// `linux_dirent64.d_reclen` offset.
 const DIRENT64_RECLEN_OFF: usize = 16;
-/// `linux_dirent64.d_type` offset.
 const DIRENT64_TYPE_OFF: usize = 18;
 const DIRENT64_ALIGN: usize = 8;
-/// Linux `PATH_MAX`.
 const MAX_PATH_LEN: usize = 4096;
-/// Maximum bytes moved by one `read`/`pread64`/`getdents64` call.
 const MAX_FS_IO_CHUNK: usize = 16 * 1024 * 1024;
 /// Generic (`x86`/asm-generic) `MAP_ANONYMOUS` bit expected by the shared mmap core.
 pub(crate) const MAP_ANONYMOUS_GENERIC: u64 = 0x20;
-/// MIPS `MAP_ANONYMOUS` bit.
 const MAP_ANONYMOUS_MIPS: u64 = 0x800;
-
-/// ABI-specific `open(2)` flag bits.
-#[derive(Clone, Copy, Debug)]
-struct OpenFlagBits {
-    creat: u64,
-    excl: u64,
-    trunc: u64,
-    append: u64,
-    directory: u64,
-    nofollow: u64,
-}
-
-const OPEN_GENERIC: OpenFlagBits = OpenFlagBits {
-    creat: 0x40,
-    excl: 0x80,
-    trunc: 0x200,
-    append: 0x400,
-    directory: 0x1_0000,
-    nofollow: 0x2_0000,
-};
-
-const OPEN_ARM_PPC: OpenFlagBits = OpenFlagBits {
-    directory: 0x4000,
-    nofollow: 0x8000,
-    ..OPEN_GENERIC
-};
-
-const OPEN_MIPS: OpenFlagBits = OpenFlagBits {
-    creat: 0x100,
-    excl: 0x400,
-    trunc: 0x200,
-    append: 0x8,
-    directory: 0x1_0000,
-    nofollow: 0x2_0000,
-};
-
-fn open_flag_bits(isa: &IsaInfo) -> OpenFlagBits {
-    match ExtLinuxAbi::detect(isa) {
-        Some(ExtLinuxAbi::MipsO32 | ExtLinuxAbi::MipsN64) => OPEN_MIPS,
-        Some(ExtLinuxAbi::Ppc64) => OPEN_ARM_PPC,
-        Some(_) => OPEN_GENERIC,
-        None => match isa.arch {
-            ArchId::Arm | ArchId::Thumb | ArchId::Aarch64 => OPEN_ARM_PPC,
-            _ => OPEN_GENERIC,
-        },
-    }
-}
 
 /// Translate ABI-specific `mmap` flags into the generic encoding used by the shared core.
 pub(crate) fn normalize_mmap_flags(isa: &IsaInfo, flags: u64) -> u64 {
@@ -147,9 +92,10 @@ pub(crate) struct DirEntryInfo {
 pub(crate) enum NodeData {
     File(Arc<Vec<u8>>),
     Dir(Vec<DirEntryInfo>),
+    CharDev(DevKind),
 }
 
-/// One open guest file descriptor (`fd >= 3`).
+/// One open guest file descriptor.
 #[derive(Clone, Debug)]
 pub(crate) struct GuestFile {
     pub guest_path: String,
@@ -159,22 +105,50 @@ pub(crate) struct GuestFile {
     pub readable: bool,
     pub writable: bool,
     pub append: bool,
-    /// Host path backing a writable sysroot descriptor.
+    /// `true` when mutations write to the mounted [`CowVfs`] overlay.
+    pub cow_backed: bool,
+    /// Host path backing a writable sysroot descriptor (when `CowVfs` is not mounted).
     #[cfg(not(target_arch = "wasm32"))]
     pub host_path: Option<PathBuf>,
 }
 
-/// Guest filesystem state: open descriptors, in-memory files, and the optional sysroot.
+/// Guest filesystem state: open descriptors, CoW overlay, virtual files, and optional sysroot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GuestFs {
     pub files: BTreeMap<i32, GuestFile>,
+    pub cow_vfs: Option<CowVfs>,
     pub virtual_files: BTreeMap<String, Arc<Vec<u8>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub host: Option<ConfinedRoot>,
 }
 
-/// Result of resolving one guest path.
-enum Lookup {
+struct StatPathReq {
+    dirfd: i32,
+    path_addr: u64,
+    buf: u64,
+    nofollow: bool,
+    is64: bool,
+}
+
+pub(crate) enum Lookup {
+    CowFile {
+        path: String,
+        data: Arc<Vec<u8>>,
+        mode: u32,
+    },
+    CowDir {
+        path: String,
+        entries: Vec<DirEntryInfo>,
+        mode: u32,
+    },
+    CowSymlink {
+        path: String,
+        target: String,
+    },
+    CowCharDev {
+        path: String,
+        dev: DevKind,
+    },
     Virtual {
         path: String,
         data: Arc<Vec<u8>>,
@@ -189,24 +163,15 @@ enum Lookup {
 
 /// Lexically normalize an absolute guest path (`..` clamps at `/`).
 pub(crate) fn normalize_guest_path(path: &str) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                let _parent = stack.pop();
-            }
-            other => stack.push(other),
-        }
-    }
-    let mut out = String::from("/");
-    out.push_str(&stack.join("/"));
-    out
+    normalize_vfs_path(path)
 }
 
 impl GuestFs {
-    /// Return `true` when any file source (in-memory or host sysroot) is configured.
+    /// Return `true` when any file source (`CowVfs`, virtual files, or host sysroot) is active.
     pub fn has_sources(&self) -> bool {
+        if self.cow_vfs.is_some() {
+            return true;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.host.is_some() {
             return true;
@@ -248,8 +213,100 @@ impl GuestFs {
         )
     }
 
-    fn lookup(&self, abs: &str, follow_final: bool) -> Result<Lookup, i64> {
+    /// Merge direct children of `dir_norm` from `CowVfs` (upper), `virtual_files`, and lower
+    /// `ConfinedRoot` (excluding any entries whited out in `CowVfs`).
+    fn merged_cow_dir_entries(&self, dir_norm: &str) -> Vec<DirEntryInfo> {
+        let mut merged: BTreeMap<String, u8> = BTreeMap::new();
+        let prefix = if dir_norm == "/" {
+            "/".to_string()
+        } else {
+            format!("{dir_norm}/")
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref root) = self.host
+            && let Ok(node) = root.resolve(dir_norm, true)
+            && node.kind == Some(HostNodeKind::Dir)
+            && let Ok(entries) = root.list_dir(&node)
+        {
+            for entry in entries {
+                let child_path = format!("{prefix}{}", entry.name);
+                if self
+                    .cow_vfs
+                    .as_ref()
+                    .is_some_and(|v| v.is_whited_out(&child_path))
+                {
+                    continue;
+                }
+                let d_type = match entry.kind {
+                    HostNodeKind::Dir => DT_DIR,
+                    HostNodeKind::File => DT_REG,
+                    HostNodeKind::Symlink => DT_LNK,
+                };
+                let _prev = merged.insert(entry.name, d_type);
+            }
+        }
+        if let Some(ventries) = self.virtual_dir_entries(dir_norm) {
+            for entry in ventries {
+                let child_path = format!("{prefix}{}", entry.name);
+                if !self
+                    .cow_vfs
+                    .as_ref()
+                    .is_some_and(|v| v.is_whited_out(&child_path))
+                {
+                    let _prev = merged.insert(entry.name, entry.d_type);
+                }
+            }
+        }
+        if let Some(ref vfs) = self.cow_vfs {
+            for (name, node) in vfs.direct_children(dir_norm) {
+                let d_type = match node.kind {
+                    VfsNodeKind::Dir => DT_DIR,
+                    VfsNodeKind::File(_) => DT_REG,
+                    VfsNodeKind::Symlink(_) => DT_LNK,
+                    VfsNodeKind::CharDev(_) => DT_CHR,
+                };
+                let _prev = merged.insert(name, d_type);
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(name, d_type)| DirEntryInfo {
+                ino: guest_inode(&format!("{prefix}{name}")),
+                name,
+                d_type,
+            })
+            .collect()
+    }
+
+    pub(crate) fn lookup(&self, abs: &str, follow_final: bool) -> Result<Lookup, i64> {
         let norm = normalize_guest_path(abs);
+        if let Some(ref vfs) = self.cow_vfs {
+            if let Some(resolved) = vfs.resolve(&norm, follow_final)? {
+                return Ok(match resolved.node.kind {
+                    VfsNodeKind::File(data) => Lookup::CowFile {
+                        path: resolved.path,
+                        data,
+                        mode: resolved.node.mode,
+                    },
+                    VfsNodeKind::Dir => Lookup::CowDir {
+                        entries: self.merged_cow_dir_entries(&resolved.path),
+                        path: resolved.path,
+                        mode: resolved.node.mode,
+                    },
+                    VfsNodeKind::Symlink(target) => Lookup::CowSymlink {
+                        path: resolved.path,
+                        target,
+                    },
+                    VfsNodeKind::CharDev(dev) => Lookup::CowCharDev {
+                        path: resolved.path,
+                        dev,
+                    },
+                });
+            }
+            if vfs.is_whited_out(&norm) {
+                return Err(ENOENT);
+            }
+        }
         if let Some(data) = self.virtual_files.get(&norm) {
             return Ok(Lookup::Virtual {
                 path: norm,
@@ -270,20 +327,35 @@ impl GuestFs {
         Err(ENOENT)
     }
 
-    /// Read the whole contents of the file at absolute guest path `abs` (for `execve` and the
-    /// `PT_INTERP` loader).
+    /// Check whether `abs` resolves to an existing directory (for `chdir`).
+    pub fn lookup_is_dir(&self, abs: &str) -> Result<String, i64> {
+        match self.lookup(abs, true)? {
+            Lookup::CowDir { path, .. } | Lookup::VirtualDir { path, .. } => Ok(path),
+            #[cfg(not(target_arch = "wasm32"))]
+            Lookup::Host(node) if node.kind == Some(HostNodeKind::Dir) => Ok(node.guest_path),
+            #[cfg(not(target_arch = "wasm32"))]
+            Lookup::Host(node) if node.kind.is_none() => Err(ENOENT),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    /// Read the whole contents of the file at absolute guest path `abs` (for `execve`, `#!`,
+    /// `PT_INTERP`, and `read_guest_file`).
     pub fn read_whole_file(&self, abs: &str) -> Result<Vec<u8>, i64> {
         match self.lookup(abs, true)? {
-            Lookup::Virtual { data, .. } => Ok(data.as_ref().clone()),
-            Lookup::VirtualDir { .. } => Err(EISDIR),
+            Lookup::CowFile { data, .. } | Lookup::Virtual { data, .. } => {
+                Ok(data.as_ref().clone())
+            }
+            Lookup::CowDir { .. } | Lookup::VirtualDir { .. } => Err(EISDIR),
+            Lookup::CowSymlink { .. } => Err(ELOOP),
+            Lookup::CowCharDev { .. } => Err(crate::linux_user::EINVAL),
             #[cfg(not(target_arch = "wasm32"))]
             Lookup::Host(node) => self.host.as_ref().ok_or(ENOENT)?.read_file(&node),
         }
     }
 }
 
-/// Build guest metadata for `path` (directories report two links, everything else one).
-fn make_stat(path: &str, mode: u32, size: u64, uid: u32, gid: u32) -> StatInfo {
+pub(crate) fn make_stat(path: &str, mode: u32, size: u64, uid: u32, gid: u32) -> StatInfo {
     StatInfo {
         ino: guest_inode(path),
         mode,
@@ -294,8 +366,26 @@ fn make_stat(path: &str, mode: u32, size: u64, uid: u32, gid: u32) -> StatInfo {
     }
 }
 
-fn stat_of_lookup(lookup: &Lookup, uid: u32, gid: u32) -> Option<StatInfo> {
+pub(crate) fn stat_of_lookup(lookup: &Lookup, uid: u32, gid: u32) -> Option<StatInfo> {
     Some(match lookup {
+        Lookup::CowFile { path, data, mode } => make_stat(
+            path,
+            S_IFREG | (*mode & 0o7777),
+            data.len() as u64,
+            uid,
+            gid,
+        ),
+        Lookup::CowDir { path, mode, .. } => {
+            make_stat(path, S_IFDIR | (*mode & 0o7777), 0, uid, gid)
+        }
+        Lookup::CowSymlink { path, target } => make_stat(
+            path,
+            S_IFLNK_PORTABLE | MODE_SYMLINK_PERMS,
+            target.len() as u64,
+            uid,
+            gid,
+        ),
+        Lookup::CowCharDev { path, .. } => make_stat(path, MODE_CHARDEV, 0, uid, gid),
         Lookup::Virtual { path, data } => {
             make_stat(path, S_IFREG | MODE_FILE_PERMS, data.len() as u64, uid, gid)
         }
@@ -339,45 +429,69 @@ pub(crate) fn read_guest_path(
 }
 
 impl LinuxUserEnv {
-    fn guest_abs_path(&self, dirfd: i32, path: &str) -> Result<String, i64> {
+    pub(crate) fn guest_abs_path(&self, dirfd: i32, path: &str) -> Result<String, i64> {
         if path.starts_with('/') {
             return Ok(path.to_string());
         }
         if dirfd == AT_FDCWD {
-            return Ok(format!("/{path}"));
+            return if self.cwd == "/" {
+                Ok(format!("/{path}"))
+            } else {
+                Ok(format!("{}/{path}", self.cwd))
+            };
         }
         let file = self.fs.files.get(&dirfd).ok_or(EBADF)?;
         match file.data {
             NodeData::Dir(_) => Ok(format!("{}/{path}", file.guest_path)),
-            NodeData::File(_) => Err(ENOTDIR),
+            NodeData::File(_) | NodeData::CharDev(_) => Err(ENOTDIR),
         }
     }
 
-    fn alloc_guest_fd(&mut self, file: GuestFile) -> i64 {
-        let fd = self.next_fd;
-        self.next_fd = self.next_fd.saturating_add(1);
+    pub(crate) fn alloc_guest_fd(&mut self, file: GuestFile, cloexec: bool, nonblock: bool) -> i64 {
+        let Some(fd) = self.alloc_fd_number() else {
+            return EMFILE;
+        };
         let _prev = self.fs.files.insert(fd, file);
+        if cloexec {
+            self.set_fd_cloexec(fd, true);
+        }
+        if nonblock {
+            self.set_fd_nonblock(fd, true);
+        }
         i64::from(fd)
     }
 
-    /// Dispatch path- and descriptor-based filesystem syscalls. Returns `None` when `op` is not
-    /// a filesystem operation handled here.
+    /// Dispatch path- and descriptor-based filesystem syscalls.
     pub(crate) fn handle_fs_syscall(
         &mut self,
         op: SysOp,
         mmu: &mut SoftMmu,
         isa: &IsaInfo,
         args: &[u64; 6],
+        icount: u64,
     ) -> Option<i64> {
+        if let Some(ret) = self.handle_fs_mutation_syscall(op, mmu, isa, args, icount) {
+            return Some(ret);
+        }
         let space = isa.default_space;
         let fd0 = args[0] as i32;
         let ret = match op {
-            SysOp::Open => self.sys_openat(mmu, isa, AT_FDCWD, args[0], args[1]),
-            SysOp::Openat => self.sys_openat(mmu, isa, fd0, args[1], args[2]),
+            SysOp::Open => self.sys_openat(mmu, isa, AT_FDCWD, args[0], args[1], args[2]),
+            SysOp::Openat => self.sys_openat(mmu, isa, fd0, args[1], args[2], args[3]),
             SysOp::Stat | SysOp::Lstat | SysOp::Stat64 | SysOp::Lstat64 => {
                 let nofollow = matches!(op, SysOp::Lstat | SysOp::Lstat64);
                 let is64 = matches!(op, SysOp::Stat64 | SysOp::Lstat64);
-                self.sys_stat_path(mmu, isa, AT_FDCWD, args[0], args[1], nofollow, is64)
+                self.sys_stat_path(
+                    mmu,
+                    isa,
+                    StatPathReq {
+                        dirfd: AT_FDCWD,
+                        path_addr: args[0],
+                        buf: args[1],
+                        nofollow,
+                        is64,
+                    },
+                )
             }
             SysOp::Newfstatat | SysOp::Fstatat64 => {
                 let is64 = matches!(op, SysOp::Fstatat64);
@@ -386,7 +500,17 @@ impl LinuxUserEnv {
                     self.sys_fstat(mmu, isa, fd0, args[2], is64, true)
                 } else {
                     let nofollow = flags & AT_SYMLINK_NOFOLLOW != 0;
-                    self.sys_stat_path(mmu, isa, fd0, args[1], args[2], nofollow, is64)
+                    self.sys_stat_path(
+                        mmu,
+                        isa,
+                        StatPathReq {
+                            dirfd: fd0,
+                            path_addr: args[1],
+                            buf: args[2],
+                            nofollow,
+                            is64,
+                        },
+                    )
                 }
             }
             SysOp::Fstat => self.sys_fstat(mmu, isa, fd0, args[1], false, false),
@@ -397,7 +521,6 @@ impl LinuxUserEnv {
                 self.sys_pread(mmu, space, fd0, args[1], args[2], offset)
             }
             SysOp::Lseek => {
-                // 32-bit ABIs pass a signed 32-bit `off_t`.
                 let offset = if isa.addr_bits <= 32 {
                     i64::from(args[1] as u32 as i32) as u64
                 } else {
@@ -413,161 +536,24 @@ impl LinuxUserEnv {
             SysOp::Readlink => self.sys_readlinkat(mmu, space, AT_FDCWD, args[0], args[1], args[2]),
             SysOp::Readlinkat => self.sys_readlinkat(mmu, space, fd0, args[1], args[2], args[3]),
             SysOp::Getdents64 => self.sys_getdents64(mmu, isa, fd0, args[1], args[2]),
-            SysOp::Getcwd => write_cwd(mmu, space, args[0], args[1]),
-            SysOp::Dup => self.sys_dup(fd0, None),
-            SysOp::Dup3 => self.sys_dup(fd0, Some(args[1] as i32)),
+            SysOp::Getcwd => write_cwd(mmu, space, &self.cwd, args[0], args[1]),
+            SysOp::Dup => self.sys_dup_any(fd0, None, 0, false, true),
+            SysOp::Dup2 => self.sys_dup_any(fd0, Some(args[1] as i32), 0, false, true),
+            SysOp::Dup3 => self.sys_dup3(fd0, args[1] as i32, args[2]),
             _ => return None,
         };
         Some(ret)
     }
 
-    fn sys_openat(
-        &mut self,
-        mmu: &mut SoftMmu,
-        isa: &IsaInfo,
-        dirfd: i32,
-        path_addr: u64,
-        flags: u64,
-    ) -> i64 {
-        let path = match read_guest_path(mmu, isa.default_space, path_addr) {
-            Ok(p) if p.is_empty() => return ENOENT,
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let abs = match self.guest_abs_path(dirfd, &path) {
-            Ok(a) => a,
-            Err(e) => return e,
-        };
-        let bits = open_flag_bits(isa);
-        let acc = flags & O_ACCMODE;
-        let want_write = acc != 0;
-        let lookup = match self.fs.lookup(&abs, flags & bits.nofollow == 0) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let Some(stat) = stat_of_lookup(&lookup, self.uid, self.gid) else {
-            return self.open_missing_host(lookup, flags, bits);
-        };
-        let wants_dir = flags & bits.directory != 0;
-        let is_dir = stat.mode & S_IFDIR != 0;
-        if wants_dir && !is_dir {
-            return ENOTDIR;
-        }
-        if is_dir && want_write {
-            return EISDIR;
-        }
-        let mut file = GuestFile {
-            guest_path: String::new(),
-            data: NodeData::File(Arc::new(Vec::new())),
-            pos: 0,
-            stat,
-            readable: acc != O_WRONLY,
-            writable: want_write,
-            append: flags & bits.append != 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            host_path: None,
-        };
-        match lookup {
-            Lookup::Virtual { path, data } => {
-                if want_write || flags & bits.trunc != 0 {
-                    return EROFS;
-                }
-                if flags & bits.creat != 0 && flags & bits.excl != 0 {
-                    return EEXIST;
-                }
-                file.guest_path = path;
-                file.data = NodeData::File(data);
-            }
-            Lookup::VirtualDir { path, entries } => {
-                file.guest_path = path;
-                file.data = NodeData::Dir(entries);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Lookup::Host(node) => {
-                let Some(root) = self.fs.host.as_ref() else {
-                    return ENOENT;
-                };
-                if node.kind == Some(HostNodeKind::Symlink) {
-                    return crate::linux_user_hostfs::ELOOP;
-                }
-                let trunc = flags & bits.trunc != 0;
-                let create = flags & bits.creat != 0;
-                if want_write
-                    && let Err(e) =
-                        root.prepare_write(&node, create, create && flags & bits.excl != 0, trunc)
-                {
-                    return e;
-                }
-                file.data = if is_dir {
-                    match root.list_dir(&node) {
-                        Ok(entries) => NodeData::Dir(host_dir_entries(&node.guest_path, entries)),
-                        Err(e) => return e,
-                    }
-                } else if want_write && trunc {
-                    file.stat.size = 0;
-                    NodeData::File(Arc::new(Vec::new()))
-                } else {
-                    match root.read_file(&node) {
-                        Ok(bytes) => NodeData::File(Arc::new(bytes)),
-                        Err(e) => return e,
-                    }
-                };
-                file.guest_path = node.guest_path;
-                file.host_path = want_write.then_some(node.host_path);
-            }
-        }
-        self.alloc_guest_fd(file)
-    }
-
-    /// Handle `open(O_CREAT)` of a host path whose final component does not exist yet.
-    fn open_missing_host(&mut self, lookup: Lookup, flags: u64, bits: OpenFlagBits) -> i64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Lookup::Host(node) = lookup {
-            if flags & bits.creat == 0 {
-                return ENOENT;
-            }
-            let Some(root) = self.fs.host.as_ref() else {
-                return ENOENT;
-            };
-            if let Err(e) = root.prepare_write(&node, true, false, true) {
-                return e;
-            }
-            let file = GuestFile {
-                stat: make_stat(
-                    &node.guest_path,
-                    S_IFREG | MODE_FILE_PERMS,
-                    0,
-                    self.uid,
-                    self.gid,
-                ),
-                guest_path: node.guest_path,
-                data: NodeData::File(Arc::new(Vec::new())),
-                pos: 0,
-                readable: flags & O_ACCMODE != O_WRONLY,
-                writable: true,
-                append: flags & bits.append != 0,
-                host_path: Some(node.host_path),
-            };
-            return self.alloc_guest_fd(file);
-        }
-        let _unused = (lookup, flags, bits);
-        ENOENT
-    }
-
-    // HYGIENE: mirrors Linux fstatat(dirfd, path, buf, flags) plus the target stat flavour
-    #[expect(clippy::too_many_arguments)]
-    fn sys_stat_path(
-        &self,
-        mmu: &mut SoftMmu,
-        isa: &IsaInfo,
-        dirfd: i32,
-        path_addr: u64,
-        buf: u64,
-        nofollow: bool,
-        is64: bool,
-    ) -> i64 {
-        match self.stat_path(mmu, isa.default_space, dirfd, path_addr, nofollow) {
-            Ok(info) => write_guest_stat(mmu, isa, buf, &info, is64),
+    fn sys_stat_path(&self, mmu: &mut SoftMmu, isa: &IsaInfo, req: StatPathReq) -> i64 {
+        match self.stat_path(
+            mmu,
+            isa.default_space,
+            req.dirfd,
+            req.path_addr,
+            req.nofollow,
+        ) {
+            Ok(info) => write_guest_stat(mmu, isa, req.buf, &info, req.is64),
             Err(e) => e,
         }
     }
@@ -600,6 +586,23 @@ impl LinuxUserEnv {
     ) -> i64 {
         if let Some(file) = self.fs.files.get(&fd) {
             return write_guest_stat(mmu, isa, buf, &file.stat, is64);
+        }
+        if let Some(crate::linux_user_special_fds::SpecialFd::MemFd(h)) =
+            self.special_fds.fds.get(&fd)
+        {
+            let size = self
+                .special_fds
+                .memfds
+                .get(&h.id)
+                .map_or(0, |b| b.data.len() as u64);
+            let info = make_stat(
+                &format!("/memfd:{}", h.id),
+                S_IFREG | MODE_FILE_PERMS,
+                size,
+                self.uid,
+                self.gid,
+            );
+            return write_guest_stat(mmu, isa, buf, &info, is64);
         }
         let space = isa.default_space;
         if via_fstatat {
@@ -641,6 +644,14 @@ impl LinuxUserEnv {
         count: u64,
         offset: u64,
     ) -> i64 {
+        if let Some(crate::linux_user_special_fds::SpecialFd::MemFd(h)) =
+            self.special_fds.fds.get(&fd)
+        {
+            return match self.special_fds.memfds.get(&h.id) {
+                Some(b) => copy_out(mmu, space, buf, &b.data, offset, count),
+                None => EBADF,
+            };
+        }
         let Some(file) = self.fs.files.get(&fd) else {
             return if (0..=2).contains(&fd) { ESPIPE } else { EBADF };
         };
@@ -649,11 +660,12 @@ impl LinuxUserEnv {
         }
         match &file.data {
             NodeData::Dir(_) => EISDIR,
+            NodeData::CharDev(_) => ESPIPE,
             NodeData::File(data) => copy_out(mmu, space, buf, data, offset, count),
         }
     }
 
-    /// Read from an open guest file at its cursor. Returns `None` when `fd` is not a guest file.
+    /// Read from an open guest file or `/dev/*` character device.
     pub(crate) fn guest_file_read(
         &mut self,
         mmu: &mut SoftMmu,
@@ -661,11 +673,50 @@ impl LinuxUserEnv {
         fd: i32,
         buf: u64,
         count: u64,
+        icount: u64,
     ) -> Option<i64> {
-        let file = self.fs.files.get_mut(&fd)?;
-        if !file.readable {
-            return Some(EBADF);
+        let dev_kind = match self.fs.files.get(&fd)? {
+            GuestFile {
+                readable: false, ..
+            } => return Some(EBADF),
+            GuestFile {
+                data: NodeData::CharDev(dev),
+                ..
+            } => Some(*dev),
+            _ => None,
+        };
+        if let Some(dev) = dev_kind {
+            let want = usize::try_from(count)
+                .unwrap_or(MAX_FS_IO_CHUNK)
+                .min(MAX_FS_IO_CHUNK);
+            return Some(match dev {
+                DevKind::Null => 0,
+                DevKind::Zero => {
+                    let zeros = vec![0u8; want];
+                    if mmu.write_bytes(Address::new(space, buf), &zeros).is_err() {
+                        EFAULT
+                    } else {
+                        want as i64
+                    }
+                }
+                DevKind::Urandom => {
+                    let mut tmp = vec![0u8; want];
+                    for chunk in tmp.chunks_mut(8) {
+                        self.rng_state =
+                            crate::overlay_handlers::splitmix64(self.rng_state ^ icount);
+                        let bytes = self.rng_state.to_le_bytes();
+                        chunk.copy_from_slice(&bytes[..chunk.len()]);
+                    }
+                    if mmu.write_bytes(Address::new(space, buf), &tmp).is_err() {
+                        EFAULT
+                    } else {
+                        want as i64
+                    }
+                }
+                DevKind::Tty => self.read_stdin_into(mmu, space, buf, want),
+            });
         }
+        let file = self.fs.files.get_mut(&fd)?;
         let NodeData::File(data) = &file.data else {
             return Some(EISDIR);
         };
@@ -676,49 +727,109 @@ impl LinuxUserEnv {
         Some(n)
     }
 
-    /// Write to an open guest file at its cursor. Returns `None` when `fd` is not a guest file.
+    /// Write to an open guest file or `/dev/*` device at its current cursor.
     pub(crate) fn guest_file_write(&mut self, fd: i32, data: &[u8]) -> Option<i64> {
-        let file = self.fs.files.get_mut(&fd)?;
-        if !file.writable {
-            return Some(EBADF);
-        }
-        let NodeData::File(content) = &mut file.data else {
-            return Some(EISDIR);
+        let pos = {
+            let file = self.fs.files.get(&fd)?;
+            if !file.writable {
+                return Some(EBADF);
+            }
+            match &file.data {
+                NodeData::CharDev(DevKind::Null | DevKind::Zero | DevKind::Urandom) => {
+                    return Some(data.len() as i64);
+                }
+                NodeData::CharDev(DevKind::Tty) => {
+                    return Some(match self.write_to_stdout_checked(data) {
+                        Ok(n) => n,
+                        Err(_trap) => EFBIG,
+                    });
+                }
+                NodeData::Dir(_) => return Some(EISDIR),
+                NodeData::File(content) => {
+                    if file.append {
+                        content.len() as u64
+                    } else {
+                        file.pos
+                    }
+                }
+            }
         };
-        if file.append {
-            file.pos = content.len() as u64;
+        let written = self.guest_file_write_at(fd, pos, data)?;
+        if written >= 0
+            && let Some(file) = self.fs.files.get_mut(&fd)
+        {
+            file.pos = pos.saturating_add(written as u64);
         }
-        if file.pos.saturating_add(data.len() as u64) > MAX_GUEST_FILE_BYTES {
-            return Some(EFBIG);
-        }
-        let Ok(start) = usize::try_from(file.pos) else {
+        Some(written)
+    }
+
+    /// Write to an open guest file at explicit byte offset `pos` (shared by `write` and `pwrite64`).
+    pub(crate) fn guest_file_write_at(&mut self, fd: i32, pos: u64, data: &[u8]) -> Option<i64> {
+        let (guest_path, cow_backed, current_bytes) = {
+            let file = self.fs.files.get(&fd)?;
+            if !file.writable {
+                return Some(EBADF);
+            }
+            let NodeData::File(content) = &file.data else {
+                return Some(EISDIR);
+            };
+            if pos.saturating_add(data.len() as u64) > MAX_GUEST_FILE_BYTES {
+                return Some(EFBIG);
+            }
+            (
+                file.guest_path.clone(),
+                file.cow_backed,
+                Arc::clone(content),
+            )
+        };
+        let Ok(start) = usize::try_from(pos) else {
             return Some(EFBIG);
         };
+        let end = start.saturating_add(data.len());
+        if cow_backed && let Some(ref mut vfs) = self.fs.cow_vfs {
+            let mut updated = current_bytes.as_ref().clone();
+            if updated.len() < end {
+                updated.resize(end, 0);
+            }
+            updated[start..end].copy_from_slice(data);
+            if let Err(e) = vfs.put_file_bytes(&guest_path, updated.clone(), None) {
+                return Some(e);
+            }
+            if let Some(file) = self.fs.files.get_mut(&fd) {
+                file.stat.size = updated.len() as u64;
+                file.data = NodeData::File(Arc::new(updated));
+            }
+            return Some(data.len() as i64);
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(root), Some(host_path)) = (self.fs.host.as_ref(), file.host_path.as_ref())
-            && let Err(e) = root.write_at(host_path, file.pos, data)
+        if let Some(file) = self.fs.files.get(&fd)
+            && let (Some(root), Some(host_path)) = (self.fs.host.as_ref(), file.host_path.as_ref())
+            && let Err(e) = root.write_at(host_path, pos, data)
         {
             return Some(e);
         }
-        let buf = Arc::make_mut(content);
-        let end = start.saturating_add(data.len());
-        if buf.len() < end {
-            buf.resize(end, 0);
+        if let Some(file) = self.fs.files.get_mut(&fd)
+            && let NodeData::File(ref mut content) = file.data
+        {
+            let buf = Arc::make_mut(content);
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(data);
+            file.stat.size = buf.len() as u64;
         }
-        buf[start..end].copy_from_slice(data);
-        file.pos = end as u64;
-        file.stat.size = buf.len() as u64;
         Some(data.len() as i64)
     }
 
-    /// Drop guest descriptor `fd` (no-op for non-guest descriptors).
-    pub(crate) fn guest_file_close(&mut self, fd: i32) {
-        let _closed = self.fs.files.remove(&fd);
-    }
-
     fn sys_lseek(&mut self, fd: i32, offset: u64, whence: u64) -> i64 {
+        if let Some(ret) = self.memfd_lseek(fd, offset as i64, whence) {
+            return ret;
+        }
         let Some(file) = self.fs.files.get_mut(&fd) else {
-            return if (0..=2).contains(&fd) || self.pipe_fds.contains(&fd) {
+            return if (0..=2).contains(&fd)
+                || self.pipe_fds.contains(&fd)
+                || self.net.is_socket_fd(fd)
+            {
                 ESPIPE
             } else {
                 EBADF
@@ -727,6 +838,7 @@ impl LinuxUserEnv {
         let len = match &file.data {
             NodeData::File(data) => data.len() as i64,
             NodeData::Dir(entries) => entries.len() as i64,
+            NodeData::CharDev(_) => return ESPIPE,
         };
         let base = match whence {
             SEEK_SET => 0,
@@ -773,14 +885,14 @@ impl LinuxUserEnv {
             Ok(info) => info,
             Err(e) => return e,
         };
-        if mode & W_OK != 0 && !self.host_fs_writable() {
+        if mode & W_OK != 0 && self.fs.cow_vfs.is_none() && !self.host_fs_writable() {
             return EROFS;
         }
         let _mode = info.mode;
         0
     }
 
-    fn host_fs_writable(&self) -> bool {
+    pub(crate) fn host_fs_writable(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(root) = &self.fs.host {
             return root.writable();
@@ -828,7 +940,12 @@ impl LinuxUserEnv {
         }
         let abs = self.guest_abs_path(dirfd, &path)?;
         match self.fs.lookup(&abs, false)? {
-            Lookup::Virtual { .. } | Lookup::VirtualDir { .. } => Err(EINVAL),
+            Lookup::CowSymlink { target, .. } => Ok(target),
+            Lookup::CowFile { .. }
+            | Lookup::CowDir { .. }
+            | Lookup::CowCharDev { .. }
+            | Lookup::Virtual { .. }
+            | Lookup::VirtualDir { .. } => Err(EINVAL),
             #[cfg(not(target_arch = "wasm32"))]
             Lookup::Host(node) => {
                 if node.kind.is_none() {
@@ -901,25 +1018,10 @@ impl LinuxUserEnv {
         file.pos = idx as u64;
         out.len() as i64
     }
-
-    fn sys_dup(&mut self, fd: i32, target: Option<i32>) -> i64 {
-        let Some(file) = self.fs.files.get(&fd).cloned() else {
-            return ENOSYS;
-        };
-        match target {
-            None => self.alloc_guest_fd(file),
-            Some(new_fd) if new_fd == fd => EINVAL,
-            Some(new_fd) if new_fd < 0 => EBADF,
-            Some(new_fd) => {
-                let _prev = self.fs.files.insert(new_fd, file);
-                i64::from(new_fd)
-            }
-        }
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn host_dir_entries(
+pub(crate) fn host_dir_entries(
     dir_guest: &str,
     entries: Vec<crate::linux_user_hostfs::HostDirEntry>,
 ) -> Vec<DirEntryInfo> {
@@ -995,23 +1097,20 @@ fn is_empty_path(mmu: &mut SoftMmu, space: AddressSpaceId, addr: u64) -> bool {
     mmu.read_bytes(Address::new(space, addr), &mut b).is_ok() && b[0] == 0
 }
 
-fn write_cwd(mmu: &mut SoftMmu, space: AddressSpaceId, buf: u64, size: u64) -> i64 {
-    const CWD: &[u8] = b"/\0";
-    if size < CWD.len() as u64 {
+fn write_cwd(mmu: &mut SoftMmu, space: AddressSpaceId, cwd: &str, buf: u64, size: u64) -> i64 {
+    let mut bytes = cwd.as_bytes().to_vec();
+    bytes.push(0);
+    if size < bytes.len() as u64 {
         return ERANGE;
     }
-    if mmu.write_bytes(Address::new(space, buf), CWD).is_err() {
+    if mmu.write_bytes(Address::new(space, buf), &bytes).is_err() {
         EFAULT
     } else {
-        CWD.len() as i64
+        bytes.len() as i64
     }
 }
 
-/// Extract the 64-bit file offset of `pread64` for the ISA's argument convention.
-///
-/// 64-bit ABIs pass it in `args[3]`. i386 passes it as a low/high pair in `args[3..5]`. ARM EABI
-/// and MIPS O32 align 64-bit arguments to an even register pair, so `args[3]` is padding and the
-/// pair lives in `args[4..6]` (high word first on big-endian targets).
+/// Extract the 64-bit file offset of `pread64` / `pwrite64` for the ISA's argument convention.
 pub(crate) fn pread_offset(isa: &IsaInfo, args: &[u64; 6]) -> u64 {
     let lo32 = |v: u64| v & u64::from(u32::MAX);
     let pair = |lo: u64, hi: u64| (lo32(hi) << u32::BITS) | lo32(lo);

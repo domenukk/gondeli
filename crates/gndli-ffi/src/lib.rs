@@ -13,6 +13,7 @@ pub mod emu_api;
 mod emu_api_ext;
 mod emu_hooks;
 mod emu_support;
+mod emu_user;
 pub mod error;
 mod marshal;
 pub mod pattern_api;
@@ -49,9 +50,10 @@ pub use emu_api::{
     gndli_emu_mem_write, gndli_emu_new, gndli_emu_new_gisa, gndli_emu_reg_read,
     gndli_emu_reg_write, gndli_emu_restore, gndli_emu_restore_dirty, gndli_emu_run,
     gndli_emu_set_code_hook, gndli_emu_set_jit, gndli_emu_set_mem_hook, gndli_emu_set_pc,
-    gndli_emu_set_sanitizers_json, gndli_emu_set_syscall_hook, gndli_emu_set_taint_mode,
-    gndli_emu_set_userop_hook, gndli_emu_snapshot, gndli_emu_snapshot_free, gndli_emu_state_digest,
-    gndli_emu_step, gndli_emu_stop_dirty_log, gndli_emu_taint_mem, gndli_emu_taint_reg,
+    gndli_emu_set_safe_mode_json, gndli_emu_set_sanitizers_json, gndli_emu_set_syscall_hook,
+    gndli_emu_set_taint_mode, gndli_emu_set_userop_hook, gndli_emu_snapshot,
+    gndli_emu_snapshot_free, gndli_emu_state_digest, gndli_emu_step, gndli_emu_stop_dirty_log,
+    gndli_emu_taint_mem, gndli_emu_taint_reg,
 };
 pub use error::{FfiError, GndliStatus};
 pub use marshal::tracked_string_count;

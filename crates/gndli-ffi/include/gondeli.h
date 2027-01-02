@@ -554,6 +554,9 @@ int32_t gndli_emu_set_syscall_hook(uint64_t handle, gndli_syscall_cb_t cb, void 
 /** Install or clear (`cb == NULL`) a `CALLOTHER` user-op hook. */
 int32_t gndli_emu_set_userop_hook(uint64_t handle, gndli_userop_cb_t cb, void *user_data);
 
+/** Configure canonical Safe Mode, rootfs tarball, mock net, limits, and Lua hooks via JSON. */
+int32_t gndli_emu_set_safe_mode_json(uint64_t handle, const char *opts_json);
+
 /** Configure inline sanitizers via JSON (`msan_uninit`, `asan_heap`, `shadow_call_stack`, etc.). */
 int32_t gndli_emu_set_sanitizers_json(uint64_t handle, const char *opts_json);
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Interactive slice-by-slice full-system boot helpers (display, input, and serial streaming).
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+
 use gndli_system::{
     ChipId, DEFAULT_RAM_SIZE, Machine, SimpleFbConfig, SysExit, VirtioInput, aarch64_virt_map,
     arm_virt_map, attach_virtio_gpu, attach_virtio_input, cortex_m33_map, read_simplefb_rgba,
@@ -14,9 +17,7 @@ use crate::session_emu::{
     GpuFrame, SysBootRequest, SysBootSummary, SysGpuSpec, finalize_sys_boot,
     read_machine_virtio_gpu, read_machine_virtio_gpu_flush_count,
 };
-use crate::session_sys::{
-    attach_board_plugins, build_board_machine, load_board_images, validate_sys_boot_request,
-};
+use crate::session_sys::{attach_board_plugins, load_board_images, validate_sys_boot_request};
 
 const EV_SYN: u16 = 0x00;
 const EV_REL: u16 = 0x02;
@@ -294,20 +295,23 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
     cfg: SysInteractiveConfig,
     hooks: &mut H,
 ) -> Result<SysBootSummary, AgentError> {
-    if req.use_jit {
-        inner.sandbox_mode.check_jit()?;
-    }
-    if !req.plugins.is_empty() {
-        inner.sandbox_mode.check_dynamic_plugins()?;
-    }
+    crate::session_sys_safe::check_sys_request_sandbox(&req, inner.sandbox_mode)?;
     if crate::session_emu_attack::SysAttackMode::parse_optional(req.attack.as_deref())?.is_some() {
         return Err(AgentError::InvalidArgument(
             "--attack cannot be combined with interactive `sys_boot`".to_string(),
         ));
     }
     let _boot_el2 = validate_sys_boot_request(&req)?;
-    let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
+    let ram_bytes = crate::session_sys_safe::resolve_sys_ram_bytes(&req, inner.sandbox_mode)?;
+    let (mut machine, default_load, is_dual) =
+        crate::session_sys_safe::build_board_machine_with_ram(
+            inner,
+            &req.board,
+            req.use_jit,
+            ram_bytes,
+        )?;
     let plugins_loaded = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    crate::session_sys_safe::attach_sys_host_devices(&mut machine, &req, inner.sandbox_mode)?;
     let slots = board_virtio_slots(&req.board);
 
     if let Some(spec) = cfg.gpu {
@@ -355,6 +359,16 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
         None => None,
     };
 
+    if req.max_steps == Some(0) {
+        return Err(AgentError::InvalidArgument(
+            "max_steps must be >= 1".to_string(),
+        ));
+    }
+    if req.timeout_ms == Some(0) {
+        return Err(AgentError::InvalidArgument(
+            "timeout_ms must be >= 1".to_string(),
+        ));
+    }
     load_board_images(&mut machine, &req, default_load, is_dual)?;
 
     let is_unbounded = cfg.unbounded || req.quanta == 0;
@@ -363,16 +377,26 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
     } else {
         Some(req.quanta.clamp(1, 10_000))
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let deadline = req
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut last_flush = read_machine_virtio_gpu_flush_count(&machine).unwrap_or(0);
     let mut simplefb_buf: Vec<u8> = Vec::new();
     let mut simplefb_hash: Option<[u8; 32]> = None;
     let mut accumulated_uart: Vec<u8> = Vec::new();
     let mut executed = 0u64;
+    let mut exit_override: Option<String> = None;
 
     let initial_batch = hooks.poll_input();
     inject_input_batch(&mut machine, slots, cfg.attach_input, &initial_batch);
     let mut last_rep = machine.run_quanta(1)?;
     executed = executed.saturating_add(last_rep.quanta_executed.max(1));
+    let mut total_insns: u64 = last_rep
+        .chip_insns
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
 
     loop {
         if let Ok(tx) = machine.drain_uart_tx(ChipId(0))
@@ -428,6 +452,19 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
         {
             break;
         }
+        if let Some(limit) = req.max_steps
+            && total_insns >= limit
+        {
+            exit_override = Some(format!("StepLimit({limit})"));
+            break;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            exit_override = Some(format!("Timeout({}ms)", req.timeout_ms.unwrap_or(0)));
+            break;
+        }
         if hooks.should_stop(SysSliceStatus {
             quanta_executed: executed,
             waiting_for_irq: last_rep.waiting_for_irq,
@@ -442,6 +479,7 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
         executed = executed.saturating_add(step.quanta_executed.max(1));
         for (cid, &n) in &step.chip_insns {
             *last_rep.chip_insns.entry(*cid).or_insert(0) += n;
+            total_insns = total_insns.saturating_add(n);
         }
         last_rep.quanta_executed = executed;
         last_rep.sim_time = step.sim_time;
@@ -460,6 +498,9 @@ pub(crate) fn run_sys_boot_interactive<H: SysInteractiveHooks>(
         plugins_loaded,
         &last_rep,
     );
+    if let Some(exit_label) = exit_override {
+        summary.exit = exit_label;
+    }
     if !accumulated_uart.is_empty() && summary.uart.is_empty() {
         summary.uart = String::from_utf8_lossy(&accumulated_uart).into_owned();
     }

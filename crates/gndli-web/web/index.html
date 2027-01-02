@@ -107,6 +107,9 @@
               <div class="home-actions">
                 <label class="btn btn-primary" for="bin-file">Open Binary</label>
                 <label class="btn" for="isa-file">Load ISA (.gisa)</label>
+                <button class="btn" data-jump-tab="emu" type="button">Try Emu / JIT</button>
+                <button class="btn" data-jump-tab="player" type="button">Browser VM</button>
+                <button class="btn" data-jump-tab="world" type="button">World</button>
               </div>
             </div>
           </div>
@@ -121,13 +124,18 @@
         </section>
         <section id="pane-emu" class="code-pane hidden emu-pane" aria-label="Emulator and time-travel debugging">
           <div class="emu-toolbar">
+            <select id="emu-demo-select" class="select emu-demo-select" aria-label="Built-in emulator demo">
+              <option value="">Demo…</option>
+            </select>
             <button id="emu-run" class="btn btn-sm btn-primary" type="button">Run</button>
             <button id="emu-step" class="btn btn-sm" type="button">Step</button>
-            <button id="emu-rev" class="btn btn-sm" type="button">Rev</button>
+            <button id="emu-rev" class="btn btn-sm" type="button" title="Reverse step (bs)">Rev</button>
+            <button id="emu-rev-cont" class="btn btn-sm" type="button" disabled title="Reverse continue (bc) to breakpoint or start">Rev Cont</button>
             <button id="emu-reset" class="btn btn-sm" type="button">Reset</button>
             <label class="emu-check"><input id="emu-ttd" type="checkbox"> TTD</label>
             <label class="emu-check" title="Compile hot blocks with Wasm-in-Wasm JIT (requires TTD off)"><input id="emu-jit" type="checkbox" checked> Wasm JIT</label>
             <input id="emu-max" class="input input-sm emu-num tabular" type="number" min="1" max="100000000" value="100000" aria-label="Max instructions" title="Max instructions">
+            <input id="emu-bp" class="input input-sm emu-bp mono" type="text" placeholder="bp 0x…" aria-label="Optional breakpoint address" title="Optional breakpoint address for forward Run and Reverse Continue (bc)">
             <input id="emu-hex" class="input input-sm emu-hex mono" type="text" placeholder="raw hex bytes…" aria-label="Optional raw code hex">
             <span id="emu-jit-stats" class="mono muted tabular emu-jit-stats">0.00 MIPS · 0 blocks · 0 insns · idle</span>
           </div>

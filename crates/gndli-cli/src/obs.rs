@@ -134,11 +134,15 @@ pub struct EmuObservabilityFlags {
     pub jit_debug: bool,
     /// Optional hardware fault-tolerance or timing/speculation focus tag (`--attack MODE`).
     pub attack: Option<String>,
-    /// Optional sandboxed Lua 5.4 script path (`--lua-script PATH` or `--lua-path PATH`).
+    /// Optional sandboxed Lua 5.4 script path (`--lua PATH`, `--lua-script PATH`, or `--lua-path PATH`).
     ///
     /// Allowed under `--secure` when built with non-JIT `--features lua` (rejected under
     /// `--features lua-jit`).
     pub lua_script: Option<PathBuf>,
+    /// Optional inline sandboxed Lua 5.4 source (`--lua-script "<inline lua>"`).
+    ///
+    /// Allowed under `--secure` and `--secure-os` (passed directly in memory, zero host file I/O).
+    pub lua_inline: Option<String>,
     /// Optional per-invocation Lua fuel cap (`--lua-fuel N`, defaults to [`DEFAULT_LUA_FUEL`]).
     pub lua_fuel: Option<u64>,
     /// Enable `cit-lua`'s pure in-memory virtual filesystem and `coroutine` (`--lua-memfs`).
@@ -149,7 +153,69 @@ pub struct EmuObservabilityFlags {
     pub lua_dir: Option<PathBuf>,
 }
 
+/// Return `true` when `raw` passed to `--lua-script` should be interpreted as inline Lua source
+/// rather than a `.lua` file path.
+///
+/// Paths ending in `.lua` or starting with `/`, `./`, `../`, `~/` are always treated as file paths
+/// so symlink/missing-file validation stays fail-closed.
+#[must_use]
+pub fn looks_like_inline_lua(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".lua")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return false;
+    }
+    if trimmed.contains(['\n', '\r', ';', '(', ')', '=', '{', '}', '\'', '"']) {
+        return true;
+    }
+    [
+        "function ",
+        "local ",
+        "return ",
+        "while ",
+        "for ",
+        "if ",
+        "do ",
+        "repeat ",
+        "--",
+    ]
+    .iter()
+    .any(|kw| trimmed.starts_with(kw))
+}
+
 impl EmuObservabilityFlags {
+    /// Return `true` when either a Lua script file (`--lua`/`--lua-script`) or inline Lua source
+    /// (`--lua-script "<code...>"`) is configured.
+    #[must_use]
+    pub const fn has_lua(&self) -> bool {
+        self.lua_script.is_some() || self.lua_inline.is_some()
+    }
+
+    /// Return a concise human-readable label for the configured Lua script, if any.
+    #[must_use]
+    pub fn lua_label(&self) -> Option<String> {
+        if let Some(ref path) = self.lua_script {
+            return Some(path.display().to_string());
+        }
+        if self.lua_inline.is_some() {
+            return Some("<inline>".to_string());
+        }
+        None
+    }
+
     /// Return the configured `--lua-fuel` cap or [`DEFAULT_LUA_FUEL`] (`1_000_000`).
     #[must_use]
     pub const fn effective_lua_fuel(&self) -> u64 {
@@ -159,21 +225,22 @@ impl EmuObservabilityFlags {
         }
     }
 
-    /// Validate mutual consistency of `--lua-script`, `--lua-fuel`, `--lua-memfs`, and `--lua-dir`.
+    /// Validate mutual consistency of `--lua`, `--lua-script`, `--lua-fuel`, `--lua-memfs`, and
+    /// `--lua-dir`.
     pub fn validate_lua_flags(&self) -> Result<(), CliError> {
-        if self.lua_fuel.is_some() && self.lua_script.is_none() {
+        if self.lua_fuel.is_some() && !self.has_lua() {
             return Err(CliError::usage(
-                "--lua-fuel requires --lua-script or --lua-path",
+                "--lua-fuel requires --lua, --lua-script, or --lua-path",
             ));
         }
-        if self.lua_memfs && self.lua_script.is_none() {
+        if self.lua_memfs && !self.has_lua() {
             return Err(CliError::usage(
-                "--lua-memfs requires --lua-script or --lua-path",
+                "--lua-memfs requires --lua, --lua-script, or --lua-path",
             ));
         }
-        if self.lua_dir.is_some() && self.lua_script.is_none() {
+        if self.lua_dir.is_some() && !self.has_lua() {
             return Err(CliError::usage(
-                "--lua-dir requires --lua-script or --lua-path",
+                "--lua-dir requires --lua, --lua-script, or --lua-path",
             ));
         }
         if self.lua_memfs && self.lua_dir.is_some() {
@@ -213,7 +280,7 @@ impl EmuObservabilityFlags {
         if self.drcov.is_some() {
             sandbox.check_host_write("--drcov")?;
         }
-        if self.lua_script.is_some() || self.lua_dir.is_some() {
+        if self.has_lua() || self.lua_dir.is_some() {
             check_lua_sandbox_policy(self.lua_dir.is_some(), sandbox)?;
         }
         Ok(())
@@ -290,13 +357,16 @@ impl ObsSupport {
         drcov: true,
         jit_stats: true,
         jit_debug: true,
+        taint: true,
         sanitize: true,
         ubsan_opts: true,
+        lua: true,
         ..Self::NONE
     };
 
     /// Flags supported natively by `gndli sys` (further narrowed by `--attack` mode checks).
     pub(crate) const SYS: Self = Self {
+        record_ttd: true,
         attack: true,
         lua: true,
         ..Self::NONE
@@ -384,7 +454,7 @@ impl ObsSupport {
             bad.push("--attack");
         }
         if !self.lua {
-            if obs.lua_script.is_some() {
+            if obs.has_lua() {
                 bad.push("--lua-script");
             }
             if obs.lua_fuel.is_some() {
@@ -585,17 +655,36 @@ pub(crate) fn try_parse_obs_flag(
             obs.attack = Some(mode);
             Ok(true)
         }
-        "--lua-script" | "--lua-path" => {
+        "--lua" | "--lua-path" => {
             let raw = take_val(flag, inline, iter)?;
             if raw.trim().is_empty() {
                 return Err(CliError::usage(format!("{flag} requires a non-empty path")));
             }
-            if obs.lua_script.is_some() {
+            if obs.has_lua() {
                 return Err(CliError::usage(
-                    "specify at most one of --lua-script or --lua-path",
+                    "specify at most one of --lua, --lua-script, or --lua-path",
                 ));
             }
             obs.lua_script = Some(PathBuf::from(raw));
+            Ok(true)
+        }
+        "--lua-script" => {
+            let raw = take_val(flag, inline, iter)?;
+            if raw.trim().is_empty() {
+                return Err(CliError::usage(
+                    "--lua-script requires a non-empty path or inline Lua source",
+                ));
+            }
+            if obs.has_lua() {
+                return Err(CliError::usage(
+                    "specify at most one of --lua, --lua-script, or --lua-path",
+                ));
+            }
+            if looks_like_inline_lua(&raw) {
+                obs.lua_inline = Some(raw);
+            } else {
+                obs.lua_script = Some(PathBuf::from(raw));
+            }
             Ok(true)
         }
         "--lua-fuel" => {

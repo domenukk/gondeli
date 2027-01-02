@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use gndli_sleigh::ExecutionFidelity;
 use serde::{Deserialize, Serialize};
 
+use crate::mmu::fast_tlb::FastTlbCache;
 use crate::mmu::{
     AddressTranslator, PhysMem, TranslateRequest, TranslationFault, TranslationFaultKind,
     TranslationPerms, TranslationResult,
@@ -95,6 +96,8 @@ pub struct X86Paging {
     pub update_ad_bits: bool,
     /// Deterministic TLB cache keyed by `(pcid_or_global, vpn_4k)`.
     tlb: BTreeMap<(u16, u64), X86TlbEntry>,
+    #[serde(skip)]
+    fast_tlb: FastTlbCache<X86TlbEntry>,
 }
 
 impl Default for X86Paging {
@@ -116,6 +119,7 @@ impl X86Paging {
             max_phys_bits: 48,
             update_ad_bits: true,
             tlb: BTreeMap::new(),
+            fast_tlb: FastTlbCache::new(),
         }
     }
 
@@ -159,9 +163,12 @@ impl X86Paging {
         let new_pcid = self.active_pcid();
         if flush_global || !pge {
             self.tlb.clear();
+            self.fast_tlb.clear_all();
         } else {
             self.tlb
                 .retain(|_, entry| entry.global || (pcide && entry.pcid != new_pcid));
+            self.fast_tlb
+                .retain(|entry| entry.global || (pcide && entry.pcid != new_pcid));
         }
     }
 
@@ -189,6 +196,7 @@ impl X86Paging {
                 true
             }
         });
+        self.fast_tlb.invalidate_va(va);
         evicted
     }
 
@@ -337,16 +345,31 @@ impl X86Paging {
         Ok(())
     }
 
-    fn lookup_tlb(&self, va: u64) -> Option<X86TlbEntry> {
-        let vpn = va >> 12;
+    fn lookup_tlb(&mut self, va: u64) -> Option<X86TlbEntry> {
         let pcid = self.active_pcid();
+        let cur_ctx = u64::from(pcid);
+        let glob_ctx = u64::MAX;
+        if let Some(hit) = self.fast_tlb.lookup(va, cur_ctx, glob_ctx) {
+            return Some(hit);
+        }
+        if self.fast_tlb.is_complete() || self.tlb.is_empty() {
+            return None;
+        }
+        let vpn = va >> 12;
         if let Some(&e) = self.tlb.get(&(pcid, vpn)) {
+            let ctx = if e.global {
+                glob_ctx
+            } else {
+                u64::from(e.pcid)
+            };
+            self.fast_tlb.insert(e.va_base, e.page_size, ctx, e);
             return Some(e);
         }
         if pcid != 0
             && let Some(&e) = self.tlb.get(&(0, vpn))
             && e.global
         {
+            self.fast_tlb.insert(e.va_base, e.page_size, glob_ctx, e);
             return Some(e);
         }
         // Check 2M and 1G superpage base VPNs.
@@ -355,6 +378,12 @@ impl X86Paging {
             if let Some(&e) = self.tlb.get(&(pcid, base_vpn))
                 && e.page_size == (1u64 << shift)
             {
+                let ctx = if e.global {
+                    glob_ctx
+                } else {
+                    u64::from(e.pcid)
+                };
+                self.fast_tlb.insert(e.va_base, e.page_size, ctx, e);
                 return Some(e);
             }
             if pcid != 0
@@ -362,6 +391,7 @@ impl X86Paging {
                 && e.global
                 && e.page_size == (1u64 << shift)
             {
+                self.fast_tlb.insert(e.va_base, e.page_size, glob_ctx, e);
                 return Some(e);
             }
         }
@@ -540,6 +570,13 @@ impl AddressTranslator for X86Paging {
             }
             let key = (tlb_entry.pcid, va_base >> 12);
             let _prev = self.tlb.insert(key, tlb_entry);
+            let ctx = if tlb_entry.global {
+                u64::MAX
+            } else {
+                u64::from(tlb_entry.pcid)
+            };
+            self.fast_tlb
+                .insert(tlb_entry.va_base, tlb_entry.page_size, ctx, tlb_entry);
             return Ok(Self::finish_result(req, &tlb_entry));
         }
     }
@@ -550,6 +587,7 @@ impl AddressTranslator for X86Paging {
 
     fn invalidate_all(&mut self) {
         self.tlb.clear();
+        self.fast_tlb.clear_all();
     }
 
     fn fidelity(&self) -> ExecutionFidelity {

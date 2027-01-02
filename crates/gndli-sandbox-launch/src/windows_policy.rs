@@ -24,12 +24,18 @@ use crate::cli::LaunchSpec;
 use crate::error::SandboxError;
 use crate::policy::{AccessMode, EnvEntry};
 
+/// `JOB_OBJECT_LIMIT_PROCESS_TIME`: cap per-process user-mode CPU time in 100ns ticks.
+pub const JOB_OBJECT_LIMIT_PROCESS_TIME: u32 = 0x0000_0002;
 /// `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`: cap the number of live processes in the job.
 pub const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+/// `JOB_OBJECT_LIMIT_PROCESS_MEMORY`: cap per-process committed memory.
+pub const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
 /// `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`: suppress WER debugger attach on crashes.
 pub const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: terminate the job when the last handle closes.
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+/// Number of 100-nanosecond ticks per second (for `JOBOBJECT_BASIC_LIMIT_INFORMATION`).
+const TICKS_100NS_PER_SEC: u64 = 10_000_000;
 /// Maximum live processes in the sandbox job (the target itself; no child processes).
 pub const SANDBOX_ACTIVE_PROCESS_LIMIT: u32 = 1;
 
@@ -152,6 +158,10 @@ pub struct WindowsSandboxPlan {
     pub job_limit_flags: u32,
     /// `JOBOBJECT_BASIC_LIMIT_INFORMATION.ActiveProcessLimit`.
     pub active_process_limit: u32,
+    /// `JOBOBJECT_BASIC_LIMIT_INFORMATION.PerProcessUserTimeLimit` (100ns ticks; `0` = unset).
+    pub per_process_user_time_limit: i64,
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION.ProcessMemoryLimit` (`0` = unset).
+    pub process_memory_limit: usize,
     /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` value.
     pub mitigation_policy: u64,
     /// DACL grants for the AppContainer SID (revoked after the child exits).
@@ -319,15 +329,33 @@ pub fn build_windows_plan(
     } else {
         MITIGATION_BASELINE
     };
+    let mut job_limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    let per_process_user_time_limit = match spec.policy.max_cpu_secs {
+        Some(secs) => {
+            job_limit_flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+            let ticks = secs.saturating_mul(TICKS_100NS_PER_SEC);
+            i64::try_from(ticks).unwrap_or(i64::MAX)
+        }
+        None => 0,
+    };
+    let process_memory_limit = match spec.policy.max_as_bytes {
+        Some(bytes) => {
+            job_limit_flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        }
+        None => 0,
+    };
     Ok(WindowsSandboxPlan {
         application: to_wide_nul(&program),
         command_line: to_wide_nul(&build_command_line(&program, &args)),
         environment_block: environment_block(env)?,
         current_dir,
-        job_limit_flags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        job_limit_flags,
         active_process_limit: SANDBOX_ACTIVE_PROCESS_LIMIT,
+        per_process_user_time_limit,
+        process_memory_limit,
         mitigation_policy,
         grants,
         app_container_name: to_wide_nul(&app_container_profile_name(
@@ -372,6 +400,8 @@ mod tests {
             ro_paths: vec![PathBuf::from("C:\\ro")],
             rw_paths: vec![PathBuf::from("C:\\rw")],
             no_rwx: true,
+            max_as_bytes: Some(256 * 1024 * 1024),
+            max_cpu_secs: Some(15),
             ..SandboxPolicy::default()
         };
         let env = vec![
@@ -390,6 +420,10 @@ mod tests {
             JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         );
         assert_ne!(plan.job_limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert_ne!(plan.job_limit_flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY, 0);
+        assert_ne!(plan.job_limit_flags & JOB_OBJECT_LIMIT_PROCESS_TIME, 0);
+        assert_eq!(plan.process_memory_limit, 256 * 1024 * 1024);
+        assert_eq!(plan.per_process_user_time_limit, 150_000_000);
         assert_eq!(plan.active_process_limit, SANDBOX_ACTIVE_PROCESS_LIMIT);
         assert_ne!(
             plan.mitigation_policy & MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON,

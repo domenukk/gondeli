@@ -480,6 +480,7 @@ impl<'a> FirewalledPhysMem<'a> {
                     stream_id: self.stream_id,
                     vmid: self.vmid,
                     guarded_level: GuardedLevel::None,
+                    initiator_pc: None,
                 };
                 if let Some(fw) = self.firewall {
                     fw.check(&txn)?;
@@ -687,6 +688,7 @@ impl FirewallSlot {
             rule_id,
             locked: self.is_locked(),
             dma_only: false,
+            ..FirewallRule::default()
         }
     }
 }

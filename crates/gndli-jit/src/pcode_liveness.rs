@@ -130,6 +130,88 @@ pub(crate) fn compute_local_dead_in(insts: &[OptInst]) -> FastSet<u32> {
                         }
                     }
                 }
+                OptOp::VecInt {
+                    kind,
+                    dst,
+                    a,
+                    b,
+                    c,
+                    scalar,
+                } => {
+                    if let crate::pcode_opt::VecIntKind::ZeroBank {
+                        base,
+                        stride,
+                        count,
+                        start_off,
+                        end_off,
+                    } = kind
+                    {
+                        for i in 0..u32::from(count) {
+                            let rb = base + i * u32::from(stride);
+                            let mut sub = u32::from(start_off);
+                            while sub + 16 <= u32::from(end_off) {
+                                mark_vec_killed(
+                                    crate::pcode_opt::VecLoc::Reg(rb + sub),
+                                    &mut dead_regs,
+                                    &mut scratch_u,
+                                );
+                                sub += 16;
+                            }
+                        }
+                    } else {
+                        let d_dead = match dst {
+                            crate::pcode_opt::VecIntDest::Vec(v) => {
+                                is_vec_dead(v, &dead_regs, &scratch_u)
+                            }
+                            crate::pcode_opt::VecIntDest::Scalar(d) => {
+                                is_dest_dead(d, &dead_regs, &scratch_u)
+                            }
+                            crate::pcode_opt::VecIntDest::None => false,
+                        };
+                        if !d_dead {
+                            match dst {
+                                crate::pcode_opt::VecIntDest::Vec(v) => {
+                                    mark_vec_killed(v, &mut dead_regs, &mut scratch_u)
+                                }
+                                crate::pcode_opt::VecIntDest::Scalar(d) => {
+                                    mark_dest_killed(d, &mut dead_regs, &mut scratch_u)
+                                }
+                                crate::pcode_opt::VecIntDest::None => {}
+                            }
+                            let reads_a =
+                                !matches!(kind, crate::pcode_opt::VecIntKind::ScalarToVecZero(_))
+                                    && !(matches!(kind, crate::pcode_opt::VecIntKind::Splat(_))
+                                        && scalar.is_some());
+                            if reads_a {
+                                mark_vec_live(a, &mut dead_regs, &mut scratch_u);
+                            }
+                            if let Some(bl) = b {
+                                mark_vec_live(bl, &mut dead_regs, &mut scratch_u);
+                            }
+                            if let Some(cl) = c {
+                                mark_vec_live(cl, &mut dead_regs, &mut scratch_u);
+                            }
+                            if let Some(s) = scalar {
+                                mark_operand_live(s, &mut dead_regs, &mut scratch_u);
+                            }
+                        }
+                    }
+                }
+                OptOp::VecMem {
+                    is_store,
+                    addr,
+                    lo,
+                    hi,
+                } => {
+                    dead_regs.clear();
+                    mark_operand_live(addr, &mut dead_regs, &mut scratch_u);
+                    if is_store {
+                        mark_vec_live(lo, &mut dead_regs, &mut scratch_u);
+                        if let Some(h) = hi {
+                            mark_vec_live(h, &mut dead_regs, &mut scratch_u);
+                        }
+                    }
+                }
                 OptOp::CBranch { cond, .. } => {
                     dead_regs.clear();
                     mark_operand_live(cond, &mut dead_regs, &mut scratch_u);
@@ -143,8 +225,24 @@ pub(crate) fn compute_local_dead_in(insts: &[OptInst]) -> FastSet<u32> {
                     mark_operand_live(target, &mut dead_regs, &mut scratch_u);
                     mark_operand_live(tmode, &mut dead_regs, &mut scratch_u);
                 }
-                OptOp::Branch { .. } => {
+                OptOp::Branch { .. } | OptOp::CallOtherInline { .. } => {
                     dead_regs.clear();
+                }
+                OptOp::CsrAccess { val, .. } | OptOp::FastSysreg { val, .. } => {
+                    dead_regs.clear();
+                    if let Some(v) = val {
+                        mark_operand_live(v, &mut dead_regs, &mut scratch_u);
+                    }
+                }
+                OptOp::RvvOp { scalar, .. } => {
+                    dead_regs.clear();
+                    if let Some(s) = scalar {
+                        mark_operand_live(s, &mut dead_regs, &mut scratch_u);
+                    }
+                }
+                OptOp::AvxGather { base_addr, .. } => {
+                    dead_regs.clear();
+                    mark_operand_live(base_addr, &mut dead_regs, &mut scratch_u);
                 }
             }
         }
@@ -314,6 +412,16 @@ pub(crate) fn compute_deferrable_ops(
                 }
             }
             OptOp::VecFloat { .. } => {}
+            OptOp::VecInt { dst, scalar, .. } => {
+                if let crate::pcode_opt::VecIntDest::Scalar(OptDest::Unique { offset, size }) = dst
+                {
+                    hot_uniques.remove(&(offset, size));
+                }
+                if let Some(s) = scalar {
+                    mark_hot_u(s, &mut hot_uniques);
+                }
+            }
+            OptOp::VecMem { addr, .. } => mark_hot_u(addr, &mut hot_uniques),
             OptOp::CBranch { cond, .. } => {
                 // Allow a deferred `CBranch` condition (`BoolXor`/`IntEqual`/etc. on flags) to
                 // fold algebraically in `LazyFlags` before `read_operand` evaluates it.
@@ -328,7 +436,21 @@ pub(crate) fn compute_deferrable_ops(
                 mark_hot_u(target, &mut hot_uniques);
                 mark_hot_u(tmode, &mut hot_uniques);
             }
-            OptOp::Branch { .. } => {}
+            OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+                if let Some(OptDest::Unique { offset, size }) = dst {
+                    hot_uniques.remove(&(offset, size));
+                }
+                if let Some(v) = val {
+                    mark_hot_u(v, &mut hot_uniques);
+                }
+            }
+            OptOp::RvvOp { scalar, .. } => {
+                if let Some(s) = scalar {
+                    mark_hot_u(s, &mut hot_uniques);
+                }
+            }
+            OptOp::AvxGather { base_addr, .. } => mark_hot_u(base_addr, &mut hot_uniques),
+            OptOp::Branch { .. } | OptOp::CallOtherInline { .. } => {}
         }
     }
     defer
@@ -539,6 +661,98 @@ pub(crate) fn eliminate_dead_stores(
                         }
                     }
                 }
+                OptOp::VecInt {
+                    kind,
+                    dst,
+                    a,
+                    b,
+                    c,
+                    scalar,
+                } => {
+                    if let crate::pcode_opt::VecIntKind::ZeroBank {
+                        base,
+                        stride,
+                        count,
+                        start_off,
+                        end_off,
+                    } = kind
+                    {
+                        for i in 0..u32::from(count) {
+                            let rb = base + i * u32::from(stride);
+                            let mut sub = u32::from(start_off);
+                            while sub + 16 <= u32::from(end_off) {
+                                mark_vec_killed_inline(
+                                    crate::pcode_opt::VecLoc::Reg(rb + sub),
+                                    &mut dead_regs,
+                                    &mut live_unique,
+                                );
+                                sub += 16;
+                            }
+                        }
+                    } else {
+                        let d_dead = match dst {
+                            crate::pcode_opt::VecIntDest::Vec(v) => {
+                                is_vec_dead_inline(v, &dead_regs, &live_unique)
+                            }
+                            crate::pcode_opt::VecIntDest::Scalar(d) => {
+                                is_dest_dead_inline(d, &dead_regs, &live_unique)
+                            }
+                            crate::pcode_opt::VecIntDest::None => false,
+                        };
+                        if d_dead {
+                            keep[idx] = false;
+                            any_dropped = true;
+                        } else {
+                            match dst {
+                                crate::pcode_opt::VecIntDest::Vec(v) => {
+                                    mark_vec_killed_inline(v, &mut dead_regs, &mut live_unique)
+                                }
+                                crate::pcode_opt::VecIntDest::Scalar(d) => {
+                                    mark_dest_killed_inline(d, &mut dead_regs, &mut live_unique)
+                                }
+                                crate::pcode_opt::VecIntDest::None => {}
+                            }
+                            let reads_a =
+                                !matches!(kind, crate::pcode_opt::VecIntKind::ScalarToVecZero(_))
+                                    && !(matches!(kind, crate::pcode_opt::VecIntKind::Splat(_))
+                                        && scalar.is_some());
+                            if reads_a {
+                                mark_vec_live_inline(a, &mut dead_regs, &mut live_unique);
+                            }
+                            if let Some(bl) = b {
+                                mark_vec_live_inline(bl, &mut dead_regs, &mut live_unique);
+                            }
+                            if let Some(cl) = c {
+                                mark_vec_live_inline(cl, &mut dead_regs, &mut live_unique);
+                            }
+                            if let Some(s) = scalar {
+                                mark_operand_live_inline(s, &mut dead_regs, &mut live_unique);
+                            }
+                        }
+                    }
+                }
+                OptOp::VecMem {
+                    is_store,
+                    addr,
+                    lo,
+                    hi,
+                } => {
+                    if !is_store {
+                        mark_vec_killed_inline(lo, &mut dead_regs, &mut live_unique);
+                        if let Some(h) = hi {
+                            mark_vec_killed_inline(h, &mut dead_regs, &mut live_unique);
+                        }
+                    }
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                    mark_operand_live_inline(addr, &mut dead_regs, &mut live_unique);
+                    if is_store {
+                        mark_vec_live_inline(lo, &mut dead_regs, &mut live_unique);
+                        if let Some(h) = hi {
+                            mark_vec_live_inline(h, &mut dead_regs, &mut live_unique);
+                        }
+                    }
+                }
                 OptOp::UMulHi { dst, lhs, rhs } => {
                     if is_dest_dead_inline(dst, &dead_regs, &live_unique) {
                         keep[idx] = false;
@@ -569,6 +783,32 @@ pub(crate) fn eliminate_dead_stores(
                         mark_dest_killed_inline(dst, &mut dead_regs, &mut live_unique);
                         mark_operand_live_inline(src, &mut dead_regs, &mut live_unique);
                     }
+                }
+                OptOp::CallOtherInline { .. } => {
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                }
+                OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+                    if let Some(d) = dst {
+                        mark_dest_killed_inline(d, &mut dead_regs, &mut live_unique);
+                    }
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                    if let Some(v) = val {
+                        mark_operand_live_inline(v, &mut dead_regs, &mut live_unique);
+                    }
+                }
+                OptOp::RvvOp { scalar, .. } => {
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                    if let Some(s) = scalar {
+                        mark_operand_live_inline(s, &mut dead_regs, &mut live_unique);
+                    }
+                }
+                OptOp::AvxGather { base_addr, .. } => {
+                    dead_regs.reset_from(scratch_reg_bytes);
+                    had_fault_or_exit = true;
+                    mark_operand_live_inline(base_addr, &mut dead_regs, &mut live_unique);
                 }
                 OptOp::Branch { .. } | OptOp::CBranch { .. } => {
                     dead_regs.reset_from(scratch_reg_bytes);

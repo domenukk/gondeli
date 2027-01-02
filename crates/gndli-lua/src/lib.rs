@@ -16,11 +16,13 @@
 
 mod bridge;
 mod bridge_codec;
+pub mod guest_hooks;
 pub mod hooks;
 mod hooks_adapters;
 pub mod peripheral;
 pub mod runtime;
 mod runtime_sandbox;
+pub mod sandbox;
 pub mod transform;
 pub mod userop;
 
@@ -29,6 +31,7 @@ pub use bridge::{
     reset_chip_from_lua,
 };
 pub use cit_lua::{ExecutionMode, LuaBytes, LuaMultiValue, LuaTable, LuaValue};
+pub use guest_hooks::LuaGuestHookBridge;
 pub use hooks::{
     HOOK_SNAPSHOT_MAGIC, HookAction, HookId, HookKind, HookRunOutcome, LuaCodeInjector,
     LuaErrorSlot, LuaHookRegistry, LuaSyscallHandler, MAX_SNAPSHOT_HOOKS,
@@ -40,6 +43,10 @@ pub use runtime::{
     DEFAULT_DETERMINISTIC_SEED, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES,
     DEFAULT_MAX_OUTPUT_BYTES, LuaConfig, LuaEngine, LuaError, LuaIoMode, LuaModuleId, LuaTelemetry,
     lua_int_to_u64, u64_to_lua_int,
+};
+pub use sandbox::{
+    DEFAULT_SECURE_LUA_FUEL, DEFAULT_SECURE_LUA_MEMORY_BYTES, LuaSandbox, MAX_SECURE_LUA_FUEL,
+    MAX_SECURE_LUA_MEMORY_BYTES, MAX_SECURE_LUA_SOURCE_BYTES,
 };
 pub use transform::{
     DEFAULT_MAX_TRANSFORM_OUTPUT_BYTES, LuaPayloadTransform, MAX_TRANSFORM_BYTES, apply_chain,

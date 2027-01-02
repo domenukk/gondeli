@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gndli_core::{Address, AddressSpaceId, ArchId, Endianness, Varnode};
+use gndli_core::{Address, AddressSpaceId, ArchId, Endianness, FastSet, Varnode, new_fast_set};
 use gndli_emu::UserOpContext;
 use gndli_sleigh::{
     ContextState, DecodedInst, Decoder, ExecutionFidelity, IsaInfo, PcodeInst, PcodeOp,
@@ -69,6 +69,9 @@ pub struct Aarch64SysDecoder {
     cpacr_vn: Option<Varnode>,
     cptr_vn: Option<Varnode>,
     hcr_vn: Option<Varnode>,
+    /// Exact `(offset, size)` register varnodes whose first-matching name is an explicit EL1+
+    /// system register, precomputed so per-instruction decode never allocates lowercase names.
+    priv_reg_vns: FastSet<(u64, u32)>,
 }
 
 impl Aarch64SysDecoder {
@@ -103,6 +106,7 @@ impl Aarch64SysDecoder {
         let cpacr_vn = isa.registers.varnode_by_name("cpacr_el1");
         let cptr_vn = isa.registers.varnode_by_name("cptr_el2");
         let hcr_vn = isa.registers.varnode_by_name("hcr_el2");
+        let priv_reg_vns = explicit_a64_priv_reg_vns(&isa);
         let mut h = blake3::Hasher::new();
         h.update(b"gndli-a64-sys-dec-v7\0");
         h.update(&[u8::from(allow_impdef_op1_6)]);
@@ -126,6 +130,7 @@ impl Aarch64SysDecoder {
             cpacr_vn,
             cptr_vn,
             hcr_vn,
+            priv_reg_vns,
         })
     }
 
@@ -206,26 +211,34 @@ fn has_a64_priv_mnemonic(mnemonic: &str) -> bool {
         || m.eq_ignore_ascii_case("mrs")
 }
 
-fn has_explicit_a64_priv_reg(isa: &IsaInfo, d: &DecodedInst) -> bool {
-    let reg_space = isa.registers.register_space();
-    for inst in &d.ops {
-        if let Some(out) = inst.output
-            && out.space == reg_space
-            && let Some(reg) = isa.registers.exact(out)
-            && is_explicit_a64_priv_reg(&reg.name.to_ascii_lowercase())
+/// Collect every exact register varnode whose first-matching [`IsaInfo`] register name (as
+/// returned by `registers.exact`) is an explicit AArch64 EL1+ system register.
+fn explicit_a64_priv_reg_vns(isa: &IsaInfo) -> FastSet<(u64, u32)> {
+    let mut set = new_fast_set();
+    for def in isa.registers.all() {
+        if let Some(first) = isa.registers.exact_at(def.offset, def.size)
+            && is_explicit_a64_priv_reg(&first.name.to_ascii_lowercase())
         {
-            return true;
-        }
-        for &inp in &inst.inputs {
-            if inp.space == reg_space
-                && let Some(reg) = isa.registers.exact(inp)
-                && is_explicit_a64_priv_reg(&reg.name.to_ascii_lowercase())
-            {
-                return true;
-            }
+            let _new = set.insert((def.offset, def.size));
         }
     }
-    false
+    set
+}
+
+fn has_explicit_a64_priv_reg(
+    reg_space: AddressSpaceId,
+    priv_regs: &FastSet<(u64, u32)>,
+    d: &DecodedInst,
+) -> bool {
+    if priv_regs.is_empty() {
+        return false;
+    }
+    let is_priv = |vn: &Varnode| {
+        vn.space == reg_space && vn.size != 0 && priv_regs.contains(&(vn.offset, vn.size))
+    };
+    d.ops
+        .iter()
+        .any(|inst| inst.output.as_ref().is_some_and(is_priv) || inst.inputs.iter().any(is_priv))
 }
 
 fn min_allowed_el(isa: &IsaInfo, d: &DecodedInst, allow_el0_cnt: bool) -> u8 {
@@ -241,8 +254,14 @@ fn min_allowed_el(isa: &IsaInfo, d: &DecodedInst, allow_el0_cnt: bool) -> u8 {
     4
 }
 
-fn a64_priv_check_meta(isa: &IsaInfo, d: &DecodedInst) -> Option<u64> {
-    if !has_a64_priv_mnemonic(&d.mnemonic) && !has_explicit_a64_priv_reg(isa, d) {
+fn a64_priv_check_meta(
+    isa: &IsaInfo,
+    priv_regs: &FastSet<(u64, u32)>,
+    d: &DecodedInst,
+) -> Option<u64> {
+    if !has_a64_priv_mnemonic(&d.mnemonic)
+        && !has_explicit_a64_priv_reg(isa.registers.register_space(), priv_regs, d)
+    {
         return None;
     }
     let min_no_cnt = min_allowed_el(isa, d, false);
@@ -410,6 +429,9 @@ pub(crate) fn try_handle_a64_sys_hook(
 #[inline]
 #[must_use]
 const fn is_a64_sync_msr(word: u32) -> bool {
+    if (word & 0xffff_f0ff) == 0xd500_409f {
+        return true; // MSR PAN, #imm
+    }
     matches!(
         word & 0xffff_ffe0,
         0xd518_1000 // SCTLR_EL1
@@ -421,6 +443,7 @@ const fn is_a64_sync_msr(word: u32) -> bool {
             | 0xd51c_2040 // TCR_EL2
             | 0xd51c_2100 // VTTBR_EL2
             | 0xd51c_2140 // VTCR_EL2
+            | 0xd518_4260 // PAN
             | 0xd518_a200 // MAIR_EL1
             | 0xd51c_a200 // MAIR_EL2
             | 0xd518_d020 // CONTEXTIDR_EL1
@@ -484,7 +507,7 @@ impl Decoder for Aarch64SysDecoder {
         let priv_meta = if skip_impdef {
             None
         } else {
-            a64_priv_check_meta(&self.isa, &d)
+            a64_priv_check_meta(&self.isa, &self.priv_reg_vns, &d)
         };
         if is_a64_fp_or_simd_word(word) {
             d.ops.insert(

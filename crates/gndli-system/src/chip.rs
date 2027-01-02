@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use gndli_core::{Address, AddressSpaceId, MmuMode};
 use gndli_emu::{
-    CodeInjector, DefaultUserOpHandler, EmuExit, Emulator, MemFaultKind, PagePerm, TtdSession,
-    UserOpHandler,
+    CodeInjector, DefaultUserOpHandler, EmuExit, Emulator, PagePerm, TtdSession, UserOpHandler,
 };
 use gndli_jit::{INTERCEPT_CALLOTHER, JitConfig, JitEngine};
 use gndli_sleigh::Decoder;
@@ -20,10 +19,12 @@ use crate::arm_sys_dec::ARM_SYS_USEROP_NAME;
 use crate::bus::{BusError, BusRouter, Peripheral, checked_end};
 use crate::chip_fw::A64FpMaskGuard;
 use crate::chip_ops::{
-    ChipUserOpOverlay, MmioBridgeInjector, MmioCaptureState, MmioDispatchMode, PendingSysOp,
-    SYSOP_TRAP_SENTINEL, SharedSysUserOp, SysUserOpHandler,
+    MmioBridgeInjector, MmioCaptureState, MmioDispatchMode, PendingSysOp, SYSOP_TRAP_SENTINEL,
+    SysUserOpHandler,
 };
+use crate::chip_overlay::UserOpOverlayScope;
 pub use crate::chip_snap::{ChipSnapshot, FastCoreSnapshot};
+pub use crate::chip_traps::RiscvCsrHandler;
 use crate::chip_traps_a64::CachedIrqRegs;
 use crate::error::{SysError, SysExit};
 use crate::fidelity::StubOverride;
@@ -32,7 +33,8 @@ use crate::mmio_intercept::MmioTelemetry;
 use crate::mmu::{Aarch64El3, Aarch64GuardedExt, ChipTranslator, Sau, X86Smm};
 use crate::periph::GicV3;
 use crate::periph::pc_legacy::IoPortRouter;
-use crate::priv_guard::PrivGuard;
+use crate::priv_guard::{PRIV_CHECK_USEROP_NAME, PrivGuard};
+use crate::priv_tables::PrivCheckDecoder;
 use crate::snapshot_v4::ChipFrameV4;
 use crate::time::ChipId;
 use crate::trust::{FirewallRange, SecurityState};
@@ -116,6 +118,7 @@ pub struct Chip {
     pub(crate) irq_vector: Option<u64>,
     pub(crate) in_irq: bool,
     pub(crate) waiting_for_irq: bool,
+    pub(crate) wfe_yields: bool,
     pub(crate) halted: bool,
     pub(crate) trap_on_unhandled_smc: bool,
     pub(crate) pending_irqs: BTreeSet<u32>,
@@ -132,10 +135,12 @@ pub struct Chip {
     pub(crate) auto_sync_paging: bool,
     pub(crate) extra_sysregs: Arc<Mutex<BTreeMap<u32, u64>>>,
     pub(crate) riscv_timer_cmp: Arc<AtomicU64>,
+    pub(crate) riscv_mmode: crate::chip_traps::RiscvMmodeState,
     pub(crate) x86_iret_watches: Vec<u64>,
     pub(crate) fast_snap_counter: u64,
     pub(crate) fast_snap_active_epoch: u64,
     pub(crate) user_op_overlay_sys: Option<Arc<Mutex<SysUserOpHandler>>>,
+    pub(crate) user_op_overlay_intercepts_builtins: bool,
     pub(crate) irq_regs: CachedIrqRegs,
     pub(crate) irq_unmask_trap: Arc<AtomicBool>,
     pub(crate) has_irq_unmask_hook: bool,
@@ -144,6 +149,13 @@ pub struct Chip {
     pub(crate) a64_sync_dirty: Arc<AtomicBool>,
     pub(crate) a64_fp_trap_mask: Arc<AtomicU8>,
     pub(crate) a64_fp_trap_active: bool,
+    pub(crate) a64_ext_irq_pending: Option<u32>,
+    pub(crate) a64_ext_fiq_pending: Option<u32>,
+    pub(crate) a64_timer_fiq_id: Option<u32>,
+    pub(crate) a64_timer_fiq_asserted: bool,
+    pub(crate) a64_timer_icount_shift: u32,
+    pub(crate) a64_timer_offset_ticks: u64,
+    pub(crate) a64_shared_counter: Option<Arc<AtomicU64>>,
     pub(crate) virtio_dma: BTreeMap<u64, VirtioDmaConfig>,
     pub(crate) firewall_carveouts: Vec<FirewallRange>,
     pub(crate) guarded_ro_carveouts: Vec<FirewallRange>,
@@ -174,6 +186,7 @@ impl core::fmt::Debug for Chip {
 impl Chip {
     /// Construct a new [`Chip`] wrapping `decoder` with `config`.
     pub fn new(config: ChipConfig, decoder: Arc<dyn Decoder>) -> Result<Self, SysError> {
+        let decoder = PrivCheckDecoder::wrap(decoder);
         let mut emu = Emulator::new(decoder, gndli_emu::EmulatorConfig::default());
         let jit = if config.use_jit {
             Some(JitEngine::new(JitConfig::default())?)
@@ -194,7 +207,9 @@ impl Chip {
         let has_irq_unmask_hook = user_ops
             .iter()
             .any(|u| u == A64_DAIF_WR_USEROP_NAME || u == ARM_SYS_USEROP_NAME);
-        let has_a64_priv_hook = user_ops.iter().any(|u| u == A64_PRIV_CHECK_USEROP_NAME);
+        let has_a64_priv_hook = user_ops
+            .iter()
+            .any(|u| u == A64_PRIV_CHECK_USEROP_NAME || u == PRIV_CHECK_USEROP_NAME);
         let mut chip = Self {
             id: config.id,
             name: config.name,
@@ -219,6 +234,7 @@ impl Chip {
             irq_vector: config.irq_vector,
             in_irq: false,
             waiting_for_irq: false,
+            wfe_yields: false,
             halted: false,
             trap_on_unhandled_smc: config.trap_on_unhandled_smc,
             pending_irqs: BTreeSet::new(),
@@ -235,10 +251,12 @@ impl Chip {
             auto_sync_paging: false,
             extra_sysregs: Arc::new(Mutex::new(BTreeMap::new())),
             riscv_timer_cmp: Arc::new(AtomicU64::new(u64::MAX)),
+            riscv_mmode: crate::chip_traps::RiscvMmodeState::default(),
             x86_iret_watches: Vec::new(),
             fast_snap_counter: 0,
             fast_snap_active_epoch: 0,
             user_op_overlay_sys: None,
+            user_op_overlay_intercepts_builtins: false,
             irq_regs,
             irq_unmask_trap: Arc::new(AtomicBool::new(false)),
             has_irq_unmask_hook,
@@ -247,6 +265,13 @@ impl Chip {
             a64_sync_dirty: Arc::new(AtomicBool::new(true)),
             a64_fp_trap_mask: Arc::new(AtomicU8::new(0)),
             a64_fp_trap_active: false,
+            a64_ext_irq_pending: None,
+            a64_ext_fiq_pending: None,
+            a64_timer_fiq_id: None,
+            a64_timer_fiq_asserted: false,
+            a64_timer_icount_shift: 0,
+            a64_timer_offset_ticks: 0,
+            a64_shared_counter: None,
             virtio_dma: BTreeMap::new(),
             firewall_carveouts: Vec::new(),
             guarded_ro_carveouts: Vec::new(),
@@ -276,7 +301,7 @@ impl Chip {
         self.install_mmio_overlay(base, size)
     }
 
-    fn build_sys_user_op_handler(&self) -> SysUserOpHandler {
+    pub(crate) fn build_sys_user_op_handler(&self) -> SysUserOpHandler {
         SysUserOpHandler {
             default: DefaultUserOpHandler,
             pending: Arc::clone(&self.sysop_pending),
@@ -333,33 +358,21 @@ impl Chip {
     where
         F: FnOnce(Box<dyn UserOpHandler>) -> Box<dyn UserOpHandler>,
     {
-        let shared = Arc::new(Mutex::new(self.build_sys_user_op_handler()));
-        let fallback: Box<dyn UserOpHandler> = Box::new(SharedSysUserOp {
-            inner: Arc::clone(&shared),
-        });
-        let overlay = make(fallback);
-        self.user_op_overlay_sys = Some(Arc::clone(&shared));
-        self.emu.set_user_op_handler(Box::new(ChipUserOpOverlay {
-            priv_level: Arc::clone(&self.priv_level_atomic),
-            priv_flags: Arc::clone(&self.priv_flags_atomic),
-            pending: Arc::clone(&self.sysop_pending),
-            sys: shared,
-            overlay,
-        }));
-        if let Some(jit) = self.jit.as_mut() {
-            let mask = jit.intercept_mask() | INTERCEPT_CALLOTHER;
-            jit.set_intercept_mask(mask);
-            let _epoch = jit.bump_callother_epoch();
-        }
+        self.install_user_op_overlay_scoped(UserOpOverlayScope::AllUserOps, make);
     }
 
     /// Remove any overlay installed by [`Self::install_user_op_overlay`] and restore the bare
     /// internal `SysUserOpHandler`.
     pub fn clear_user_op_overlay(&mut self) {
         if self.user_op_overlay_sys.take().is_some() {
+            self.user_op_overlay_intercepts_builtins = false;
             let handler = self.build_sys_user_op_handler();
             self.emu.set_user_op_handler(Box::new(handler));
             if let Some(jit) = self.jit.as_mut() {
+                if !self.sanitizer_hooks_active {
+                    let mask = jit.intercept_mask() & !INTERCEPT_CALLOTHER;
+                    jit.set_intercept_mask(mask);
+                }
                 let _epoch = jit.bump_callother_epoch();
             }
         }
@@ -369,6 +382,12 @@ impl Chip {
     #[must_use]
     pub const fn has_user_op_overlay(&self) -> bool {
         self.user_op_overlay_sys.is_some()
+    }
+
+    /// Return `true` if the installed `UserOpHandler` overlay requires `INTERCEPT_CALLOTHER`.
+    #[must_use]
+    pub(crate) const fn overlay_requires_callother_intercept(&self) -> bool {
+        self.user_op_overlay_sys.is_some() && self.user_op_overlay_intercepts_builtins
     }
 
     /// Return the chip's [`ChipId`].
@@ -944,6 +963,15 @@ impl Chip {
                         }
                     }
                     EmuExit::Halted => {
+                        if self.insn_priv_check_required()
+                            && let Some(violation) = self.check_priv_before_step()
+                        {
+                            let cpu = self.emu.cpu_mut();
+                            cpu.halted = false;
+                            cpu.icount = cpu.icount.saturating_sub(1);
+                            self.cycles = self.cycles.saturating_sub(1);
+                            return Ok(violation);
+                        }
                         self.halted = true;
                         return Ok(SysExit::Halted);
                     }
@@ -957,7 +985,9 @@ impl Chip {
                         });
                     }
                     EmuExit::Watchpoint { addr, is_write } => {
-                        if self.is_user_watchpoint(addr.offset, is_write) {
+                        if addr.space == default_space
+                            && self.is_user_watchpoint(addr.offset, is_write)
+                        {
                             if !self.ignore_watch_once {
                                 self.ignore_watch_once = true;
                                 return Ok(SysExit::EmuExit {
@@ -999,6 +1029,16 @@ impl Chip {
                                 mmio_mode,
                             ) {
                                 Ok(e) => e,
+                                Err(e)
+                                    if self.try_deliver_riscv_mmode_sys_exit(
+                                        &e,
+                                        is_write,
+                                        &mut remaining,
+                                        &mut irq_state_dirty,
+                                    ) =>
+                                {
+                                    break 'dispatch;
+                                }
                                 Err(sys_exit) => return Ok(sys_exit),
                             };
                             if let Some(session) = ttd.as_deref_mut() {
@@ -1016,26 +1056,8 @@ impl Chip {
                                 self.try_deliver_riscv_timer_irq();
                             }
                             irq_state_dirty = true;
-                            match step_exit {
-                                EmuExit::StepLimit => {}
-                                EmuExit::Halted => {
-                                    self.halted = true;
-                                    return Ok(SysExit::Halted);
-                                }
-                                EmuExit::Breakpoint(bp) => {
-                                    if !self.try_deliver_x86_bp(bp.offset) {
-                                        return Ok(SysExit::Breakpoint {
-                                            chip: self.id,
-                                            addr: bp,
-                                        });
-                                    }
-                                }
-                                other => {
-                                    return Ok(SysExit::EmuExit {
-                                        chip: self.id,
-                                        exit: other,
-                                    });
-                                }
+                            if let Some(sys_exit) = self.finish_mmio_step_exit(step_exit) {
+                                return Ok(sys_exit);
                             }
                         } else if addr.space == default_space
                             && self.is_firewall_carveout(addr.offset)
@@ -1045,6 +1067,16 @@ impl Chip {
                                 .handle_firewall_carveout_watchpoint(addr.offset, is_write)
                             {
                                 Ok(e) => e,
+                                Err(e)
+                                    if self.try_deliver_riscv_mmode_sys_exit(
+                                        &e,
+                                        is_write,
+                                        &mut remaining,
+                                        &mut irq_state_dirty,
+                                    ) =>
+                                {
+                                    break 'dispatch;
+                                }
                                 Err(sys_exit) => return Ok(sys_exit),
                             };
                             if let Some(session) = ttd.as_deref_mut() {
@@ -1095,6 +1127,7 @@ impl Chip {
                                     | PendingSysOp::X86Swapgs { .. }
                                     | PendingSysOp::X86CliIret { .. }
                                     | PendingSysOp::Wfi { .. }
+                                    | PendingSysOp::Yield { .. }
                                     | PendingSysOp::PrivViolation { .. }
                                     | PendingSysOp::A64Brk { .. }
                                     | PendingSysOp::RiscvEbreak
@@ -1121,42 +1154,16 @@ impl Chip {
                             component: name,
                         });
                     }
-                    EmuExit::MemFault {
-                        addr,
-                        kind: MemFaultKind::Unmapped,
-                    } => {
-                        if self.try_materialize_lazy_mmio_page(addr) {
-                            break 'dispatch;
-                        }
-                        if self.sync_guest_paging_regs()?
-                            || self.try_deliver_riscv_trap(addr, MemFaultKind::Unmapped)
-                            || self.try_deliver_a64_abort(addr, MemFaultKind::Unmapped)
-                            || self.try_deliver_arm_abort(addr, MemFaultKind::Unmapped)
-                            || self.try_deliver_x86_pf(addr, MemFaultKind::Unmapped)
-                        {
-                            irq_state_dirty = true;
-                            break 'dispatch;
-                        }
-                        if let Err(sys_exit) = self.handle_unmapped_mem_fault(addr, &mut auto_state)
-                        {
+                    EmuExit::MemFault { addr, kind } => {
+                        if let Some(sys_exit) = self.handle_mem_fault_exit(
+                            addr,
+                            kind,
+                            &mut auto_state,
+                            &mut irq_state_dirty,
+                        )? {
                             return Ok(sys_exit);
                         }
-                    }
-                    EmuExit::MemFault { addr, kind } => {
-                        if self.sync_guest_paging_regs()?
-                            || self.try_deliver_riscv_trap(addr, kind)
-                            || self.try_deliver_a64_abort(addr, kind)
-                            || self.try_deliver_arm_abort(addr, kind)
-                            || self.try_deliver_x86_pf(addr, kind)
-                        {
-                            irq_state_dirty = true;
-                            break 'dispatch;
-                        }
-                        return Ok(SysExit::BusFault {
-                            chip: self.id,
-                            addr: addr.offset,
-                            reason: format!("memory fault ({kind})"),
-                        });
+                        break 'dispatch;
                     }
                     EmuExit::DecodeError { addr, msg } if is_a64 => {
                         match self.try_handle_a64_decode_error(addr.offset) {

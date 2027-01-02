@@ -20,7 +20,7 @@ use crate::pcode_opt::{
 use super::{alloc_temp, is_const_space, resolve_rel_target, varnodes_overlap};
 
 /// Maximum contiguous byte span lowered into a single [`OptOp::StoreRamSpan`].
-pub(crate) const MAX_STORE_SPAN_BYTES: usize = 64;
+pub(crate) const MAX_STORE_SPAN_BYTES: usize = 128;
 
 fn const_vn(isa: &IsaInfo, value: u64, size: u32) -> Varnode {
     Varnode {

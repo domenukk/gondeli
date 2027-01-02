@@ -269,15 +269,15 @@
 .emu-scrubber {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
+  gap: 6px;
+  padding: 7px 12px;
   background: var(--panel);
   flex-wrap: wrap;
 }
 
 .emu-scrubber {
   padding-top: 2px;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
 }
 
 .emu-check {
@@ -295,12 +295,20 @@
 }
 
 .emu-num {
-  width: 104px;
+  width: 82px;
+}
+
+.emu-bp {
+  width: 78px;
+}
+
+.emu-demo-select {
+  max-width: 146px;
 }
 
 .emu-hex {
-  flex: 1 1 160px;
-  min-width: 130px;
+  flex: 1 1 120px;
+  min-width: 108px;
 }
 
 .emu-jit-stats {
@@ -347,19 +355,20 @@
 .emu-regs {
   flex: 1 1 auto;
   overflow: auto;
-  padding: 4px 14px 12px;
+  padding: 4px 12px 10px;
   font-size: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  align-content: start;
+  gap: 3px 8px;
 }
 
 .emu-reg-row {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
-  padding: 3px 6px;
+  gap: 8px;
+  padding: 3px 8px;
   border-radius: 4px;
-}
-
-.emu-reg-row:nth-child(even) {
   background: var(--panel);
 }
 

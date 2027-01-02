@@ -7,23 +7,23 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use cit::{
-    AllocError, BatchPcEntry, ChainError, RelocError, TrapSiteRecord, disable_hook_site,
-    enable_hook_site,
-};
+use cit::{BatchPcEntry, TrapSiteRecord};
 use gndli_core::{FastSet, new_fast_set};
 
 use crate::abi::{BlockKey, GUEST_PAGE_SIZE, JitStats};
 use crate::error::JitError;
-use crate::runtime::{ChainKey, CompiledBlock, InvalidatedBlocks, JitCodeCache};
+use crate::runtime::{ChainKey, CompiledBlock, InvalidatedBlocks, JitCodeCache, PendingEdge};
+use crate::tiering::ExecTier;
 
-/// Whether direct `Tier1 -> Tier2` tail chaining and promotion retargeting are ABI-compatible.
+/// Maximum number of buffered incoming direct-branch patches before flushing in a single
+/// `patch_branches_batched_with_qsbr` call (amortizes `CPUID`/core-sync barriers across cold boot).
+const DEFERRED_LINK_BATCH_MAX: usize = 64;
+
+/// Whether direct `Tier1 <-> Tier2` tail chaining and promotion retargeting are ABI-compatible.
 ///
-/// On `aarch64` Unix, Tier-1 exports standard AAPCS64 (`x0` arg / `w0` return) while Cranelift
-/// `0.138` Tier-2 uses `CallConv::Tail` (`x2` arg / `w2` return), so `T1 -> T1` and `T2 -> T2`
-/// chain directly while `T1 -> T2` returns cleanly to the dispatcher.
-pub(crate) const ALLOW_MIXED_TIER_CHAIN: bool =
-    !cfg!(all(target_arch = "aarch64", not(target_os = "windows")));
+/// Unified across BOTH `x86_64` AND `aarch64` (Linux and `aarch64-apple-darwin`) because Tier-1
+/// and Tier-2 both export Cranelift's `CallConv::Tail` pinned-GPR calling convention.
+pub(crate) const ALLOW_MIXED_TIER_CHAIN: bool = true;
 
 /// Returns the runtime host OS virtual-memory page size queried via `cit` (`sysconf(_SC_PAGESIZE)`
 /// on Unix/macOS and `GetSystemInfo` on Windows; e.g. `4 KiB` on x86-64, `16 KiB` on Apple Silicon).
@@ -230,12 +230,12 @@ pub(crate) fn validate_trap_sites(
 }
 
 impl JitCodeCache {
-    /// Returns `true` when the host W^X staging model (`DualVa`: Linux, Android, FreeBSD, Windows)
-    /// supports live atomic direct-branch and hook-site patching without revoking `PROT_EXEC`.
+    /// Returns `true` when the host W^X staging model (`DualVa` on Linux/Android/FreeBSD/Windows
+    /// or per-thread `MAP_JIT` `pthread_jit_write_protect_np` on Apple Silicon) supports live
+    /// atomic direct-branch and hook-site patching without ever mapping RWX pages at rest.
     ///
-    /// Returns `false` on single-VA targets (including Apple Silicon `MAP_JIT` and Intel macOS
-    /// `mprotect` W^X) where `cit` rejects live direct patching and the runtime falls back cleanly
-    /// to dispatcher/IBTC execution and invalidation-based breakpoints.
+    /// Returns `false` on Intel macOS (`mprotect` W^X) where live direct patching is unavailable
+    /// and the runtime falls back cleanly to dispatcher/IBTC execution and invalidation breakpoints.
     #[inline]
     #[must_use]
     pub const fn supports_live_patching() -> bool {
@@ -243,13 +243,13 @@ impl JitCodeCache {
             target_os = "linux",
             target_os = "android",
             target_os = "freebsd",
-            target_os = "windows"
+            target_os = "windows",
+            all(target_os = "macos", target_arch = "aarch64")
         ))
     }
 
     /// Returns `true` when `Tier1 -> Tier2` direct tail-chaining and promotion retargeting are
-    /// ABI-compatible on this target (`false` on `aarch64` Unix where Tier-1 uses AAPCS64 `x0`
-    /// while Cranelift Tier-2 uses `CallConv::Tail` `x2`).
+    /// ABI-compatible on this target (unified `CallConv::Tail` across both `x86_64` and `aarch64`).
     #[inline]
     #[must_use]
     pub const fn allows_mixed_tier_chaining() -> bool {
@@ -263,6 +263,26 @@ impl JitCodeCache {
     #[must_use]
     pub const fn has_host_pc_map(&self) -> bool {
         self.pc_map.is_some() || self.fallback_pc_map.is_some()
+    }
+
+    /// Returns whether `pc` is currently in the breakpoint set.
+    #[inline]
+    #[must_use]
+    pub fn has_breakpoint(&self, pc: u64) -> bool {
+        self.breakpoints.contains(&pc)
+    }
+
+    /// Looks up the current compiled block for `(pc, ctx, spec_digest)`.
+    #[inline]
+    #[must_use]
+    pub fn lookup(
+        &self,
+        pc: u64,
+        ctx: gndli_sleigh::ContextState,
+        spec_digest: &[u8; 32],
+    ) -> Option<&CompiledBlock> {
+        let key = BlockKey::new(pc, ctx, spec_digest);
+        self.blocks.get(&key)
     }
 
     /// Switches an empty cache into the portable fallback PC-map mode (matching Apple Silicon
@@ -338,6 +358,255 @@ impl JitCodeCache {
         }
     }
 
+    /// Ensures the shared unchained exit-stub flush trampoline for `abi` is allocated in the
+    /// code-cache arena and returns its raw executable address.
+    #[inline]
+    pub(crate) fn ensure_pinned_exit_tramp(
+        &mut self,
+        abi: crate::pinned_abi::PinnedGprAbi,
+    ) -> Result<usize, JitError> {
+        if let Some(slot) = self.pinned_exit_tramps.get(&abi) {
+            return Ok(slot.as_ptr().addr());
+        }
+        self.bind_current_thread();
+        let slot = crate::pinned_abi::build_pinned_exit_trampoline(self.arena(), abi)?;
+        let addr = slot.as_ptr().addr();
+        self.pinned_exit_tramps.insert(abi, slot);
+        Ok(addr)
+    }
+
+    /// Resolves whether a soon-to-be-published block `src_key` at `src_tier` may pre-link an
+    /// outgoing direct exit straight into its staging RW buffer (zero post-publish branch patch or
+    /// core-sync barrier). Returns `Some((dst_key, dst_ck, rx_addr))` with `rx_addr == usize::MAX`
+    /// for self-loops targeting `src_key` itself.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn prelink_target_rx(
+        &self,
+        src_key: BlockKey,
+        src_tier: ExecTier,
+        src_pinned_abi: crate::pinned_abi::PinnedAbiId,
+        target_pc: u64,
+        ctx_w0_xor: u32,
+    ) -> Option<(BlockKey, ChainKey, usize)> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let _unused = (src_key, src_tier, src_pinned_abi, target_pc, ctx_w0_xor);
+            None
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            if !self.enable_chaining || !Self::supports_live_patching() {
+                return None;
+            }
+            let dst_key = src_key.with_pc_and_ctx_w0_xor(target_pc, ctx_w0_xor);
+            let cross_ctx = ctx_w0_xor != 0;
+            if dst_key == src_key {
+                if self.breakpoints.contains(&dst_key.pc) {
+                    return None;
+                }
+                let next_ver = self
+                    .blocks
+                    .get(&src_key)
+                    .map_or(0, |b| b.chain_version.wrapping_add(1));
+                return Some((
+                    dst_key,
+                    ChainKey {
+                        block: dst_key,
+                        version: next_ver,
+                    },
+                    usize::MAX,
+                ));
+            }
+            let dst = self.blocks.get(&dst_key)?;
+            if dst.pinned_abi == src_pinned_abi
+                && (!self.breakpoints.contains(&dst_key.pc) || dst.hook_armed)
+                && (dst.tier == src_tier || (ALLOW_MIXED_TIER_CHAIN && dst.tier > src_tier))
+                && (!cross_ctx
+                    || (src_tier == dst.tier
+                        && matches!(src_tier, ExecTier::Tier1 | ExecTier::Tier2)))
+            {
+                Some((
+                    dst_key,
+                    ChainKey {
+                        block: dst_key,
+                        version: dst.chain_version,
+                    },
+                    dst.rx_addr(),
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Registers already-prelinked outgoing exits of `src_key` in `ReverseChainList` (zero live
+    /// patching) and queues any unlinked exits into `pending_incoming` (or links them on macOS).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn finalize_prelinked_outgoing(
+        &mut self,
+        src_key: BlockKey,
+        prelink_targets: &[Option<(BlockKey, ChainKey)>],
+        stats: &mut JitStats,
+    ) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let _unused = prelink_targets;
+            self.link_outgoing(src_key, stats);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            if !self.enable_chaining || !Self::supports_live_patching() {
+                return;
+            }
+            let Some(src) = self.blocks.get(&src_key) else {
+                return;
+            };
+            let src_slot = &src.slot;
+            let src_rx = src.rx_addr();
+            for (exit_idx, exit) in src.chain_exits.iter().enumerate() {
+                if let Some(dst_key) = exit.linked_target {
+                    if let Some((meta_key, dst_ck)) =
+                        prelink_targets.get(exit_idx).copied().flatten()
+                        && meta_key == dst_key
+                    {
+                        if dst_key.ctx_lo != src_key.ctx_lo {
+                            self.cross_ctx_targets.insert(dst_key);
+                        }
+                        self.chains.register_direct_edge(
+                            dst_ck,
+                            cit::DirectChainEdge {
+                                source_slot: src_slot.clone(),
+                                patch_offset: exit.patch_offset,
+                                kind: exit.kind,
+                                fallback_rx_addr: src_rx.wrapping_add(exit.fallback_offset),
+                            },
+                        );
+                        stats.chain_links = stats.chain_links.saturating_add(1);
+                    }
+                } else {
+                    let delta = self
+                        .exit_ctx_xor
+                        .get(&(src_key, exit_idx))
+                        .copied()
+                        .unwrap_or(0);
+                    let dst_key = src_key.with_pc_and_ctx_w0_xor(exit.target_pc, delta);
+                    let list = self.pending_incoming.entry(dst_key).or_default();
+                    if !list.contains(&(src_key, exit_idx)) {
+                        list.push((src_key, exit_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when batched incoming direct-branch patches are awaiting publication.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_deferred_links(&self) -> bool {
+        !self.deferred_incoming.is_empty()
+    }
+
+    /// Buffers ready incoming exits targeting `dst_key` and flushes in one batched patch once
+    /// `DEFERRED_LINK_BATCH_MAX` edges accumulate.
+    pub(crate) fn queue_incoming_deferred(&mut self, dst_key: BlockKey, stats: &mut JitStats) {
+        if !self.enable_chaining || !Self::supports_live_patching() {
+            return;
+        }
+        let Some(waiters) = self.pending_incoming.remove(&dst_key) else {
+            return;
+        };
+        let Some(dst) = self.blocks.get(&dst_key) else {
+            return;
+        };
+        if self.breakpoints.contains(&dst_key.pc) && !dst.hook_armed {
+            return;
+        }
+        let dst_tier = dst.tier;
+        let dst_ck = ChainKey {
+            block: dst_key,
+            version: dst.chain_version,
+        };
+        let dst_rx = dst.rx_addr();
+        let mut still_pending: Vec<(BlockKey, usize)> = Vec::new();
+        for (src_key, exit_idx) in waiters {
+            let Some(src) = self.blocks.get(&src_key) else {
+                continue;
+            };
+            let Some(exit) = src.chain_exits.get(exit_idx) else {
+                continue;
+            };
+            let expected_dst = self.resolve_exit_key(src_key, exit_idx, exit.target_pc);
+            let cross_ctx = expected_dst.ctx_lo != src_key.ctx_lo;
+            if exit.linked_target.is_some()
+                || src.pinned_abi != dst.pinned_abi
+                || expected_dst != dst_key
+                || (!cross_ctx && !src_key.same_execution_domain(dst_key))
+            {
+                continue;
+            }
+            if dst_tier < src.tier {
+                still_pending.push((src_key, exit_idx));
+                continue;
+            }
+            if !ALLOW_MIXED_TIER_CHAIN && dst_tier != src.tier {
+                continue;
+            }
+            if cross_ctx
+                && (src.tier != dst_tier || !matches!(src.tier, ExecTier::Tier1 | ExecTier::Tier2))
+            {
+                continue;
+            }
+            self.deferred_incoming.push(PendingEdge {
+                src_key,
+                src_slot: src.slot.clone(),
+                exit_idx,
+                kind: exit.kind,
+                patch_offset: exit.patch_offset,
+                fallback_rx_addr: src.rx_addr().wrapping_add(exit.fallback_offset),
+                dst_ck,
+                dst_rx,
+            });
+        }
+        if !still_pending.is_empty() {
+            self.pending_incoming
+                .entry(dst_key)
+                .or_default()
+                .extend(still_pending);
+        }
+        if self.deferred_incoming.len() >= DEFERRED_LINK_BATCH_MAX {
+            self.flush_deferred_links(stats);
+        }
+    }
+
+    /// Publishes all currently buffered incoming direct-branch patches in a single batched call.
+    pub(crate) fn flush_deferred_links(&mut self, stats: &mut JitStats) {
+        if self.deferred_incoming.is_empty() {
+            return;
+        }
+        self.bind_current_thread();
+        let raw = core::mem::take(&mut self.deferred_incoming);
+        let mut live = Vec::with_capacity(raw.len());
+        for edge in raw {
+            let valid = self.blocks.get(&edge.src_key).is_some_and(|src| {
+                src.rx_addr() == edge.src_slot.as_ptr().addr()
+                    && src
+                        .chain_exits
+                        .get(edge.exit_idx)
+                        .is_some_and(|e| e.linked_target.is_none())
+            }) && self.blocks.get(&edge.dst_ck.block).is_some_and(|dst| {
+                dst.rx_addr() == edge.dst_rx
+                    && dst.chain_version == edge.dst_ck.version
+                    && (!self.breakpoints.contains(&edge.dst_ck.block.pc) || dst.hook_armed)
+            });
+            if valid {
+                live.push(edge);
+            }
+        }
+        if !live.is_empty() {
+            self.apply_edges(live, stats);
+        }
+    }
+
     /// Arms a breakpoint hook site on every compiled block starting at `pc`, and invalidates any
     /// compiled block that covers `pc` strictly in its interior (`block.pc < pc < block.end`).
     ///
@@ -345,6 +614,7 @@ impl JitCodeCache {
     /// Returns [`JitError::Chain`] if live hook-site patching or unchaining fails.
     pub fn enable_breakpoint(&mut self, pc: u64, stats: &mut JitStats) -> Result<usize, JitError> {
         self.bind_current_thread();
+        self.flush_deferred_links(stats);
         self.breakpoints.insert(pc);
         let page = pc / GUEST_PAGE_SIZE;
         let Some(keys) = self.page_index.get(&page).cloned() else {
@@ -357,29 +627,26 @@ impl JitCodeCache {
                 continue;
             };
             if block.key.pc == pc {
-                if let (Some(site), Some(tramp)) = (block.hook_site, &self.bp_trampoline) {
-                    match enable_hook_site(
-                        &block.slot,
-                        site,
-                        tramp.as_ptr().addr(),
-                        Some(&self.qsbr),
-                    ) {
-                        Ok(_out) => {
+                let arm_target = match (block.hook_site, &self.bp_trampoline) {
+                    (Some(site), Some(tramp)) => {
+                        Some((block.slot.clone(), site, tramp.as_ptr().addr()))
+                    }
+                    _ => None,
+                };
+                if let Some((slot, site, tramp_rx)) = arm_target {
+                    match crate::runtime_macos::patch_enable_hook(self, &slot, site, tramp_rx)? {
+                        crate::runtime_macos::HookArmOutcome::Armed => {
                             if let Some(block_mut) = self.blocks.get_mut(&key) {
                                 block_mut.hook_armed = true;
                             }
                             armed += 1;
                         }
-                        Err(
-                            ChainError::Alloc(AllocError::Unsupported(_))
-                            | ChainError::Reloc(RelocError::RangeOverflow { .. }),
-                        ) => {
-                            // Live hook-site patching is unavailable (e.g. single-VA `MAP_JIT` or
-                            // out-of-range trampoline): invalidate and unchain like Tier-2 so the
+                        crate::runtime_macos::HookArmOutcome::FallbackToInvalidate => {
+                            // Live hook-site patching is unavailable (e.g. out-of-range standalone
+                            // MAP_JIT trampoline): invalidate and unchain like Tier-2 so the
                             // dispatcher's `emu.has_breakpoint(pc)` check fires reliably.
                             interior.push(key);
                         }
-                        Err(err) => return Err(JitError::Chain(err.to_string())),
                     }
                 } else {
                     // Block lacks an inline hook site (e.g. Tier-2) or live hook patching is
@@ -420,8 +687,7 @@ impl JitCodeCache {
                 }
             });
             if let Some((slot, site)) = disarm_target {
-                let _out = disable_hook_site(&slot, site, Some(&self.qsbr))
-                    .map_err(|err| JitError::Chain(err.to_string()))?;
+                crate::runtime_macos::patch_disable_hook(self, &slot, site)?;
                 if let Some(block_mut) = self.blocks.get_mut(&key) {
                     block_mut.hook_armed = false;
                 }
@@ -599,6 +865,27 @@ impl JitCodeCache {
             return Ok(0);
         }
         self.bind_current_thread();
+        if !self.deferred_incoming.is_empty() {
+            let inv_set: FastSet<BlockKey> = keys.iter().copied().collect();
+            let old_def = core::mem::take(&mut self.deferred_incoming);
+            let mut keep = Vec::with_capacity(old_def.len());
+            for edge in old_def {
+                let src_dead = inv_set.contains(&edge.src_key);
+                let dst_dead = inv_set.contains(&edge.dst_ck.block);
+                if src_dead {
+                    continue;
+                }
+                if dst_dead {
+                    let list = self.pending_incoming.entry(edge.dst_ck.block).or_default();
+                    if !list.contains(&(edge.src_key, edge.exit_idx)) {
+                        list.push((edge.src_key, edge.exit_idx));
+                    }
+                    continue;
+                }
+                keep.push(edge);
+            }
+            self.deferred_incoming = keep;
+        }
         // Step 2: bump invalidation epoch (both public `epoch` and L1/IBTC `inv_epoch`).
         self.bump_epoch();
         self.bump_inv_epoch();
@@ -617,9 +904,7 @@ impl JitCodeCache {
         }
 
         // Step 3: unchain all incoming direct & indirect edges before retiring any slot.
-        let unchain_res = self
-            .chains
-            .unchain_targets_returning_sources_with_qsbr(&chain_keys, Some(&self.qsbr));
+        let unchain_res = crate::runtime_macos::unchain_targets_sources(self, &chain_keys);
 
         let mut removed_blocks: Vec<CompiledBlock> = Vec::with_capacity(keys.len());
         let mut removed_rx: Vec<usize> = Vec::with_capacity(keys.len());
@@ -641,17 +926,15 @@ impl JitCodeCache {
         stats.active_slots = self.blocks.len();
 
         // Remove outgoing edges emitted by the invalidated blocks.
-        let _removed_out = self
-            .chains
-            .remove_outgoing_edges(&removed_rx, &self.chain_table, &[]);
+        crate::runtime_macos::remove_outgoing_sources(self, &removed_rx);
 
         match unchain_res {
-            Ok((_report, sources)) => {
+            Ok(sources) => {
                 // Clear `linked_target` strictly on exits targeting an invalidated key so still-live
                 // edges to other blocks never get double-registered in `ReverseChainList`.
                 let invalidated_set: FastSet<BlockKey> = keys.iter().copied().collect();
                 let mut re_pending: Vec<(BlockKey, BlockKey, usize)> = Vec::new();
-                for src_rx in sources.direct_source_addrs {
+                for src_rx in sources {
                     if let Some(pred_key) = self.rx_to_key.get(&src_rx).copied()
                         && let Some(pred) = self.blocks.get_mut(&pred_key)
                     {
@@ -681,16 +964,16 @@ impl JitCodeCache {
                 Ok(count)
             }
             Err(err) => {
-                // Unchain failed: quarantine slots via `unchain_and_retire` / `revoke_handle_only`
+                // Unchain failed: quarantine slots via `runtime_macos::quarantine_unchain_failed_slot`
                 // so unpatched incoming direct branches can never UAF into scrubbed memory.
                 for block in removed_blocks {
                     let ck = ChainKey {
                         block: block.key,
                         version: block.chain_version,
                     };
-                    let _quar = self.chains.unchain_and_retire(&ck, block.slot, &self.qsbr);
+                    crate::runtime_macos::quarantine_unchain_failed_slot(self, ck, block.slot);
                 }
-                Err(JitError::Chain(err.to_string()))
+                Err(err)
             }
         }
     }

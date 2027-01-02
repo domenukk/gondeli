@@ -30,19 +30,19 @@ use crate::abi::{
 use crate::error::JitError;
 use crate::superblock::SuperBlock;
 use crate::tier2_emit::{
-    CHAIN_STUB_NS, ChainStubs, HelperSigs, InternalNodeTarget, LowerEnv, PinPlan, PinnedBucket,
-    RegCache, RegionFlags, compute_pin_plan_superblock_ext, emit_const_exit, emit_direct_transfer,
+    CHAIN_STUB_NS, ChainStubs, InternalNodeTarget, LowerEnv, PinPlan, PinnedBucket, RegCache,
+    RegionFlags, compute_pin_plan_superblock_ext, emit_const_exit, emit_direct_transfer,
     emit_mem_load_u, register_region,
 };
 use crate::tier2_fp_ext::HostFpCaps;
 use crate::tier2_lazy::LazyFlags;
 use crate::tier2_lower::lower_inst;
 use crate::tier2_mem::{AddrBases, MruTlb};
-use crate::tier2_pred::try_lower_pred_run;
+use crate::tier2_pred::{try_lower_adj_mem_pair, try_lower_pred_run};
 use crate::tier2_shadow::{ShadowEnv, ShadowInit};
 use crate::tier2_simd_fp::{VecPinPlan, compute_vec_pin_plan};
 pub(crate) use crate::tier2_stubs::finalize_tier2_relocs;
-use crate::tier2_stubs::{EXIT_STUB_BYTES, HAS_TAIL_CHAIN, InternalReloc};
+use crate::tier2_stubs::{EXIT_STUB_BYTES, HAS_TAIL_CHAIN, InternalReloc, import_helper_sigs};
 
 /// Compiled Tier-2 machine-code artifact ready to publish into `cit::JitPageArena`.
 #[derive(Debug)]
@@ -58,6 +58,7 @@ pub(crate) struct Tier2Artifact {
     pub(crate) primary_byte_len: u64,
     pub(crate) covered_ranges: Vec<(u64, u64)>,
     pub(crate) trap_sites: Vec<TrapSiteRecord>,
+    pub(crate) uses_pinned_abi: bool,
 }
 
 impl Tier2Artifact {
@@ -105,6 +106,8 @@ pub(crate) struct CraneliftCompiler {
     clif_ctx: Context,
     fb_ctx: FunctionBuilderContext,
     next_func_id: u32,
+    /// Emit cold inline hugepage TLB fallback probes (only under guest paging).
+    enable_huge_tlb: bool,
 }
 
 impl core::fmt::Debug for CraneliftCompiler {
@@ -140,6 +143,7 @@ impl CraneliftCompiler {
             clif_ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
             next_func_id: 0,
+            enable_huge_tlb: false,
         })
     }
 
@@ -200,11 +204,20 @@ impl CraneliftCompiler {
             if std::is_x86_feature_detected!("lzcnt") {
                 let _ok = b.set("has_lzcnt", "true");
             }
+            if std::is_x86_feature_detected!("ssse3") {
+                let _ok = b.set("has_ssse3", "true");
+            }
             if std::is_x86_feature_detected!("sse4.1") {
                 let _ok = b.set("has_sse41", "true");
             }
             if std::is_x86_feature_detected!("sse4.2") {
                 let _ok = b.set("has_sse42", "true");
+            }
+            if std::is_x86_feature_detected!("avx") {
+                let _ok = b.set("has_avx", "true");
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                let _ok = b.set("has_avx2", "true");
             }
             if std::is_x86_feature_detected!("bmi1") {
                 let _ok = b.set("has_bmi1", "true");
@@ -221,6 +234,13 @@ impl CraneliftCompiler {
                 pc: 0,
                 detail: format!("cranelift ISA finish failed: {err}"),
             })
+    }
+
+    /// Enables or disables cold inline hugepage TLB fallback probes for subsequent compiles
+    /// (`true` only under guest paging, where `2 MiB` / `1 MiB` mappings can exist).
+    #[inline]
+    pub(crate) fn set_enable_huge_tlb(&mut self, enable: bool) {
+        self.enable_huge_tlb = enable;
     }
 
     /// Queries native host FP/SIMD instruction capabilities for the active Cranelift ISA.
@@ -242,28 +262,42 @@ impl CraneliftCompiler {
         shadow_mode: u8,
         entry_reg_shadow: Option<&[u8]>,
         build_pc_map: bool,
+        pinned_abi: crate::pinned_abi::PinnedGprAbi,
+        ras_hints: gndli_core::FastMap<u64, crate::tier2_ras::RasSiteHint>,
     ) -> Result<Tier2Artifact, JitError> {
         let entry_pc = sb.entry_pc;
+        let enable_huge_tlb = self.enable_huge_tlb;
         let func_id = self.next_func_id;
         self.next_func_id = self.next_func_id.wrapping_add(1);
         let has_loop = sb.nodes.iter().any(|n| n.loop_weight > 1);
         let shadow_inline =
             (SHADOW_MODE_BITEXACT_INLINE..=SHADOW_MODE_BITEXACT_SPECIALIZED).contains(&shadow_mode);
-        let pin_plan = compute_pin_plan_superblock_ext(sb, !shadow_inline);
+        let expected_pin_shift: u8 = if sb.addr_mask <= 0xFFFF_FFFF { 2 } else { 3 };
+        let effective_abi = if HAS_TAIL_CHAIN
+            && shadow_mode == 0
+            && pinned_abi.is_active()
+            && pinned_abi.pin_shift == expected_pin_shift
+        {
+            pinned_abi
+        } else {
+            crate::pinned_abi::PinnedGprAbi::NONE
+        };
+        let pin_plan = compute_pin_plan_superblock_ext(sb, !shadow_inline, effective_abi);
+        let total_pinned = pin_plan.buckets.len() + pin_plan.abi_hot_count;
         let pin_plan_hint = has_loop
             && sb.has_load_ram
             && sb.has_store_ram
             && cfg!(not(target_arch = "aarch64"))
-            && pin_plan.buckets.len() >= 6;
+            && total_pinned >= 5;
         let isa = if !has_loop && !shadow_inline {
-            if sb.total_opt_ops >= 256 {
+            if sb.total_opt_ops >= 256 || (sb.addr_mask <= 0xFFFF_FFFF && !sb.has_float) {
                 Arc::clone(&self.isa_huge)
             } else if sb.has_float && sb.total_opt_ops < 192 {
                 Arc::clone(&self.isa_acyclic)
             } else {
                 Arc::clone(&self.isa_acyc_none)
             }
-        } else if !shadow_inline && sb.total_opt_ops >= 140 {
+        } else if !shadow_inline && sb.total_opt_ops >= 120 {
             Arc::clone(&self.isa_acyclic)
         } else if pin_plan_hint {
             Arc::clone(&self.isa_no_licm)
@@ -288,6 +322,11 @@ impl CraneliftCompiler {
             };
             let mut sig = Signature::new(entry_cc);
             sig.params.push(AbiParam::new(ptr_ty));
+            if effective_abi.is_active() {
+                for _ in 0..crate::pinned_abi::PINNED_GPR_COUNT {
+                    sig.params.push(AbiParam::new(types::I64));
+                }
+            }
             sig.returns.push(AbiParam::new(types::I32));
             clif_ctx.func.name = UserFuncName::user(0, func_id);
             clif_ctx.func.signature = sig;
@@ -307,9 +346,12 @@ impl CraneliftCompiler {
                         helper_cc,
                         build_pc_map,
                         fp_caps,
+                        pinned_abi: effective_abi,
+                        enable_huge_tlb,
                     },
                     shadow_mode,
                     entry_reg_shadow,
+                    ras_hints,
                 );
                 builder.seal_all_blocks();
                 builder.finalize(isa.frontend_config());
@@ -414,6 +456,7 @@ impl CraneliftCompiler {
                 primary_byte_len: sb.primary_byte_len,
                 covered_ranges: sb.covered_ranges.clone(),
                 trap_sites,
+                uses_pinned_abi: effective_abi.is_active(),
             })
         })
     }
@@ -487,21 +530,24 @@ fn build_trap_sites(
     sites
 }
 
-struct BuildSbAbi {
-    ptr_ty: types::Type,
-    entry_cc: CallConv,
-    helper_cc: CallConv,
-    build_pc_map: bool,
-    fp_caps: HostFpCaps,
+pub(crate) struct BuildSbAbi {
+    pub(crate) ptr_ty: types::Type,
+    pub(crate) entry_cc: CallConv,
+    pub(crate) helper_cc: CallConv,
+    pub(crate) build_pc_map: bool,
+    pub(crate) fp_caps: HostFpCaps,
+    pub(crate) pinned_abi: crate::pinned_abi::PinnedGprAbi,
+    pub(crate) enable_huge_tlb: bool,
 }
 
-fn build_superblock_function(
+pub(crate) fn build_superblock_function(
     b: &mut FunctionBuilder<'_>,
     sb: &SuperBlock,
     pin_plan: PinPlan,
     abi: BuildSbAbi,
     shadow_mode: u8,
     entry_reg_shadow: Option<&[u8]>,
+    ras_hints: gndli_core::FastMap<u64, crate::tier2_ras::RasSiteHint>,
 ) -> (
     usize,
     Vec<crate::tier2_stubs::Tier2StubTarget>,
@@ -513,11 +559,13 @@ fn build_superblock_function(
         helper_cc,
         build_pc_map,
         fp_caps,
+        pinned_abi,
+        enable_huge_tlb,
     } = abi;
     let shadow_inline =
         (SHADOW_MODE_BITEXACT_INLINE..=SHADOW_MODE_BITEXACT_SPECIALIZED).contains(&shadow_mode);
     let shadow_guard = shadow_mode != 0 && !shadow_inline;
-    let vec_pin_plan = if shadow_inline {
+    let vec_pin_plan = if shadow_inline || !fp_caps.has_simd128 {
         VecPinPlan::default()
     } else {
         compute_vec_pin_plan(sb, &pin_plan)
@@ -532,6 +580,7 @@ fn build_superblock_function(
         unique: register_region(b, 3, "unique"),
         tlb: register_region(b, 4, "tlb").with_aligned(true),
         mem: register_region(b, 5, "guest_mem"),
+        rvv: register_region(b, 8, "rvv_bank"),
     };
 
     let use_preserve_all = cfg!(all(target_arch = "x86_64", unix));
@@ -540,7 +589,7 @@ fn build_superblock_function(
     } else {
         helper_cc
     };
-    let sigs = import_helper_sigs(b, ptr_ty, mem_helper_cc);
+    let sigs = import_helper_sigs(b, ptr_ty, mem_helper_cc, helper_cc);
     // Uniform inline-shadow variants (`0x82`/`0x83`) exit to `JitEngine` on block leave so entry
     // uniformity is re-verified; `0x84` emits its own prologue guard so tail-chaining is sound.
     let allow_tail_chain = entry_cc == CallConv::Tail
@@ -549,6 +598,11 @@ fn build_superblock_function(
     let chain_stubs = if allow_tail_chain {
         let mut tail_sig = Signature::new(CallConv::Tail);
         tail_sig.params.push(AbiParam::new(ptr_ty));
+        if pinned_abi.is_active() {
+            for _ in 0..crate::pinned_abi::PINNED_GPR_COUNT {
+                tail_sig.params.push(AbiParam::new(types::I64));
+            }
+        }
         tail_sig.returns.push(AbiParam::new(types::I32));
         Some(ChainStubs {
             tail_sig: b.import_signature(tail_sig),
@@ -592,16 +646,22 @@ fn build_superblock_function(
         b.ins().return_(&[code]);
         b.switch_to_block(clean_blk);
     }
+    let ptr_load_flags = if sb.has_callother_inline {
+        flags.vm
+    } else {
+        flags.vm_ro
+    };
     let regs_ptr = b
         .ins()
-        .load(ptr_ty, flags.vm_ro, ctx_ptr, ctx_off::REGS_PTR as i32);
+        .load(ptr_ty, ptr_load_flags, ctx_ptr, ctx_off::REGS_PTR as i32);
     let has_loop = sb.nodes.iter().any(|n| n.loop_weight > 1);
-    let unique_ptr = ((sb.needs_unique_ptr
-        && (!has_loop || shadow_inline || superblock_loop_needs_unique(sb)))
-        || (shadow_inline && sb.needs_unique_ptr_for_shadow))
+    let unique_ptr = (!sb.has_callother_inline
+        && ((sb.needs_unique_ptr
+            && (!has_loop || shadow_inline || superblock_loop_needs_unique(sb)))
+            || (shadow_inline && sb.needs_unique_ptr_for_shadow)))
         .then(|| {
             b.ins()
-                .load(ptr_ty, flags.vm_ro, ctx_ptr, ctx_off::UNIQUE_PTR as i32)
+                .load(ptr_ty, ptr_load_flags, ctx_ptr, ctx_off::UNIQUE_PTR as i32)
         });
     let init_budget = b
         .ins()
@@ -639,8 +699,8 @@ fn build_superblock_function(
 
     let budget_var = b.declare_var(types::I64);
     b.def_var(budget_var, init_budget);
-    let use_ro_mru =
-        !shadow_inline && (cfg!(target_arch = "aarch64") || pin_plan.buckets.len() <= 4);
+    let total_pinned = pin_plan.buckets.len() + pin_plan.abi_hot_count;
+    let use_ro_mru = !shadow_inline && (cfg!(target_arch = "aarch64") || total_pinned <= 4);
     let mru_tlb = MruTlb::new_with_mode(
         b,
         ptr_ty,
@@ -713,6 +773,34 @@ fn build_superblock_function(
     let pin_stride = u32::from(pin_bytes);
     let mut pinned = new_fast_map();
     let mut pinned_written = Vec::new();
+    let mut abi_vars = [None; crate::pinned_abi::PINNED_GPR_COUNT];
+    if pinned_abi.is_active() {
+        min_regs_bytes = min_regs_bytes.max(pinned_abi.min_regs_bytes);
+        for (idx, slot) in abi_vars.iter_mut().enumerate() {
+            let arg_val = b.block_params(entry)[1 + idx];
+            if (pin_plan.straddling_abi_mask & (1u8 << idx)) != 0 {
+                crate::tier2_emit::emit_mem_store(
+                    b,
+                    flags.regs,
+                    regs_ptr,
+                    pinned_abi.offsets[idx] as i32,
+                    arg_val,
+                    pinned_abi.reg_width,
+                );
+            } else {
+                let var = b.declare_var(types::I64);
+                b.def_var(var, arg_val);
+                *slot = Some(var);
+                pinned.insert(
+                    pinned_abi.bucket(idx),
+                    PinnedBucket {
+                        var,
+                        write_through: false,
+                    },
+                );
+            }
+        }
+    }
     for (q, written) in pin_plan.buckets {
         let val = emit_mem_load_u(b, flags.regs, regs_ptr, (q * pin_stride) as i32, pin_bytes);
         let var = b.declare_var(types::I64);
@@ -787,10 +875,20 @@ fn build_superblock_function(
     } else {
         None
     };
+    let abi_tail_blk = if pinned_abi.is_active() && shadow.is_none() && chain_stubs.is_some() {
+        let tb = b.create_block();
+        b.set_cold_block(tb);
+        b.append_block_param(tb, types::I64);
+        b.append_block_param(tb, types::I32);
+        b.append_block_param(tb, types::I32);
+        Some(tb)
+    } else {
+        None
+    };
 
     let mut env = LowerEnv {
         ctx_ptr,
-        cached_regs_ptr: (!has_loop).then_some(regs_ptr),
+        cached_regs_ptr: (!has_loop && !sb.has_callother_inline).then_some(regs_ptr),
         unique_ptr,
         ptr_ty,
         flags,
@@ -800,6 +898,9 @@ fn build_superblock_function(
         pinned,
         pin_shift,
         pinned_written,
+        pinned_abi,
+        abi_vars,
+        ras_hints,
         vec_pinned,
         vec_pinned_written,
         vec_uniques: new_fast_map(),
@@ -826,7 +927,10 @@ fn build_superblock_function(
         addr_mask: sb.addr_mask,
         entry_ctx_w0: sb.entry_ctx.words[0],
         strict_fp: sb.strict_fp,
+        enable_huge_tlb,
+        cold_mode: false,
         shared_tail_blk,
+        abi_tail_blk,
         shadow,
     };
 
@@ -913,6 +1017,24 @@ fn build_superblock_function(
                 ii += consumed;
                 continue;
             }
+            let dead_after = if ii < split_at && post_load_blocks[node_idx].is_some() {
+                Some(&node.dead_after_load_prefix)
+            } else {
+                None
+            };
+            let fused_mem = try_lower_adj_mem_pair(
+                b,
+                &mut env,
+                &node.opt.insts,
+                ii,
+                stop,
+                dead_after,
+                build_pc_map.then_some(&mut inst_meta),
+            );
+            if fused_mem >= 2 {
+                ii += fused_mem;
+                continue;
+            }
             let inst = &node.opt.insts[ii];
             if build_pc_map {
                 inst_meta.push((inst.pc, inst.insn_index));
@@ -960,128 +1082,4 @@ fn superblock_loop_needs_unique(sb: &SuperBlock) -> bool {
                         && crate::pcode_passes::single_guard_skip_idx(ops).is_none())
             })
         })
-}
-
-fn import_helper_sigs(
-    b: &mut FunctionBuilder<'_>,
-    ptr_ty: types::Type,
-    helper_cc: CallConv,
-) -> HelperSigs {
-    let void_ret = helper_cc == CallConv::PreserveAll;
-    let mut s_ml = Signature::new(helper_cc);
-    s_ml.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I32),
-    ]);
-    if !void_ret {
-        s_ml.returns.push(AbiParam::new(types::I64));
-    }
-
-    let mut s_ms = Signature::new(helper_cc);
-    s_ms.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I32),
-    ]);
-    if !void_ret {
-        s_ms.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_sl = Signature::new(helper_cc);
-    s_sl.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I32),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I32),
-    ]);
-    if !void_ret {
-        s_sl.returns.push(AbiParam::new(types::I64));
-    }
-
-    let mut s_ss = Signature::new(helper_cc);
-    s_ss.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I32),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I32),
-    ]);
-    if !void_ret {
-        s_ss.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_sp = Signature::new(helper_cc);
-    s_sp.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-    ]);
-    if !void_ret {
-        s_sp.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_zc = Signature::new(helper_cc);
-    s_zc.params
-        .extend([AbiParam::new(ptr_ty), AbiParam::new(types::I64)]);
-    if !void_ret {
-        s_zc.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_lp = Signature::new(helper_cc);
-    s_lp.params
-        .extend([AbiParam::new(ptr_ty), AbiParam::new(types::I64)]);
-    if !void_ret {
-        s_lp.returns.push(AbiParam::new(types::I64));
-    }
-
-    let mut s_sq = Signature::new(helper_cc);
-    s_sq.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-    ]);
-    if !void_ret {
-        s_sq.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_sspan = Signature::new(helper_cc);
-    s_sspan.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I32),
-        AbiParam::new(types::I32),
-    ]);
-    if !void_ret {
-        s_sspan.returns.push(AbiParam::new(types::I32));
-    }
-
-    let mut s_ud128 = Signature::new(helper_cc);
-    s_ud128.params.extend([
-        AbiParam::new(ptr_ty),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-        AbiParam::new(types::I64),
-    ]);
-    if !void_ret {
-        s_ud128.returns.push(AbiParam::new(types::I64));
-    }
-
-    HelperSigs {
-        mem_load: b.import_signature(s_ml),
-        mem_store: b.import_signature(s_ms),
-        space_load: b.import_signature(s_sl),
-        space_store: b.import_signature(s_ss),
-        store_pair: b.import_signature(s_sp),
-        zero_cache_line: b.import_signature(s_zc),
-        load_pair: b.import_signature(s_lp),
-        store_quad: b.import_signature(s_sq),
-        store_span: b.import_signature(s_sspan),
-        udiv128: b.import_signature(s_ud128),
-    }
 }

@@ -25,8 +25,8 @@ impl SoftMmu {
                 continue;
             }
             let base = l1 << L1_SHIFT;
-            for (l2, slot) in chunk.pages.iter().enumerate() {
-                if slot.is_some() {
+            for l2 in 0..L1_ENTRIES {
+                if chunk.is_mapped(l2) {
                     pfns.push(base | (l2 as u64));
                 }
             }
@@ -62,29 +62,33 @@ impl SoftMmu {
                 continue;
             }
             let base = l1 << L1_SHIFT;
-            for (l2, slot) in chunk.pages.iter().enumerate() {
-                let Some(page) = slot.as_ref() else {
-                    continue;
-                };
-                let and = chunk.uniform_and[l2];
-                let or = chunk.uniform_or[l2];
-                if and == or {
-                    let canon = match &cached {
-                        Some(entry) if entry.bits == and => entry.page,
-                        _ => {
-                            let found = self.zero_pages.get(&and);
-                            cached = Some(CachedZero {
-                                bits: and,
-                                page: found,
-                            });
-                            found
+            for l2 in 0..L1_ENTRIES {
+                if let Some(page) = chunk.pages[l2].as_ref() {
+                    let and = chunk.uniform_and[l2];
+                    let or = chunk.uniform_or[l2];
+                    if and == or {
+                        let canon = match &cached {
+                            Some(entry) if entry.bits == and => entry.page,
+                            _ => {
+                                let found = self.zero_pages.get(&and);
+                                cached = Some(CachedZero {
+                                    bits: and,
+                                    page: found,
+                                });
+                                found
+                            }
+                        };
+                        if canon.is_some_and(|z| Arc::ptr_eq(page, z)) {
+                            continue;
                         }
-                    };
-                    if canon.is_some_and(|z| Arc::ptr_eq(page, z)) {
-                        continue;
                     }
+                    pfns.push(base | (l2 as u64));
+                } else if chunk.uniform_or[l2] != 0
+                    && let super::HugeHalf::Alloc(ref hb) = chunk.halves[l2 >> 9]
+                    && hb.is_written(l2 & (super::HUGE_SUBPAGES - 1))
+                {
+                    pfns.push(base | (l2 as u64));
                 }
-                pfns.push(base | (l2 as u64));
             }
         }
         pfns.sort_unstable();
@@ -118,10 +122,10 @@ impl SoftMmu {
                 let pfn = cursor >> PAGE_SHIFT;
                 let off = (cursor & PAGE_MASK) as usize;
                 let count = ((end - cursor) as usize).min(PAGE_SIZE - off);
-                if let Some((page, and, or)) = sm.get_page_slot(pfn)
-                    && (or & map_bit) != 0
-                    && ((and & map_bit) != 0
-                        || page.perm[off..off + count]
+                if let Some(view) = sm.get_page_view(pfn)
+                    && (view.or & map_bit) != 0
+                    && ((view.and & map_bit) != 0
+                        || view.perm[off..off + count]
                             .iter()
                             .any(|&p| (p & map_bit) != 0))
                 {
@@ -138,20 +142,20 @@ impl SoftMmu {
                 continue;
             }
             let base = l1 << L1_SHIFT;
-            for (l2, slot) in chunk.pages.iter().enumerate() {
+            for l2 in 0..L1_ENTRIES {
                 let pfn = base | (l2 as u64);
                 if pfn < first_pfn || pfn > last_pfn {
                     continue;
                 }
-                if let Some(page) = slot
-                    && (chunk.uniform_or[l2] & map_bit) != 0
+                if let Some(view) = chunk.page_view(l2)
+                    && (view.or & map_bit) != 0
                 {
                     let p_start = pfn << PAGE_SHIFT;
                     let off = start.saturating_sub(p_start) as usize;
                     let p_end = p_start.saturating_add(PAGE_SIZE as u64);
                     let hi = end.min(p_end).saturating_sub(p_start) as usize;
-                    if (chunk.uniform_and[l2] & map_bit) != 0
-                        || page.perm[off..hi].iter().any(|&p| (p & map_bit) != 0)
+                    if (view.and & map_bit) != 0
+                        || view.perm[off..hi].iter().any(|&p| (p & map_bit) != 0)
                     {
                         return true;
                     }
@@ -185,8 +189,8 @@ impl SoftMmu {
                 continue;
             }
             let base = l1 << L1_SHIFT;
-            for (l2, slot) in chunk.pages.iter().enumerate() {
-                if slot.is_some() {
+            for l2 in 0..L1_ENTRIES {
+                if chunk.is_mapped(l2) {
                     let pfn = base | (l2 as u64);
                     if pfn >= first_pfn && pfn <= last_pfn {
                         out.push(pfn);
@@ -250,7 +254,30 @@ impl SoftMmu {
                 .or_insert_with(|| Arc::new(PageData::new_uniform(full_perm))),
         );
         let mut cursor = addr.offset;
+        let huge_bytes = super::HUGE_PAGE_SIZE as u64;
         while cursor < end {
+            if self.hugepage_backing
+                && !self.dirty_log.active
+                && (cursor & (huge_bytes - 1)) == 0
+                && end - cursor >= huge_bytes
+            {
+                let pfn = cursor >> PAGE_SHIFT;
+                let l1 = pfn >> L1_SHIFT;
+                let half = ((pfn & L1_MASK) >> 9) as usize;
+                let sm = self.spaces.entry(addr.space).or_default();
+                let chunk = Arc::make_mut(
+                    sm.chunks
+                        .entry(l1)
+                        .or_insert_with(|| Arc::new(L1Chunk::new_empty())),
+                );
+                let had_code = chunk.set_zero_huge_half(half, bits, &mut self.page_pool);
+                let span_end = cursor + huge_bytes;
+                if had_code {
+                    self.push_smc_span(addr.space, cursor, span_end);
+                }
+                cursor = span_end;
+                continue;
+            }
             let pfn = cursor >> PAGE_SHIFT;
             let off = (cursor & PAGE_MASK) as usize;
             let count = ((end - cursor) as usize).min(PAGE_SIZE - off);
@@ -478,8 +505,8 @@ impl SoftMmu {
             for l1 in l1_keys {
                 let chunk = &removed.chunks[&l1];
                 let base = l1 << L1_SHIFT;
-                for (l2, slot) in chunk.pages.iter().enumerate() {
-                    if let Some(page) = slot {
+                for l2 in 0..L1_ENTRIES {
+                    if chunk.is_mapped(l2) {
                         let or = chunk.uniform_or[l2];
                         if (or & bit) != 0 {
                             had_code = true;
@@ -488,7 +515,7 @@ impl SoftMmu {
                             self.dirty_log.record(
                                 space,
                                 base | (l2 as u64),
-                                Some(Arc::clone(page)),
+                                chunk.clone_page_arc(l2),
                                 chunk.uniform_and[l2],
                                 or,
                             );
@@ -609,7 +636,7 @@ impl SoftMmu {
             let Some(chunk) = sm.chunks.get(&l1) else {
                 return Ok(false);
             };
-            if chunk.pages[l2].is_none() || (chunk.uniform_or[l2] & required_or) != required_or {
+            if !chunk.is_mapped(l2) || (chunk.uniform_or[l2] & required_or) != required_or {
                 return Ok(false);
             }
             let off = (cursor & PAGE_MASK) as usize;
@@ -671,7 +698,7 @@ impl SoftMmu {
                     && self
                         .spaces
                         .get(&space)
-                        .and_then(|s| s.get_page_slot(page_start >> PAGE_SHIFT))
+                        .and_then(|s| s.get_page_view(page_start >> PAGE_SHIFT))
                         .is_none()
                 {
                     self.map_range(
@@ -689,7 +716,7 @@ impl SoftMmu {
                     let tail_empty = self
                         .spaces
                         .get(&space)
-                        .and_then(|s| s.get_page_slot(tail_pfn))
+                        .and_then(|s| s.get_page_view(tail_pfn))
                         .is_none();
                     if same_as_head || tail_empty {
                         self.map_range(Address::new(space, end), page_end - end, base_perm)?;
@@ -745,36 +772,49 @@ impl SoftMmu {
         let code_bit = PagePerm::IN_CODE_CACHE.bits();
         let mut cursor = addr.offset;
         let mut src_off = 0usize;
+        let allow_alloc_zero = data.len() >= 256 * 1024;
         while cursor < end {
             let pfn = cursor >> PAGE_SHIFT;
             let page_off = (cursor & PAGE_MASK) as usize;
             let count = ((end - cursor) as usize).min(PAGE_SIZE - page_off);
             let slice = &data[src_off..src_off + count];
             let mut touched_code = false;
-            self.mutate_page(addr.space, pfn, true, |page, and, or| {
-                if (*or & code_bit) != 0 {
-                    for i in 0..count {
-                        if (page.perm[page_off + i] & code_bit) != 0
-                            && page.data[page_off + i] != slice[i]
-                        {
-                            touched_code = true;
-                            break;
+            if self
+                .try_write_huge_in_place(
+                    addr.space,
+                    pfn,
+                    page_off,
+                    slice,
+                    mark_init,
+                    allow_alloc_zero,
+                )
+                .is_none()
+            {
+                self.mutate_page(addr.space, pfn, true, |page, and, or| {
+                    if (*or & code_bit) != 0 {
+                        for i in 0..count {
+                            if (page.perm[page_off + i] & code_bit) != 0
+                                && page.data[page_off + i] != slice[i]
+                            {
+                                touched_code = true;
+                                break;
+                            }
                         }
                     }
-                }
-                page.data[page_off..page_off + count].copy_from_slice(slice);
-                if mark_init {
-                    page.perm[page_off..page_off + count]
-                        .iter_mut()
-                        .for_each(|p| {
-                            *p |= PagePerm::INIT.bits();
-                        });
-                    *or |= PagePerm::INIT.bits();
-                    if count == PAGE_SIZE {
-                        *and |= PagePerm::INIT.bits();
+                    page.data[page_off..page_off + count].copy_from_slice(slice);
+                    if mark_init {
+                        page.perm[page_off..page_off + count]
+                            .iter_mut()
+                            .for_each(|p| {
+                                *p |= PagePerm::INIT.bits();
+                            });
+                        *or |= PagePerm::INIT.bits();
+                        if count == PAGE_SIZE {
+                            *and |= PagePerm::INIT.bits();
+                        }
                     }
-                }
-            });
+                });
+            }
             let span_end = cursor + count as u64;
             if touched_code {
                 if self.dirty_log.active {
@@ -826,7 +866,7 @@ impl SoftMmu {
             let Some(chunk_arc) = sm.chunks.get_mut(&l1) else {
                 return;
             };
-            if chunk_arc.pages[l2].is_none() {
+            if !chunk_arc.is_mapped(l2) {
                 return;
             }
         }
@@ -847,16 +887,28 @@ impl SoftMmu {
             );
         }
         let page_arc = if chunk.pages[l2].is_none() {
-            chunk.present += 1;
-            let fresh = alloc_zero_page(&mut self.page_pool, PagePerm::empty());
-            chunk.pages[l2].insert(fresh)
+            if chunk.is_mapped(l2) {
+                chunk.materialize_overlay(l2, &mut self.page_pool);
+                self.tlb_epoch = self.tlb_epoch.wrapping_add(1).max(1);
+                chunk.pages[l2].as_mut().expect("materialized above")
+            } else {
+                chunk.present += 1;
+                if chunk.halves[l2 >> 9].is_active() {
+                    chunk.quarter_overlays[l2 >> 8] += 1;
+                }
+                let fresh = alloc_zero_page(&mut self.page_pool, PagePerm::empty());
+                chunk.pages[l2].insert(fresh)
+            }
         } else {
             chunk.pages[l2].as_mut().expect("checked Some above")
         };
         let page = cow_make_mut_page(&mut self.page_pool, page_arc, &mut self.tlb_epoch);
-        let mut and = chunk.uniform_and[l2];
-        let mut or = chunk.uniform_or[l2];
+        let old_and = chunk.uniform_and[l2];
+        let old_or = chunk.uniform_or[l2];
+        let mut and = old_and;
+        let mut or = old_or;
         f(page, &mut and, &mut or);
+        chunk.update_quarter_perm_counters(l2, old_and, old_or, and, or);
         chunk.uniform_and[l2] = and;
         chunk.uniform_or[l2] = or;
     }
@@ -887,8 +939,8 @@ impl SoftMmu {
                             continue;
                         }
                         let base = l1 << L1_SHIFT;
-                        for (l2, slot) in chunk.pages.iter().enumerate() {
-                            if slot.is_none() {
+                        for l2 in 0..L1_ENTRIES {
+                            if !chunk.is_mapped(l2) {
                                 continue;
                             }
                             let pfn = base | (l2 as u64);

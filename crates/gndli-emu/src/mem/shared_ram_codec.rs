@@ -44,6 +44,194 @@ struct SerializedSharedRam {
     pages: Vec<SerializedSharedPage>,
 }
 
+/// Compact encoded contents of a single 4 KiB [`SharedRamRegion`](super::SharedRamRegion) page.
+///
+/// Omits the 4 KiB per-byte permission vector whenever every byte in the page shares identical
+/// architectural permission bits, halving serialized memory footprint for uniform RAM pages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharedRamPagePayload {
+    /// All-zero 4 KiB page whose uniform masked permission differs from `default_perm`.
+    ZeroUniform(u8),
+    /// Non-zero 4 KiB page where every byte shares the same masked permission byte.
+    DataUniformPerm {
+        /// Masked architectural permission bits shared across all 4,096 bytes.
+        perm: u8,
+        /// Raw 4,096-byte page contents.
+        data: Vec<u8>,
+    },
+    /// Page carrying heterogeneous per-byte architectural permissions.
+    DataPerBytePerm {
+        /// Raw 4,096-byte page contents.
+        data: Vec<u8>,
+        /// Masked 4,096-byte architectural permission array.
+        perm: Vec<u8>,
+    },
+}
+
+/// One non-default 4 KiB page entry inside a [`SharedRamChunk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedRamChunkRecord {
+    /// Shifted 4 KiB page frame number (`offset >> 12`).
+    pub pfn: u64,
+    /// Compact encoded page contents and permissions.
+    pub payload: SharedRamPagePayload,
+}
+
+/// Bounded streaming chunk of a [`SharedRamSnapshot`], suitable for multi-GiB framed snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedRamChunk {
+    /// Total capacity of the owning shared RAM region in bytes.
+    pub size: u64,
+    /// Masked default architectural permission bits of the region.
+    pub default_perm: u8,
+    /// Strictly ascending non-default page records belonging to this chunk.
+    pub records: Vec<SharedRamChunkRecord>,
+}
+
+/// Incremental validator and assembler reconstructing a [`SharedRamSnapshot`] from streamed
+/// [`SharedRamChunk`] frames without requiring a single monolithic serialized buffer.
+#[derive(Debug)]
+pub struct SharedRamRestoreBuilder {
+    size: u64,
+    default_perm: PagePerm,
+    pages: BTreeMap<u64, SharedPageEntry>,
+    last_pfn: Option<u64>,
+}
+
+impl SharedRamRestoreBuilder {
+    /// Start assembling a snapshot of capacity `size` and masked `default_perm`.
+    #[must_use]
+    pub fn new(size: u64, default_perm: PagePerm) -> Self {
+        Self {
+            size,
+            default_perm: PagePerm::from_bits_retain(default_perm.bits() & ARCH_PERM_MASK),
+            pages: BTreeMap::new(),
+            last_pfn: None,
+        }
+    }
+
+    /// Validate and append one [`SharedRamChunk`], enforcing matching header metadata, strictly
+    /// ascending PFNs across chunk boundaries, and in-bounds offsets.
+    pub fn push_chunk(&mut self, chunk: SharedRamChunk) -> Result<(), EmuError> {
+        let masked_def = chunk.default_perm & ARCH_PERM_MASK;
+        if chunk.size != self.size || masked_def != self.default_perm.bits() {
+            return Err(EmuError::Codec(
+                "shared RAM chunk header mismatch across frames".to_string(),
+            ));
+        }
+        for rec in chunk.records {
+            if let Some(prev) = self.last_pfn
+                && rec.pfn <= prev
+            {
+                return Err(EmuError::Codec(
+                    "shared RAM chunk PFNs are not strictly ascending".to_string(),
+                ));
+            }
+            if (rec.pfn as u128) * (PAGE_SIZE as u128) >= (self.size as u128) {
+                return Err(EmuError::Codec(
+                    "shared RAM chunk PFN exceeds region size".to_string(),
+                ));
+            }
+            let entry = decode_chunk_payload(rec.payload)?;
+            self.last_pfn = Some(rec.pfn);
+            let _prev = self.pages.insert(rec.pfn, entry);
+        }
+        Ok(())
+    }
+
+    /// Finalize the validated [`SharedRamSnapshot`].
+    #[must_use]
+    pub fn finish(self) -> SharedRamSnapshot {
+        SharedRamSnapshot {
+            size: self.size,
+            default_perm: self.default_perm,
+            pages: self.pages,
+            code_pages: BTreeSet::new(),
+        }
+    }
+}
+
+fn encode_chunk_record(
+    pfn: u64,
+    entry: &SharedPageEntry,
+    def_masked: u8,
+) -> Option<SharedRamChunkRecord> {
+    let payload = match entry {
+        SharedPageEntry::ZeroUniform(p) => {
+            let mp = *p & ARCH_PERM_MASK;
+            (mp != def_masked).then_some(SharedRamPagePayload::ZeroUniform(mp))?
+        }
+        SharedPageEntry::Data(slot) => {
+            let all_zero = slot.page.is_all_zero_relaxed();
+            let m_and = slot.summary.and & ARCH_PERM_MASK;
+            let m_or = slot.summary.or & ARCH_PERM_MASK;
+            if m_and == m_or {
+                if all_zero {
+                    (m_and != def_masked).then_some(SharedRamPagePayload::ZeroUniform(m_and))?
+                } else {
+                    let mut data = vec![0u8; PAGE_SIZE];
+                    slot.page.copy_out_relaxed(0, &mut data);
+                    SharedRamPagePayload::DataUniformPerm { perm: m_and, data }
+                }
+            } else {
+                let first = slot.page.perm[0] & ARCH_PERM_MASK;
+                let uniform = slot
+                    .page
+                    .perm
+                    .iter()
+                    .all(|&b| (b & ARCH_PERM_MASK) == first);
+                if uniform {
+                    if all_zero {
+                        (first != def_masked).then_some(SharedRamPagePayload::ZeroUniform(first))?
+                    } else {
+                        let mut data = vec![0u8; PAGE_SIZE];
+                        slot.page.copy_out_relaxed(0, &mut data);
+                        SharedRamPagePayload::DataUniformPerm { perm: first, data }
+                    }
+                } else {
+                    let mut data = vec![0u8; PAGE_SIZE];
+                    slot.page.copy_out_relaxed(0, &mut data);
+                    let perm = slot.page.perm.iter().map(|&b| b & ARCH_PERM_MASK).collect();
+                    SharedRamPagePayload::DataPerBytePerm { data, perm }
+                }
+            }
+        }
+    };
+    Some(SharedRamChunkRecord { pfn, payload })
+}
+
+fn decode_chunk_payload(payload: SharedRamPagePayload) -> Result<SharedPageEntry, EmuError> {
+    match payload {
+        SharedRamPagePayload::ZeroUniform(p) => {
+            Ok(SharedPageEntry::ZeroUniform(p & ARCH_PERM_MASK))
+        }
+        SharedRamPagePayload::DataUniformPerm { perm, data } => {
+            if data.len() != PAGE_SIZE {
+                return Err(EmuError::Codec(
+                    "shared RAM chunk page has invalid data size".to_string(),
+                ));
+            }
+            let mp = PagePerm::from_bits_retain(perm & ARCH_PERM_MASK);
+            let page = AtomicPageData::new_uniform(mp);
+            page.write_slice_exclusive(0, &data, Ordering::Relaxed);
+            let summary = page.perm_summary();
+            Ok(SharedPageEntry::Data(SharedPageSlot {
+                page: Arc::new(page),
+                summary,
+                mutable_gen: 0,
+            }))
+        }
+        SharedRamPagePayload::DataPerBytePerm { data, perm } => {
+            decode_shared_page(SerializedSharedPage {
+                pfn: 0,
+                uniform_perm: None,
+                data,
+                perm,
+            })
+        }
+    }
+}
+
 impl SharedRamSnapshot {
     /// Return the capacity of the snapshotted shared RAM region in bytes.
     #[must_use]
@@ -70,6 +258,40 @@ impl SharedRamSnapshot {
     #[must_use]
     pub fn content_digest(&self) -> [u8; 32] {
         compute_shared_digest(self.size, self.default_perm, &self.pages)
+    }
+
+    /// Stream this snapshot as deterministic [`SharedRamChunk`] batches of at most
+    /// `max_pages_per_chunk` non-default 4 KiB pages (clamped to `>= 1`).
+    ///
+    /// Always invokes `emit` at least once (with an empty `records` vector for all-default regions)
+    /// so callers can restore empty regions with exact `size` and `default_perm`.
+    pub fn for_each_chunk<E, F>(&self, max_pages_per_chunk: usize, mut emit: F) -> Result<u64, E>
+    where
+        F: FnMut(&SharedRamChunk) -> Result<(), E>,
+    {
+        let limit = max_pages_per_chunk.max(1);
+        let def_masked = self.default_perm.bits() & ARCH_PERM_MASK;
+        let mut chunk = SharedRamChunk {
+            size: self.size,
+            default_perm: def_masked,
+            records: Vec::with_capacity(limit.min(512)),
+        };
+        let mut emitted = 0u64;
+        for (&pfn, entry) in &self.pages {
+            if let Some(rec) = encode_chunk_record(pfn, entry, def_masked) {
+                chunk.records.push(rec);
+                if chunk.records.len() >= limit {
+                    emit(&chunk)?;
+                    chunk.records.clear();
+                    emitted = emitted.saturating_add(1);
+                }
+            }
+        }
+        if !chunk.records.is_empty() || emitted == 0 {
+            emit(&chunk)?;
+            emitted = emitted.saturating_add(1);
+        }
+        Ok(emitted)
     }
 
     /// Deterministically serialize this snapshot with zero-page skipping and a trailing 32-byte

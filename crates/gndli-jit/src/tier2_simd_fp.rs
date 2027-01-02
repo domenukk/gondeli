@@ -43,6 +43,7 @@ pub(crate) fn compute_vec_pin_plan(sb: &SuperBlock, pin_plan: &PinPlan) -> VecPi
     let mut vec_counts: FastMap<u32, (usize, bool, bool)> = new_fast_map();
     let mut scalar_ranges: Vec<(u32, u32)> = Vec::new();
     let mut all_vec_offs: FastSet<u32> = new_fast_set();
+    let mut zero_banks: Vec<(u32, u16, u8, u8, u8)> = Vec::new();
     let mut has_any_vec = false;
 
     let mut rec_scalar = |off: u32, sz: u8| {
@@ -90,6 +91,104 @@ pub(crate) fn compute_vec_pin_plan(sb: &SuperBlock, pin_plan: &PinPlan) -> VecPi
                             }
                         }
                     }
+                    OptOp::VecInt {
+                        kind,
+                        dst,
+                        a,
+                        b,
+                        c,
+                        scalar,
+                    } => {
+                        if let crate::pcode_opt::VecIntKind::ZeroBank {
+                            base,
+                            stride,
+                            count,
+                            start_off,
+                            end_off,
+                        } = kind
+                        {
+                            zero_banks.push((base, stride, count, start_off, end_off));
+                            continue;
+                        }
+                        has_any_vec = true;
+                        match dst {
+                            crate::pcode_opt::VecIntDest::Vec(VecLoc::Reg(off)) => {
+                                all_vec_offs.insert(off);
+                                let e = vec_counts.entry(off).or_insert((0, false, false));
+                                e.0 = e.0.saturating_add(w);
+                                e.1 = true;
+                                e.2 = true;
+                            }
+                            crate::pcode_opt::VecIntDest::Scalar(OptDest::Reg { offset, size }) => {
+                                rec_scalar(offset, size);
+                            }
+                            _ => {}
+                        }
+                        if let Some(OptOperand::Reg { offset, size }) = scalar {
+                            rec_scalar(offset, size);
+                        }
+                        let reads_a =
+                            !matches!(kind, crate::pcode_opt::VecIntKind::ScalarToVecZero(_))
+                                && !(matches!(kind, crate::pcode_opt::VecIntKind::Splat(_))
+                                    && scalar.is_some());
+                        let a_opt = reads_a.then_some(a);
+                        for loc in [a_opt, b, c].into_iter().flatten() {
+                            if let VecLoc::Reg(off) = loc {
+                                all_vec_offs.insert(off);
+                                let e = vec_counts.entry(off).or_insert((0, false, false));
+                                e.0 = e.0.saturating_add(w);
+                                e.2 = true;
+                            }
+                        }
+                    }
+                    OptOp::VecMem {
+                        is_store,
+                        addr,
+                        lo,
+                        hi,
+                    } => {
+                        has_any_vec = true;
+                        if let OptOperand::Reg { offset, size } = addr {
+                            rec_scalar(offset, size);
+                        }
+                        for loc in [Some(lo), hi].into_iter().flatten() {
+                            if let VecLoc::Reg(off) = loc {
+                                all_vec_offs.insert(off);
+                                let e = vec_counts.entry(off).or_insert((0, false, false));
+                                e.0 = e.0.saturating_add(w);
+                                e.1 |= !is_store;
+                                e.2 = true;
+                            }
+                        }
+                    }
+                    OptOp::AvxGather {
+                        dst_reg,
+                        mask_reg,
+                        idx_reg,
+                        base_addr,
+                        full_vec_bytes,
+                        ..
+                    } => {
+                        has_any_vec = true;
+                        if let OptOperand::Reg { offset, size } = base_addr {
+                            rec_scalar(offset, size);
+                        }
+                        let mut off = 0u32;
+                        while off < u32::from(full_vec_bytes) {
+                            for (voff, is_w) in [
+                                (dst_reg + off, true),
+                                (mask_reg + off, true),
+                                (idx_reg + off, false),
+                            ] {
+                                all_vec_offs.insert(voff);
+                                let e = vec_counts.entry(voff).or_insert((0, false, false));
+                                e.0 = e.0.saturating_add(w);
+                                e.1 |= is_w;
+                                e.2 = true;
+                            }
+                            off += 16;
+                        }
+                    }
                     _ => visit_scalar_op_regs(op, &mut rec_scalar),
                 }
             }
@@ -103,6 +202,30 @@ pub(crate) fn compute_vec_pin_plan(sb: &SuperBlock, pin_plan: &PinPlan) -> VecPi
         };
     }
 
+    let mut zero_unaligned: FastSet<u32> = new_fast_set();
+    for (&off, entry) in &mut vec_counts {
+        let end = off.saturating_add(16);
+        for &(base, stride, count, start_off, end_off) in &zero_banks {
+            let span = u32::from(end_off.saturating_sub(start_off)) & !15u32;
+            if span == 0 {
+                continue;
+            }
+            for i in 0..u32::from(count) {
+                let z_start = base
+                    .saturating_add(i.saturating_mul(u32::from(stride)))
+                    .saturating_add(u32::from(start_off));
+                let z_end = z_start.saturating_add(span);
+                if off < z_end && end > z_start {
+                    if off >= z_start && end <= z_end && (off - z_start).is_multiple_of(16) {
+                        entry.1 = true;
+                    } else {
+                        zero_unaligned.insert(off);
+                    }
+                }
+            }
+        }
+    }
+
     let pin_stride = 1u32 << pin_plan.pin_shift;
     for &(q, _) in &pin_plan.buckets {
         let s = q.saturating_mul(pin_stride);
@@ -114,7 +237,7 @@ pub(crate) fn compute_vec_pin_plan(sb: &SuperBlock, pin_plan: &PinPlan) -> VecPi
         .into_iter()
         .filter(|&(off, _)| {
             let end = off.saturating_add(16);
-            if off > (i32::MAX as u32) - 16 {
+            if off > (i32::MAX as u32) - 16 || zero_unaligned.contains(&off) {
                 return false;
             }
             if scalar_ranges.iter().any(|&(s, e)| off < e && end > s) {
@@ -241,7 +364,25 @@ fn visit_scalar_op_regs(op: OptOp, f: &mut impl FnMut(u32, u8)) {
             rec_op(target, f);
             rec_op(tmode, f);
         }
-        OptOp::Branch { .. } | OptOp::VecFloat { .. } => {}
+        OptOp::CsrAccess { dst, val, .. } | OptOp::FastSysreg { dst, val, .. } => {
+            if let Some(v) = val {
+                rec_op(v, f);
+            }
+            if let Some(d) = dst {
+                rec_dst(d, f);
+            }
+        }
+        OptOp::RvvOp { scalar, .. } => {
+            if let Some(s) = scalar {
+                rec_op(s, f);
+            }
+        }
+        OptOp::AvxGather { base_addr, .. } => rec_op(base_addr, f),
+        OptOp::Branch { .. }
+        | OptOp::VecFloat { .. }
+        | OptOp::VecInt { .. }
+        | OptOp::VecMem { .. }
+        | OptOp::CallOtherInline { .. } => {}
     }
 }
 
@@ -259,7 +400,11 @@ fn bail_if(b: &mut FunctionBuilder<'_>, cond: Value, bail_blk: Option<ClifBlock>
     }
 }
 
-fn read_vec_i64x2(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, loc: VecLoc) -> Value {
+pub(crate) fn read_vec_i64x2(
+    b: &mut FunctionBuilder<'_>,
+    env: &mut LowerEnv,
+    loc: VecLoc,
+) -> Value {
     match loc {
         VecLoc::Reg(off) => {
             if let Some(&var) = env.vec_pinned.get(&off) {
@@ -277,7 +422,7 @@ fn read_vec_i64x2(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, loc: VecLoc) 
             let up = env.unique_ptr.unwrap_or_else(|| {
                 b.ins().load(
                     env.ptr_ty,
-                    env.flags.vm_ro,
+                    env.flags.vm,
                     env.ctx_ptr,
                     crate::abi::ctx_off::UNIQUE_PTR as i32,
                 )
@@ -287,7 +432,12 @@ fn read_vec_i64x2(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, loc: VecLoc) 
     }
 }
 
-fn write_vec_i64x2(b: &mut FunctionBuilder<'_>, env: &mut LowerEnv, loc: VecLoc, val: Value) {
+pub(crate) fn write_vec_i64x2(
+    b: &mut FunctionBuilder<'_>,
+    env: &mut LowerEnv,
+    loc: VecLoc,
+    val: Value,
+) {
     match loc {
         VecLoc::Reg(off) => {
             if let Some(&var) = env.vec_pinned.get(&off) {

@@ -149,6 +149,12 @@ impl TwoStageFault {
         self.fault.stage == STAGE_TWO
     }
 
+    /// Return `true` when this fault originated during final Stage-2 leaf IPA translation.
+    #[must_use]
+    pub const fn is_stage2_leaf_fault(&self) -> bool {
+        matches!(self.s2_phase, Some(Stage2FaultPhase::Leaf))
+    }
+
     /// Return `true` when this fault originated during a Stage-1 page-table walk (`S1PTW`).
     #[must_use]
     pub const fn is_stage1_walk_fault(&self) -> bool {
@@ -329,7 +335,7 @@ struct TwoStageWire {
 /// Wraps any Stage-1 translator `S1` and Stage-2 translator `S2`, translating every Stage-1
 /// page-table descriptor fetch through [`Stage2WalkMem`] and then translating the resulting
 /// leaf IPA through `S2`.
-// PUBLIC-SDK: generic two-stage MMU translator backing RISC-V H-ext and AMD SVM NPT.
+// PUBLIC-SDK: generic two-stage MMU translator backing RISC-V H-ext, AMD SVM NPT, and Intel VMX EPT.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TwoStageTranslator<S1, S2> {
     /// Stage-1 (guest VA -> guest PA / IPA) translator.
@@ -374,6 +380,18 @@ impl<S1, S2> TwoStageTranslator<S1, S2> {
     /// Enable or disable Stage-2 translation.
     pub const fn set_stage2_enabled(&mut self, enabled: bool) {
         self.stage2_enabled = enabled;
+    }
+
+    /// Return `true` when Stage-1 translation is enabled.
+    #[must_use]
+    pub const fn is_stage1_enabled(&self) -> bool {
+        self.stage1_enabled
+    }
+
+    /// Return `true` when Stage-2 translation is enabled.
+    #[must_use]
+    pub const fn is_stage2_enabled(&self) -> bool {
+        self.stage2_enabled
     }
 }
 

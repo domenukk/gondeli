@@ -625,6 +625,30 @@ pub struct SysBootArgs {
     /// Enable kernel memory-leak scanner (kmemleak) sweep at exit.
     #[serde(default)]
     pub kmemleak: Option<bool>,
+    /// Optional total instruction step budget across all board chips.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub max_steps: Option<u64>,
+    /// Optional wall-clock execution timeout in milliseconds.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub timeout_ms: Option<u64>,
+    /// Optional guest RAM ceiling in MiB (capped at 256 MiB under `--secure`).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 4096))]
+    pub max_ram_mb: Option<u64>,
+    /// Enable deterministic in-memory multi-chip TTD checkpoint recording.
+    #[serde(default)]
+    pub record_ttd: Option<bool>,
+    /// Optional host TAP interface name (forbidden under `--secure`).
+    #[serde(default)]
+    pub tap: Option<String>,
+    /// Enable host SLIRP network egress (forbidden under `--secure`).
+    #[serde(default)]
+    pub slirp: Option<bool>,
+    /// Optional host 9p share spec `DIR[:ro|:rw]` (forbidden under `--secure`).
+    #[serde(default)]
+    pub share_9p: Option<String>,
     /// Shared budget & compaction arguments.
     #[serde(flatten)]
     pub budget: BudgetArgs,

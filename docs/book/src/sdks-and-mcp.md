@@ -44,6 +44,35 @@ with Emulator("x86_64") as emu:
 
 For full-system boards, custom Python MMIO peripherals (`add_mmio`), Linux boot (`boot_linux`), multi-chip time travel (`Machine.start_ttd()`), and multi-machine clusters (`World.reverse_quantum()`), see [python/README.md](https://github.com/domenukk/gondeli/blob/main/python/README.md) and [GDB & Time-Travel Reverse Debugging](debugging-and-ttd.md).
 
+### Safe Mode for Untrusted Binaries & Lua Hooking (`Emulator`)
+
+Pass `safe_mode=True` (enforcing the exact same fail-closed invariants as `gndli --secure`: pure Tier-0 interpreter only, zero host FS, zero host network, hard resource caps, and `LuaSandbox::secure()`) together with optional `rootfs`, `net_mode`, `max_steps`, `timeout_ms`, `max_ram_mb`, `max_vfs_mb`, and `lua_script`:
+
+```python
+from gndli import Emulator
+
+with Emulator(
+    "x86_64",
+    safe_mode=True,
+    rootfs="/path/to/alpine.tar.gz",
+    net_mode="mock",
+    max_steps=5_000_000,
+    timeout_ms=5_000,
+    max_ram_mb=64,
+    max_vfs_mb=32,
+    lua_script="""
+function on_syscall(emu, ev)
+  if ev.name == "getuid" then return { return_val = 0 } end
+end
+""",
+) as emu:
+    emu.load_elf(elf_bytes, argv=["/bin/sample"])
+    res = emu.run()
+    stdio = emu.linux_stdio()
+```
+
+Under `safe_mode=True`, calling `emu.set_jit(True)`, passing `net_mode="host"`, or enabling host filesystem access raises `GndliError` immediately (fail-closed).
+
 ### `Session`, Assembly & Disassembly
 
 ```python
@@ -157,7 +186,7 @@ Key dynamic & non-decompiling tool actions:
 | Tool | Actions / Parameters |
 | --- | --- |
 | `emu` | `run` (`sanitize`, `taint`, `lua_script`, `lua_memfs`), `snapshot`, `ttd`, `symbiosis`, `drcov` |
-| `sys` | `boot` (`board` incl. `arm_virt`, `kasan`, `kmsan`, `ktsan`, `kmemleak`, `num_cpus`, `exec_mode` incl. `el2`/`pkvm`/`mttcg`, `attack`, `lua_script`, `lua_memfs`), `world_run` |
+| `sys` | `boot` (`board` incl. `arm_virt`, `kasan`, `kmsan`, `ktsan`, `kmemleak`, `record_ttd`, `max_steps`, `timeout_ms`, `max_ram_mb`, `num_cpus`, `exec_mode` incl. `el2`/`pkvm`/`mttcg`, `attack`, `lua_script`, `lua_memfs`; `--tap`/`--slirp`/`--share-9p` rejected in `--secure`), `world_run` |
 | `world` | `load_spec`, `run_quanta`, `step_*`, `pause_*`/`resume_*`, `set_link_profile`, `snapshot*`/`restore*`, `serial_read`/`serial_write` |
 | `patch` | Strictly in-memory (read-only on host disk): `rewrite`, `asm`, `caves`, `preview`, `apply`, `inject`, `detour`, `nop` |
 | `agents` | `loader_analyze`, `loader_plan`, `spec_synth`, `submit_loader_fixup`, `submit_spec_fixup`, `apply_fixup_and_reload`, `rehost`, `wavefront_*`, `deobf_probe`, `deobf_dyn`, `compile_repair` |

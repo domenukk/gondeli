@@ -193,6 +193,19 @@ fn create_sibling_temp(parent: &Path) -> Result<SiblingTemp, SysError> {
 /// `O_NOFOLLOW` + `sync_data` + `rename`), rejecting symlinks and non-regular destinations and
 /// cleaning up the temp file on any error.
 pub(crate) fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> Result<(), SysError> {
+    write_snapshot_stream_atomic(path, |file| {
+        file.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+/// Atomically write a streamed snapshot to `path` via a unique sibling temp file
+/// (`create_new(true)` + `O_NOFOLLOW` + `sync_data` + `rename`), rejecting symlinks and
+/// non-regular destinations and removing the temp file on any error.
+pub(crate) fn write_snapshot_stream_atomic<F>(path: &Path, write_fn: F) -> Result<(), SysError>
+where
+    F: FnOnce(&mut File) -> Result<(), SysError>,
+{
     if path.file_name().is_none() {
         return Err(SysError::Snapshot(
             "MEMUSNP1 output path must name a regular file".to_string(),
@@ -204,15 +217,15 @@ pub(crate) fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> Result<(), Sys
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut tmp = create_sibling_temp(parent)?;
-    let write_res = (|| -> io::Result<()> {
-        tmp.file.write_all(bytes)?;
+    let write_res = (|| -> Result<(), SysError> {
+        write_fn(&mut tmp.file)?;
         tmp.file.sync_data()?;
         Ok(())
     })();
     drop(tmp.file);
     if let Err(err) = write_res {
         let _rm = fs::remove_file(&tmp.path);
-        return Err(err.into());
+        return Err(err);
     }
     if let Err(err) = reject_non_regular_if_exists(path) {
         let _rm = fs::remove_file(&tmp.path);

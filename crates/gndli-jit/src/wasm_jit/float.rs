@@ -12,9 +12,37 @@
 use cit::wasm::{BlockType, Instruction as I};
 use gndli_sleigh::PcodeOp;
 
-use crate::pcode_opt::{OptDest, OptOperand};
+use crate::pcode_opt::{
+    FloatExtKind, FpArchFlavor, FpMinMaxStyle, FpPrecision, OptDest, OptOperand,
+};
 
-use super::emit::{EmitState, MemSlowCtx};
+use super::emit::{EmitState, LOC_TMP_A, LOC_TMP_B, MemSlowCtx};
+
+const RV_NANBOX_HI: i64 = 0xFFFF_FFFF_0000_0000_u64 as i64;
+const F32_ABS_MASK: i64 = 0x7FFF_FFFF;
+const F32_EXP_MASK: i64 = 0x7F80_0000;
+const F32_QNAN_MASK: i64 = 0x7FC0_0000;
+const F32_MIN_POS_M1: i64 = 0x007F_FFFF;
+const F64_ABS_MASK: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+const F64_EXP_MASK: i64 = 0x7FF0_0000_0000_0000;
+const F64_QNAN_MASK: i64 = 0x7FF8_0000_0000_0000;
+const F64_MIN_POS_M1: i64 = 0x000F_FFFF_FFFF_FFFF;
+
+/// Returns `true` when `wasm_jit` natively lowers [`OptOp::FloatExt`] of `kind`.
+#[inline]
+pub(super) const fn is_float_ext_supported(kind: FloatExtKind) -> bool {
+    matches!(kind, FloatExtKind::MinMax { .. })
+}
+
+/// Descriptor bundling inputs for [`emit_float_ext_op`].
+pub(super) struct FloatExtEmitArgs<'a> {
+    pub(super) kind: FloatExtKind,
+    pub(super) dst: OptDest,
+    pub(super) a: OptOperand,
+    pub(super) b: OptOperand,
+    pub(super) strict_fp: bool,
+    pub(super) bail_ctx: MemSlowCtx<'a>,
+}
 
 /// Descriptor bundling inputs for [`emit_float_op`].
 pub(super) struct FloatEmitArgs<'a> {
@@ -27,7 +55,7 @@ pub(super) struct FloatEmitArgs<'a> {
 }
 
 /// Emits native Wasm `f32`/`f64` instructions for one [`OptOp::Float`].
-pub(super) fn emit_float_op(s: &mut EmitState, args: FloatEmitArgs<'_>) {
+pub(super) fn emit_float_op(s: &mut EmitState<'_>, args: FloatEmitArgs<'_>) {
     let lsz = args.lhs.size();
     let dsz = args.dst.size();
     match args.op {
@@ -241,43 +269,43 @@ pub(super) fn emit_float_op(s: &mut EmitState, args: FloatEmitArgs<'_>) {
     }
 }
 
-fn load_f32(s: &mut EmitState, op: OptOperand) {
+fn load_f32(s: &mut EmitState<'_>, op: OptOperand) {
     s.emit_load_operand(op);
     s.insn(&I::I32WrapI64);
     s.insn(&I::F32ReinterpretI32);
 }
 
-fn load_f64(s: &mut EmitState, op: OptOperand) {
+fn load_f64(s: &mut EmitState<'_>, op: OptOperand) {
     s.emit_load_operand(op);
     s.insn(&I::F64ReinterpretI64);
 }
 
-fn store_f32_result(s: &mut EmitState, dst: OptDest) {
+fn store_f32_result(s: &mut EmitState<'_>, dst: OptDest) {
     s.insn(&I::I32ReinterpretF32);
     s.insn(&I::I64ExtendI32U);
     s.emit_store_dest(dst);
 }
 
-fn store_f64_result(s: &mut EmitState, dst: OptDest) {
+fn store_f64_result(s: &mut EmitState<'_>, dst: OptDest) {
     s.insn(&I::I64ReinterpretF64);
     s.emit_store_dest(dst);
 }
 
-fn bail_if_f32_nan(s: &mut EmitState, loc: u32, ctx: &MemSlowCtx<'_>) {
+fn bail_if_f32_nan(s: &mut EmitState<'_>, loc: u32, ctx: &MemSlowCtx<'_>) {
     s.insn(&I::LocalGet(loc));
     s.insn(&I::LocalGet(loc));
     s.insn(&I::F32Ne);
     emit_conditional_bail(s, ctx);
 }
 
-fn bail_if_f64_nan(s: &mut EmitState, loc: u32, ctx: &MemSlowCtx<'_>) {
+fn bail_if_f64_nan(s: &mut EmitState<'_>, loc: u32, ctx: &MemSlowCtx<'_>) {
     s.insn(&I::LocalGet(loc));
     s.insn(&I::LocalGet(loc));
     s.insn(&I::F64Ne);
     emit_conditional_bail(s, ctx);
 }
 
-fn bail_if_f32_pair_nan(s: &mut EmitState, la: u32, lb: u32, ctx: &MemSlowCtx<'_>) {
+fn bail_if_f32_pair_nan(s: &mut EmitState<'_>, la: u32, lb: u32, ctx: &MemSlowCtx<'_>) {
     s.insn(&I::LocalGet(la));
     s.insn(&I::LocalGet(la));
     s.insn(&I::F32Ne);
@@ -288,7 +316,7 @@ fn bail_if_f32_pair_nan(s: &mut EmitState, la: u32, lb: u32, ctx: &MemSlowCtx<'_
     emit_conditional_bail(s, ctx);
 }
 
-fn bail_if_f64_pair_nan(s: &mut EmitState, la: u32, lb: u32, ctx: &MemSlowCtx<'_>) {
+fn bail_if_f64_pair_nan(s: &mut EmitState<'_>, la: u32, lb: u32, ctx: &MemSlowCtx<'_>) {
     s.insn(&I::LocalGet(la));
     s.insn(&I::LocalGet(la));
     s.insn(&I::F64Ne);
@@ -299,14 +327,14 @@ fn bail_if_f64_pair_nan(s: &mut EmitState, la: u32, lb: u32, ctx: &MemSlowCtx<'_
     emit_conditional_bail(s, ctx);
 }
 
-fn emit_conditional_bail(s: &mut EmitState, ctx: &MemSlowCtx<'_>) {
+fn emit_conditional_bail(s: &mut EmitState<'_>, ctx: &MemSlowCtx<'_>) {
     s.push_if(BlockType::Empty);
     s.emit_restore_undo(ctx.undo_slots);
     s.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
     s.pop_end();
 }
 
-fn emit_float_trunc(s: &mut EmitState, lhs: OptOperand, dst: OptDest, ctx: &MemSlowCtx<'_>) {
+fn emit_float_trunc(s: &mut EmitState<'_>, lhs: OptOperand, dst: OptDest, ctx: &MemSlowCtx<'_>) {
     let lsz = lhs.size();
     let dsz = dst.size();
     if lsz == 4 {
@@ -371,4 +399,236 @@ fn emit_float_trunc(s: &mut EmitState, lhs: OptOperand, dst: OptDest, ctx: &MemS
         }
     }
     s.emit_store_dest(dst);
+}
+
+/// Emits native Wasm `f32`/`f64` instructions for supported [`crate::pcode_opt::OptOp::FloatExt`]
+/// ops (currently [`FloatExtKind::MinMax`]: `IeeeNum` `fminnm`/`fmaxnm`/`fmin`/`fmax`, `IeeeProp`
+/// `fmin`/`fmax`, and `X86` `min*`/`max*`).
+///
+/// For `IeeeNum` (`vminnm`/`vmaxnm`/`fminnm`/`fmaxnm`):
+/// - Non-NaN pairs use a single Wasm `f32.min`/`f32.max`/`f64.min`/`f64.max` (exact `-0.0 < +0.0`).
+/// - Under `!strict_fp`, a cold NaN path selects the non-NaN operand bit-exactly when the other is
+///   a quiet NaN, and bails cleanly to Tier-0 on signaling NaNs or dual-NaN pairs so arch-specific
+///   sNaN quieting, flags, and NaN payloads stay 100% exact.
+/// - Under `strict_fp` (or `IeeeProp`), any NaN bails cleanly to Tier-0.
+pub(super) fn emit_float_ext_op(s: &mut EmitState<'_>, args: FloatExtEmitArgs<'_>) {
+    let FloatExtKind::MinMax {
+        prec,
+        is_max,
+        style,
+        flavor,
+    } = args.kind
+    else {
+        s.emit_restore_undo(args.bail_ctx.undo_slots);
+        s.emit_bailout_return(
+            args.bail_ctx.inst_pc,
+            args.bail_ctx.entry_ctx_w0,
+            args.bail_ctx.retired_before,
+        );
+        return;
+    };
+
+    s.emit_load_operand(args.a);
+    s.insn(&I::LocalSet(LOC_TMP_A));
+    s.emit_load_operand(args.b);
+    s.insn(&I::LocalSet(LOC_TMP_B));
+
+    if flavor == FpArchFlavor::Riscv64 && prec == FpPrecision::F32 {
+        s.insns(&[
+            I::LocalGet(LOC_TMP_A),
+            I::LocalGet(LOC_TMP_B),
+            I::I64And,
+            I::I64Const(32),
+            I::I64ShrU,
+            I::I64Const(0xFFFF_FFFF),
+            I::I64Ne,
+        ]);
+        emit_conditional_bail(s, &args.bail_ctx);
+    }
+
+    let (abs_mask, exp_mask, qnan_mask, min_pos_m1) = match prec {
+        FpPrecision::F32 => (F32_ABS_MASK, F32_EXP_MASK, F32_QNAN_MASK, F32_MIN_POS_M1),
+        FpPrecision::F64 => (F64_ABS_MASK, F64_EXP_MASK, F64_QNAN_MASK, F64_MIN_POS_M1),
+    };
+
+    match style {
+        FpMinMaxStyle::X86 => {
+            if args.strict_fp {
+                emit_bail_if_nan_or_subnormal(
+                    s,
+                    LOC_TMP_A,
+                    abs_mask,
+                    exp_mask,
+                    min_pos_m1,
+                    &args.bail_ctx,
+                );
+                emit_bail_if_nan_or_subnormal(
+                    s,
+                    LOC_TMP_B,
+                    abs_mask,
+                    exp_mask,
+                    min_pos_m1,
+                    &args.bail_ctx,
+                );
+            }
+            // Select raw operand bits so `b` is preserved bit-for-bit on `-0.0/+0.0` and NaN.
+            s.insn(&I::LocalGet(LOC_TMP_A));
+            if prec == FpPrecision::F32 {
+                s.insns(&[I::I64Const(0xFFFF_FFFF), I::I64And]);
+            }
+            s.insn(&I::LocalGet(LOC_TMP_B));
+            if prec == FpPrecision::F32 {
+                s.insns(&[I::I64Const(0xFFFF_FFFF), I::I64And]);
+            }
+            emit_load_tmp_as_float(s, LOC_TMP_A, prec);
+            emit_load_tmp_as_float(s, LOC_TMP_B, prec);
+            let cmp = match (prec, is_max) {
+                (FpPrecision::F32, true) => I::F32Gt,
+                (FpPrecision::F32, false) => I::F32Lt,
+                (FpPrecision::F64, true) => I::F64Gt,
+                (FpPrecision::F64, false) => I::F64Lt,
+            };
+            s.insns(&[cmp, I::Select]);
+            emit_maybe_rv_box_and_store(s, args.dst, prec, flavor);
+        }
+        FpMinMaxStyle::IeeeNum | FpMinMaxStyle::IeeeProp => {
+            let (fa, fb, op, ne_op) = match prec {
+                FpPrecision::F32 => (
+                    s.loc_f32_a,
+                    s.loc_f32_b,
+                    if is_max { I::F32Max } else { I::F32Min },
+                    I::F32Ne,
+                ),
+                FpPrecision::F64 => (
+                    s.loc_f64_a,
+                    s.loc_f64_b,
+                    if is_max { I::F64Max } else { I::F64Min },
+                    I::F64Ne,
+                ),
+            };
+            emit_load_tmp_as_float(s, LOC_TMP_A, prec);
+            s.insn(&I::LocalSet(fa));
+            emit_load_tmp_as_float(s, LOC_TMP_B, prec);
+            s.insn(&I::LocalSet(fb));
+            s.insns(&[
+                I::LocalGet(fa),
+                I::LocalGet(fb),
+                op,
+                I::LocalTee(fa),
+                I::LocalGet(fa),
+                ne_op,
+            ]);
+            s.push_if(BlockType::Empty);
+            if style == FpMinMaxStyle::IeeeNum && !args.strict_fp {
+                // `a` is qNaN and `b` is non-NaN -> pick `b`.
+                emit_is_qnan_and_other_non_nan(
+                    s, LOC_TMP_A, LOC_TMP_B, qnan_mask, abs_mask, exp_mask,
+                );
+                s.push_if(BlockType::Empty);
+                s.insns(&[I::LocalGet(fb), I::LocalSet(fa)]);
+                s.insn(&I::Else);
+                // `b` is qNaN and `a` is non-NaN -> pick `a`.
+                emit_is_qnan_and_other_non_nan(
+                    s, LOC_TMP_B, LOC_TMP_A, qnan_mask, abs_mask, exp_mask,
+                );
+                s.push_if(BlockType::Empty);
+                emit_load_tmp_as_float(s, LOC_TMP_A, prec);
+                s.insn(&I::LocalSet(fa));
+                s.insn(&I::Else);
+                // sNaN or both NaN -> exact Tier-0 arch fallback.
+                s.emit_restore_undo(args.bail_ctx.undo_slots);
+                s.emit_bailout_return(
+                    args.bail_ctx.inst_pc,
+                    args.bail_ctx.entry_ctx_w0,
+                    args.bail_ctx.retired_before,
+                );
+                s.pop_end();
+                s.pop_end();
+            } else {
+                s.emit_restore_undo(args.bail_ctx.undo_slots);
+                s.emit_bailout_return(
+                    args.bail_ctx.inst_pc,
+                    args.bail_ctx.entry_ctx_w0,
+                    args.bail_ctx.retired_before,
+                );
+            }
+            s.pop_end();
+
+            s.insn(&I::LocalGet(fa));
+            match prec {
+                FpPrecision::F32 => s.insns(&[I::I32ReinterpretF32, I::I64ExtendI32U]),
+                FpPrecision::F64 => s.insn(&I::I64ReinterpretF64),
+            }
+            emit_maybe_rv_box_and_store(s, args.dst, prec, flavor);
+        }
+    }
+}
+
+fn emit_load_tmp_as_float(s: &mut EmitState<'_>, loc: u32, prec: FpPrecision) {
+    s.insn(&I::LocalGet(loc));
+    match prec {
+        FpPrecision::F32 => s.insns(&[I::I32WrapI64, I::F32ReinterpretI32]),
+        FpPrecision::F64 => s.insn(&I::F64ReinterpretI64),
+    }
+}
+
+fn emit_maybe_rv_box_and_store(
+    s: &mut EmitState<'_>,
+    dst: OptDest,
+    prec: FpPrecision,
+    flavor: FpArchFlavor,
+) {
+    if flavor == FpArchFlavor::Riscv64 && prec == FpPrecision::F32 {
+        s.insns(&[I::I64Const(RV_NANBOX_HI), I::I64Or]);
+    }
+    s.emit_store_dest(dst);
+}
+
+fn emit_is_qnan_and_other_non_nan(
+    s: &mut EmitState<'_>,
+    qnan_loc: u32,
+    other_loc: u32,
+    qnan_mask: i64,
+    abs_mask: i64,
+    exp_mask: i64,
+) {
+    s.insns(&[
+        I::LocalGet(qnan_loc),
+        I::I64Const(qnan_mask),
+        I::I64And,
+        I::I64Const(qnan_mask),
+        I::I64Eq,
+        I::LocalGet(other_loc),
+        I::I64Const(abs_mask),
+        I::I64And,
+        I::I64Const(exp_mask),
+        I::I64LeU,
+        I::I32And,
+    ]);
+}
+
+fn emit_bail_if_nan_or_subnormal(
+    s: &mut EmitState<'_>,
+    loc: u32,
+    abs_mask: i64,
+    exp_mask: i64,
+    min_pos_m1: i64,
+    ctx: &MemSlowCtx<'_>,
+) {
+    s.insns(&[
+        I::LocalGet(loc),
+        I::I64Const(abs_mask),
+        I::I64And,
+        I::I64Const(exp_mask),
+        I::I64GtU,
+        I::LocalGet(loc),
+        I::I64Const(abs_mask),
+        I::I64And,
+        I::I64Const(1),
+        I::I64Sub,
+        I::I64Const(min_pos_m1),
+        I::I64LtU,
+        I::I32Or,
+    ]);
+    emit_conditional_bail(s, ctx);
 }

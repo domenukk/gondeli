@@ -10,10 +10,70 @@
 //! [`LinuxUserEnv`]: crate::linux_user::LinuxUserEnv
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::linux_user::LinuxUserEnv;
+use crate::linux_user_hooks::{MockNetEvent, SharedSyscallHook, SyscallTraceEntry};
+use crate::linux_user_limits::UntrustedLimits;
+use crate::linux_user_vfs::{
+    CowVfs, RootfsLoadReport, VfsError, load_rootfs_tar, load_rootfs_tar_path,
+};
+
+/// Canonical network isolation mode for [`LinuxUserEnv`].
+///
+/// Defaults to [`LinuxNetMode::Disabled`] (fail-closed: all guest `socket`/`socketpair` calls
+/// return `EACCES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LinuxNetMode {
+    /// No networking allowed; guest `socket`/`socketpair` fails closed with `EACCES`.
+    #[default]
+    Disabled,
+    /// Pure-Rust in-memory loopback TCP/UDP/Unix socket engine with hook interception (zero host sockets).
+    Mock,
+    /// Portable host networking via `std::net` / Unix domain sockets (denied in secure mode and on `wasm32`).
+    Host,
+}
+
+impl LinuxNetMode {
+    /// Parse a canonical CLI/config network mode string (`"none"`, `"mock"`, `"host"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxUserConfigError::InvalidNetMode`] for unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, LinuxUserConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::Disabled),
+            "mock" => Ok(Self::Mock),
+            "host" => Ok(Self::Host),
+            other => Err(LinuxUserConfigError::InvalidNetMode(other.to_string())),
+        }
+    }
+
+    /// Return the canonical string representation (`"none"`, `"mock"`, `"host"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "none",
+            Self::Mock => "mock",
+            Self::Host => "host",
+        }
+    }
+
+    /// Return `true` when this mode opens real host OS sockets.
+    #[must_use]
+    pub const fn allows_host_sockets(self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    /// Return `true` when this mode is permissible under `--secure` / `--secure-os`.
+    #[must_use]
+    pub const fn is_safe_mode_allowed(self) -> bool {
+        !matches!(self, Self::Host)
+    }
+}
 
 /// Guest view of the host filesystem.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -114,6 +174,17 @@ pub enum LinuxUserConfigError {
         /// Human-readable failure reason.
         reason: String,
     },
+    /// Unknown `--net` mode string.
+    #[error("invalid network mode `{0}` (expected none, mock, or host)")]
+    InvalidNetMode(String),
+}
+
+impl LinuxUserConfigError {
+    /// Return `true` when this error represents a sandbox policy denial.
+    #[must_use]
+    pub const fn is_sandbox_denial(&self) -> bool {
+        matches!(self, Self::DeniedBySandbox)
+    }
 }
 
 /// Live consumer of guest `stdout` / `stderr` bytes (in addition to buffered capture).
@@ -290,6 +361,9 @@ impl LinuxUserEnv {
     /// combination or the sysroot cannot be canonicalized as a directory.
     pub fn apply_config(&mut self, config: &LinuxUserConfig) -> Result<(), LinuxUserConfigError> {
         config.validate()?;
+        if config.policy == HostFsPolicy::DeniedBySandbox && self.net.mode == LinuxNetMode::Host {
+            return Err(LinuxUserConfigError::DeniedBySandbox);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.fs.host = match &config.host_fs {
@@ -303,6 +377,11 @@ impl LinuxUserEnv {
             };
         }
         self.host_fs_mode = config.host_fs.clone();
+        self.sandbox_policy = config.policy;
+        if config.policy == HostFsPolicy::DeniedBySandbox {
+            self.secure = true;
+            self.net.allow_disabled_unix_socketpair = false;
+        }
         Ok(())
     }
 
@@ -310,6 +389,182 @@ impl LinuxUserEnv {
     #[must_use]
     pub const fn host_fs_mode(&self) -> &HostFsMode {
         &self.host_fs_mode
+    }
+
+    /// Configure the guest networking mode (`Disabled`, `Mock`, or `Host`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`LinuxUserConfigError::DeniedBySandbox`] when `Host` is requested under
+    /// [`HostFsPolicy::DeniedBySandbox`], or [`LinuxUserConfigError::UnsupportedTarget`] on `wasm32`.
+    pub fn set_net_mode(&mut self, mode: LinuxNetMode) -> Result<(), LinuxUserConfigError> {
+        if mode == LinuxNetMode::Host {
+            if self.sandbox_policy == HostFsPolicy::DeniedBySandbox || self.secure {
+                return Err(LinuxUserConfigError::DeniedBySandbox);
+            }
+            if cfg!(target_arch = "wasm32") {
+                return Err(LinuxUserConfigError::UnsupportedTarget);
+            }
+        }
+        self.net.mode = mode;
+        Ok(())
+    }
+
+    /// Return the active [`LinuxNetMode`].
+    #[must_use]
+    pub const fn net_mode(&self) -> LinuxNetMode {
+        self.net.mode
+    }
+
+    /// Explicitly allow or deny in-process `AF_UNIX` `socketpair` while `net_mode == Disabled`.
+    ///
+    /// Always defaults to `false` (strict fail-closed). Fails closed with
+    /// [`LinuxUserConfigError::DeniedBySandbox`] when `allow == true` under secure mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxUserConfigError::DeniedBySandbox`] if enabling under sandbox denial.
+    pub fn set_allow_local_socketpair(&mut self, allow: bool) -> Result<(), LinuxUserConfigError> {
+        if allow && (self.sandbox_policy == HostFsPolicy::DeniedBySandbox || self.secure) {
+            return Err(LinuxUserConfigError::DeniedBySandbox);
+        }
+        self.net.allow_disabled_unix_socketpair = allow;
+        Ok(())
+    }
+
+    /// Apply hard resource and determinism limits ([`UntrustedLimits`]).
+    pub fn set_limits(&mut self, limits: UntrustedLimits) {
+        self.limits = limits;
+        self.deadline.reset();
+        if let Some(ref mut vfs) = self.fs.cow_vfs {
+            vfs.set_max_bytes(limits.max_vfs_bytes);
+        }
+    }
+
+    /// Borrow the active [`UntrustedLimits`].
+    #[must_use]
+    pub const fn limits(&self) -> &UntrustedLimits {
+        &self.limits
+    }
+
+    /// Arm the internal wall-clock/step deadline tracker starting at the current point.
+    pub fn start_deadline(&mut self) {
+        self.deadline.arm(0);
+    }
+
+    /// Mount a bounded in-memory [`CowVfs`] overlay (over any read-only host sysroot or standalone).
+    pub fn mount_cow_vfs(&mut self, mut vfs: CowVfs) {
+        vfs.ensure_standard_devices();
+        let cap = vfs.max_bytes().min(self.limits.max_vfs_bytes);
+        vfs.set_max_bytes(cap);
+        self.fs.cow_vfs = Some(vfs);
+    }
+
+    /// Borrow the mounted [`CowVfs`], if one has been mounted.
+    #[must_use]
+    pub const fn cow_vfs(&self) -> Option<&CowVfs> {
+        self.fs.cow_vfs.as_ref()
+    }
+
+    /// Mutably borrow the mounted [`CowVfs`], initializing a bounded overlay if none exists yet.
+    pub fn cow_vfs_mut(&mut self) -> &mut CowVfs {
+        let cap = self.limits.max_vfs_bytes;
+        self.fs.cow_vfs.get_or_insert_with(|| CowVfs::new(cap))
+    }
+
+    /// Load a `.tar`, `.tar.gz`/`.tgz`, or OCI image tarball from memory and mount it as the active [`CowVfs`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VfsError`] on path traversal, symlink escape, quota overflow, or invalid archive.
+    pub fn load_rootfs_tar(
+        &mut self,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<RootfsLoadReport, VfsError> {
+        let cap = max_bytes.min(self.limits.max_vfs_bytes);
+        let (vfs, report) = load_rootfs_tar(bytes, cap)?;
+        if let Some(ref wd) = report.oci_workdir {
+            self.cwd = crate::linux_user_vfs::normalize_vfs_path(wd);
+        }
+        self.fs.cow_vfs = Some(vfs);
+        Ok(report)
+    }
+
+    /// Load a `.tar`, `.tar.gz`/`.tgz`, or OCI image tarball from host file `path` and mount it as the active [`CowVfs`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VfsError`] on I/O error, path traversal, symlink escape, quota overflow, or `wasm32`.
+    pub fn load_rootfs_tar_path(
+        &mut self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<RootfsLoadReport, VfsError> {
+        let cap = max_bytes.min(self.limits.max_vfs_bytes);
+        let (vfs, report) = load_rootfs_tar_path(path, cap)?;
+        if let Some(ref wd) = report.oci_workdir {
+            self.cwd = crate::linux_user_vfs::normalize_vfs_path(wd);
+        }
+        self.fs.cow_vfs = Some(vfs);
+        Ok(report)
+    }
+
+    /// Read a guest file from the active filesystem view (`CowVfs`, virtual files, or confined sysroot).
+    #[must_use]
+    pub fn read_guest_file(&self, path: &str) -> Option<Vec<u8>> {
+        let abs = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        if let Ok(bytes) = self.fs.read_whole_file(&abs) {
+            return Some(bytes);
+        }
+        None
+    }
+
+    /// Set the guest working directory (`getcwd` / relative path base).
+    pub fn set_cwd(&mut self, cwd: &str) {
+        self.cwd = crate::linux_user_vfs::normalize_vfs_path(cwd);
+    }
+
+    /// Return the current guest working directory.
+    #[must_use]
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// Attach or detach a [`crate::SyscallHook`] intercepting guest syscalls and mock sockets.
+    pub fn set_syscall_hook(&mut self, hook: Option<SharedSyscallHook>) {
+        self.syscall_hook.set(hook);
+    }
+
+    /// Enable (when `max_entries > 0`) or disable (`0`) the structured syscall trace log.
+    pub fn set_syscall_trace_limit(&mut self, max_entries: usize) {
+        self.syscall_trace_limit = max_entries;
+    }
+
+    /// Borrow recorded structured syscall trace entries.
+    #[must_use]
+    pub fn syscall_trace(&self) -> &[SyscallTraceEntry] {
+        &self.syscall_trace
+    }
+
+    /// Clear all recorded syscall trace entries.
+    pub fn clear_syscall_trace(&mut self) {
+        self.syscall_trace.clear();
+    }
+
+    /// Borrow recorded `LinuxNetMode::Mock` socket events.
+    #[must_use]
+    pub fn mock_net_events(&self) -> &[MockNetEvent] {
+        &self.net.mock_events
+    }
+
+    /// Clear recorded `LinuxNetMode::Mock` socket events.
+    pub fn clear_mock_net_events(&mut self) {
+        self.net.mock_events.clear();
     }
 
     /// Register an in-memory read-only guest file visible to `openat`/`stat`/`mmap` and to the

@@ -15,39 +15,57 @@
     not(target_family = "wasm")
 ))]
 
-use cit::{
-    BranchPatchKind, PatchableHookSite, TrapSiteRecord, emit_patchable_hook_site,
-    emit_patchable_x86_jmp_rel32,
-};
+use cit::{BranchPatchKind, PatchableHookSite, TrapSiteRecord, emit_patchable_hook_site};
 #[cfg(test)]
 use gndli_lift::BasicBlock;
-use gndli_sleigh::{ContextState, IsaInfo, PcodeOp};
+#[cfg(test)]
+use gndli_sleigh::IsaInfo;
+use gndli_sleigh::PcodeOp;
 
-use crate::abi::{
-    GUEST_PAGE_OFFSET_MASK, GUEST_PAGE_SIZE, GUEST_PAGE_TAG_MASK, JitExitReason, STORE_STATUS_SMC,
-    ctx_off, helper_off, tlb_off,
-};
+use crate::abi::{JitExitReason, ctx_off, helper_off};
 use crate::error::JitError;
 use crate::pcode_opt::{
-    BranchTarget, LowerPolicy, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp,
-    OptOperand, OptOptions, UndoSlot, optimize_decoded_with_policy,
+    BranchTarget, MAX_UNDO_SLOTS, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand,
 };
-use crate::tier1_cache::{RegValCache, Tier1CompiledMeta, Tier1Scratch};
+#[cfg(test)]
+use crate::pcode_opt::{LowerPolicy, OptOptions};
+use crate::tier1_cache::{
+    ColdDirectX64, RegValCache, Tier1CompiledMeta, Tier1Scratch, try_emit_fused_cmp_cc,
+    unique_dead_after,
+};
+pub(crate) use crate::tier1_x86_cold::finalize_tier1_relocs_slice;
+pub(super) use crate::tier1_x86_cold::{
+    emit_check_store_status, emit_commit_counts, emit_probe_read_tlb_rsi, emit_probe_write_tlb_rsi,
+    emit_restore_undo, emit_store_next_pc,
+};
 use crate::tier1_x86_ext::{
-    DynExitCtx, emit_alu, emit_arm_branch_ind, emit_branch_ind, emit_div_rem, emit_div128,
-    emit_load_ram_pair, emit_store_ram_pair, emit_store_ram_quad, emit_store_ram_span,
-    emit_zero_cache_line,
+    CallOtherEmitArgs, CsrEmitArgs, DynExitCtx, MemEmitCtx, emit_alu, emit_arm_branch_ind,
+    emit_branch_ind, emit_callother_inline, emit_csr_access, emit_div_rem, emit_div128,
+    emit_load_ram, emit_load_ram_pair, emit_store_ram, emit_store_ram_pair, emit_store_ram_quad,
+    emit_store_ram_span, emit_zero_cache_line,
 };
 use crate::x86_asm::{Cc, Label, Reg, X64Asm};
 
-/// Fixed stack frame allocation (`16 * 8` undo slots + `16` bytes `smc_pending`/pad = `144` bytes).
+/// Fixed stack frame allocation (`16 * 8` undo slots + `8` B `smc_pending`/pad + `16` B cold
+/// `R10`/`R11` spill slots + `24` B pinned `g2..g4` slots = `176` bytes).
 ///
 /// With 5 callee-saved pushes (`r12, r13, r14, rbx, r15` = `40` B) + return address (`8` B),
-/// `48 + 144 = 192` is a multiple of 16, maintaining SysV ABI stack alignment before every `call`.
-pub(super) const FRAME_BYTES: i32 = (MAX_UNDO_SLOTS as i32) * 8 + 16;
+/// `48 + 176 = 224` is a multiple of 16, maintaining SysV ABI stack alignment before every `call`.
+pub(super) const FRAME_BYTES: i32 = (MAX_UNDO_SLOTS as i32) * 8 + 48;
 
 /// Stack offset of the `u32` `smc_pending` flag (`[rsp + 128]`).
 pub(super) const SMC_PENDING_OFF: i32 = (MAX_UNDO_SLOTS as i32) * 8;
+
+/// Stack offsets for cold-path preservation of caller-saved `RegValCache` slots `R10` and `R11`.
+pub(super) const SAVED_R10_OFF: i32 = SMC_PENDING_OFF + 8;
+pub(super) const SAVED_R11_OFF: i32 = SMC_PENDING_OFF + 16;
+
+/// Stack offsets holding pinned `CallConv::Tail` guest GPRs `g2, g3, g4` across helper calls.
+pub(crate) const PIN_STACK_OFFS: [i32; 3] = [
+    SMC_PENDING_OFF + 24,
+    SMC_PENDING_OFF + 32,
+    SMC_PENDING_OFF + 40,
+];
 
 /// Pending 8-byte patchable exit-jump placeholder emitted by Tier-1 `x86_64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +93,8 @@ pub(crate) struct ResolvedChainExit {
     pub(crate) kind: BranchPatchKind,
     /// Byte offset inside the published slot of the fallback exit stub.
     pub(crate) fallback_offset: usize,
+    /// `true` when emitted pre-linked straight to an already-published successor (or self-loop).
+    pub(crate) prelinked: bool,
 }
 
 /// Compiled Tier-1 machine-code artifact ready to publish into `cit::JitPageArena`.
@@ -88,39 +108,6 @@ pub(crate) struct Tier1Artifact {
     pub(crate) trap_sites: Vec<TrapSiteRecord>,
 }
 
-/// Finalizes all pending patchable exit jumps from borrowed code/exit slices into a staging slice.
-pub(crate) fn finalize_tier1_relocs_slice(
-    dst: &mut [u8],
-    rx_ptr: *const u8,
-    code: &[u8],
-    pending_exits: &[PendingChainExit],
-) -> Result<Vec<ResolvedChainExit>, JitError> {
-    dst.copy_from_slice(code);
-    let rx_base = rx_ptr.addr();
-    let mut resolved = Vec::with_capacity(pending_exits.len());
-    for exit in pending_exits {
-        let slice = dst
-            .get_mut(exit.placeholder_off..exit.placeholder_off + 8)
-            .ok_or_else(|| {
-                JitError::Reloc("tier1 chain placeholder exceeds slot length".to_string())
-            })?;
-        let site = emit_patchable_x86_jmp_rel32(
-            slice,
-            rx_base.wrapping_add(exit.placeholder_off),
-            rx_base.wrapping_add(exit.fallback_off),
-        )
-        .map_err(|err| JitError::Chain(err.to_string()))?;
-        resolved.push(ResolvedChainExit {
-            target_pc: exit.target_pc,
-            target_ctx_w0_xor: exit.target_ctx_w0_xor,
-            patch_offset: exit.placeholder_off + site.patch_offset,
-            kind: site.kind,
-            fallback_offset: exit.fallback_off,
-        });
-    }
-    Ok(resolved)
-}
-
 /// Finalizes all pending patchable exit jumps inside a `try_alloc_exec_with_class` staging slice.
 #[cfg(test)]
 pub(crate) fn finalize_tier1_relocs(
@@ -128,7 +115,7 @@ pub(crate) fn finalize_tier1_relocs(
     rx_ptr: *const u8,
     artifact: &Tier1Artifact,
 ) -> Result<Vec<ResolvedChainExit>, JitError> {
-    finalize_tier1_relocs_slice(dst, rx_ptr, &artifact.code, &artifact.pending_exits)
+    finalize_tier1_relocs_slice(dst, rx_ptr, &artifact.code, &artifact.pending_exits, &[])
 }
 
 /// Compiles `block` to `x86_64` Tier-1 baseline machine code.
@@ -161,42 +148,42 @@ pub(crate) fn compile_tier1_x86(
     compile_opt_tier1_x86(opt)
 }
 
-/// Optimizes `scratch.insts` and compiles directly into `scratch` with zero `Vec<u8>` code copies.
+/// Compiles a pre-optimized [`OptBlock`] directly into `scratch` with zero `Vec<u8>` code copies.
 ///
 /// Elides entry `REGS_LEN`/`UNIQUE_LEN` bounds checks because `JitEngine` statically sizes both
 /// buffers to at least `JitCodeCache::max_{regs,unique}_bytes()` before every invocation.
-pub(crate) fn compile_tier1_scratch_insts(
+pub(crate) fn compile_tier1_scratch_opt(
     scratch: &mut Tier1Scratch,
-    entry_ctx: ContextState,
-    byte_len: u64,
-    isa: &IsaInfo,
-    policy: LowerPolicy,
+    opt: &OptBlock,
     need_trap_sites: bool,
+    pinned_abi: crate::pinned_abi::PinnedGprAbi,
+    ras_hints: &gndli_core::FastMap<u64, crate::tier2_ras::RasSiteHint>,
+    huge_shift: u8,
 ) -> Result<Tier1CompiledMeta, JitError> {
-    let entry_pc = scratch.insts.first().map_or(0, |i| i.addr.offset);
-    let opt = optimize_decoded_with_policy(
-        &scratch.insts,
-        entry_ctx,
-        byte_len,
-        isa,
-        OptOptions::default(),
-        policy,
-    )
-    .ok_or(JitError::UnsupportedBlock {
-        pc: entry_pc,
-        reason: "block ineligible for tier1 x86_64",
-    })?;
     if !opt.has_compilable_prefix {
         return Err(JitError::UnsupportedBlock {
-            pc: entry_pc,
+            pc: opt.entry_pc,
             reason: "leading instruction requires tier0 fallback",
         });
     }
-    let hook_site = compile_opt_tier1_x86_into(&opt, scratch, false, need_trap_sites)?;
+    let hook_site = compile_opt_tier1_x86_into(
+        opt,
+        scratch,
+        false,
+        need_trap_sites,
+        pinned_abi,
+        ras_hints,
+        huge_shift,
+    )?;
+    let min_regs_bytes = if pinned_abi.is_active() {
+        opt.min_regs_bytes.max(pinned_abi.min_regs_bytes)
+    } else {
+        opt.min_regs_bytes
+    };
     Ok(Tier1CompiledMeta {
         insn_count: opt.insts.len() as u16,
         opt_op_count: opt.opt_op_count,
-        min_regs_bytes: opt.min_regs_bytes,
+        min_regs_bytes,
         min_unique_bytes: opt.min_unique_bytes,
         hook_site,
     })
@@ -207,7 +194,16 @@ pub(crate) fn compile_tier1_scratch_insts(
 #[cfg(test)]
 pub(crate) fn compile_opt_tier1_x86(opt: OptBlock) -> Result<Tier1Artifact, JitError> {
     let mut scratch = Tier1Scratch::default();
-    let hook_site = compile_opt_tier1_x86_into(&opt, &mut scratch, true, true)?;
+    let empty_ras = gndli_core::new_fast_map();
+    let hook_site = compile_opt_tier1_x86_into(
+        &opt,
+        &mut scratch,
+        true,
+        true,
+        crate::pinned_abi::PinnedGprAbi::NONE,
+        &empty_ras,
+        0,
+    )?;
     Ok(Tier1Artifact {
         code: scratch.asm.code().to_vec(),
         opt,
@@ -219,7 +215,7 @@ pub(crate) fn compile_opt_tier1_x86(opt: OptBlock) -> Result<Tier1Artifact, JitE
 
 /// Restores `RSP` and all 5 callee-saved registers pushed by the Tier-1 `x86_64` prologue.
 #[inline]
-pub(super) fn emit_epilogue_pops(asm: &mut X64Asm) {
+pub(crate) fn emit_epilogue_pops(asm: &mut X64Asm) {
     asm.add_ri(Reg::Rsp, FRAME_BYTES);
     asm.pop(Reg::R15);
     asm.pop(Reg::Rbx);
@@ -233,8 +229,12 @@ fn compile_opt_tier1_x86_into(
     scratch: &mut Tier1Scratch,
     check_bounds: bool,
     need_trap_sites: bool,
+    pinned_abi: crate::pinned_abi::PinnedGprAbi,
+    ras_hints: &gndli_core::FastMap<u64, crate::tier2_ras::RasSiteHint>,
+    huge_shift: u8,
 ) -> Result<PatchableHookSite, JitError> {
     let has_popcnt = std::is_x86_feature_detected!("popcnt");
+    let pinned_active = pinned_abi.is_active();
     scratch.asm.reset();
     scratch.cold_direct.clear();
     scratch.cold_bailouts.clear();
@@ -245,6 +245,7 @@ fn compile_opt_tier1_x86_into(
     let budget_exit_lbl = asm.new_label();
     let bounds_bail_lbl = check_bounds.then(|| asm.new_label());
     let epilogue_lbl = asm.new_label();
+    let epilogue_no_flush_lbl = asm.new_label();
     let smc_exit_lbl = asm.new_label();
 
     let block_has_store = opt.insts.iter().any(|i| {
@@ -265,6 +266,13 @@ fn compile_opt_tier1_x86_into(
     asm.push(Reg::R15);
     asm.sub_ri(Reg::Rsp, FRAME_BYTES);
     asm.mov_rr(Reg::R12, Reg::Rdi);
+    if pinned_active {
+        asm.mov_rr(Reg::Rbx, Reg::Rsi);
+        asm.mov_rr(Reg::R15, Reg::Rdx);
+        asm.store_u(Reg::Rsp, PIN_STACK_OFFS[0], Reg::Rcx, 8);
+        asm.store_u(Reg::Rsp, PIN_STACK_OFFS[1], Reg::R8, 8);
+        asm.store_u(Reg::Rsp, PIN_STACK_OFFS[2], Reg::R9, 8);
+    }
     asm.load_u(Reg::R13, Reg::R12, ctx_off::REGS_PTR as i32, 8);
     if opt.min_unique_bytes > 0 {
         asm.load_u(Reg::R14, Reg::R12, ctx_off::UNIQUE_PTR as i32, 8);
@@ -316,10 +324,14 @@ fn compile_opt_tier1_x86_into(
         cold_bailouts: &mut scratch.cold_bailouts,
         op_labels: &mut scratch.op_labels,
         op_is_target: &mut scratch.op_is_target,
-        cache: RegValCache::new(),
+        cache: RegValCache::with_pinned_abi(pinned_abi),
+        ras_hints,
         epilogue_lbl,
+        epilogue_no_flush_lbl,
         smc_exit_lbl,
         has_popcnt,
+        fast_tlb: !check_bounds,
+        huge_shift: if check_bounds { 0 } else { huge_shift },
     };
 
     for inst in &opt.insts {
@@ -339,52 +351,87 @@ fn compile_opt_tier1_x86_into(
         }
     }
 
-    // Normal fall-through exit (chainable unless trailing instruction bailed out).
+    // Normal fall-through exit (chainable unless trailing instruction bailed out; any trailing
+    // store already checked `SMC_PENDING_OFF` at the end of `emit_inst`).
     if let Some(tail) = opt.insts.last()
         && matches!(tail.kind, OptInstKind::Ops { .. })
     {
         let ft_lbl = asm.new_label();
         asm.jmp(ft_lbl);
-        scratch.cold_direct.push((
-            ft_lbl,
-            opt.fallthrough_pc,
-            opt.fallthrough_ctx_w0,
-            opt.insts.len() as u32,
-        ));
+        scratch.cold_direct.push(ColdDirectX64 {
+            label: ft_lbl,
+            target_pc: opt.fallthrough_pc,
+            ctx_w0: opt.fallthrough_ctx_w0,
+            retired: opt.insts.len() as u32,
+            check_smc: false,
+            ras_call: None,
+        });
     }
 
+    // Always guard RAS pushes on the live `IBTC_CTX_W0` (ring entries carry no context).
+    let ras_ctx_check = Some(opt.entry_ctx.words[0]);
+
     // --- Cold direct-chainable exit stubs ---
-    for &(lbl, target_pc, ctx_w0, retired) in &scratch.cold_direct {
-        asm.bind(lbl);
-        emit_commit_counts(asm, retired);
-        asm.mov_ri64(Reg::Rax, target_pc);
-        asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
-        asm.store_m32_imm(Reg::R12, ctx_off::NEXT_CTX_W0 as i32, ctx_w0);
-        // Never chain across an SMC event so the dispatcher immediately invalidates stale code.
-        if block_has_store {
-            asm.cmp_m32_imm(Reg::Rsp, SMC_PENDING_OFF, 0);
-            asm.jcc(Cc::Ne, smc_exit_lbl);
-        }
-        // Stop deterministically when budget hits zero.
+    for &exit in &scratch.cold_direct {
+        asm.bind(exit.label);
+        emit_commit_counts(asm, exit.retired, pinned_active);
         let chain_budget_zero = asm.new_label();
-        asm.cmp_m64_imm(Reg::R12, ctx_off::ICOUNT_BUDGET as i32, 0);
-        asm.jcc(Cc::E, chain_budget_zero);
-        // Restore uniform SysV ABI frame with rdi = ctx and execute patchable tail-jump.
-        asm.mov_rr(Reg::Rdi, Reg::R12);
+        let smc_stub = exit.check_smc.then(|| asm.new_label());
+        if let Some(smc_lbl) = smc_stub {
+            // Never chain across an SMC event so the dispatcher immediately invalidates stale code.
+            asm.cmp_m32_imm(Reg::Rsp, SMC_PENDING_OFF, 0);
+            asm.jcc(Cc::Ne, smc_lbl);
+        }
+        if let Some((ft_pc, site_id)) = exit.ras_call {
+            crate::tier2_ras::emit_tier1_x86_ras_push(asm, ft_pc, site_id, ras_ctx_check);
+        }
+        if smc_stub.is_some() || exit.ras_call.is_some() || exit.retired == 0 {
+            asm.cmp_m64_imm(Reg::R12, ctx_off::ICOUNT_BUDGET as i32, 0);
+            asm.jcc(Cc::E, chain_budget_zero);
+        } else {
+            // `sub [r12 + ICOUNT_BUDGET], retired` already set ZF iff `ICOUNT_BUDGET == 0`.
+            asm.jcc(Cc::E, chain_budget_zero);
+        }
+        // Restore uniform `CallConv::Tail` frame with `(rdi=ctx, rsi..r9=g0..g4)` and tail-jump.
+        crate::pinned_abi::emit_x86_pinned_tail_args(asm, pinned_abi, PIN_STACK_OFFS);
         emit_epilogue_pops(asm);
         let placeholder_off = asm.nop_pad(8);
         let fallback_off = asm.offset();
-        asm.xor_r32(Reg::Rax, Reg::Rax); // JitExitReason::NextBlock = 0
-        asm.store_u(Reg::Rdi, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
-        asm.ret();
+        asm.mov_ri64(Reg::Rax, exit.target_pc);
+        asm.store_u(Reg::Rdi, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
+        asm.store_m32_imm(Reg::Rdi, ctx_off::NEXT_CTX_W0 as i32, exit.ctx_w0);
+        if pinned_active {
+            asm.load_u(
+                Reg::Rax,
+                Reg::Rdi,
+                crate::abi::shadow_frame_off::PINNED_EXIT_TRAMP as i32,
+                8,
+            );
+            asm.jmp_r(Reg::Rax);
+        } else {
+            asm.xor_r32(Reg::Rax, Reg::Rax); // JitExitReason::NextBlock = 0
+            asm.store_u(Reg::Rdi, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
+            asm.ret();
+        }
         scratch.pending_exits.push(PendingChainExit {
-            target_pc,
-            target_ctx_w0_xor: ctx_w0 ^ opt.entry_ctx.words[0],
+            target_pc: exit.target_pc,
+            target_ctx_w0_xor: exit.ctx_w0 ^ opt.entry_ctx.words[0],
             placeholder_off,
             fallback_off,
         });
 
+        if let Some(smc_lbl) = smc_stub {
+            asm.bind(smc_lbl);
+            asm.mov_ri64(Reg::Rax, exit.target_pc);
+            asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
+            asm.store_m32_imm(Reg::R12, ctx_off::NEXT_CTX_W0 as i32, exit.ctx_w0);
+            asm.jmp(smc_exit_lbl);
+        }
+
         asm.bind(chain_budget_zero);
+        asm.mov_ri64(Reg::Rax, exit.target_pc);
+        asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
+        asm.store_m32_imm(Reg::R12, ctx_off::NEXT_CTX_W0 as i32, exit.ctx_w0);
         asm.mov_ri32(Reg::Rax, JitExitReason::BudgetExhausted as u32);
         asm.store_u(Reg::R12, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
         asm.jmp(epilogue_lbl);
@@ -393,7 +440,7 @@ fn compile_opt_tier1_x86_into(
     // --- Cold bailout stubs ---
     for &(lbl, inst_pc, ctx_w0, retired) in &scratch.cold_bailouts {
         asm.bind(lbl);
-        emit_commit_counts(asm, retired);
+        emit_commit_counts(asm, retired, pinned_active);
         asm.mov_ri64(Reg::Rax, inst_pc);
         asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
         asm.store_m32_imm(Reg::R12, ctx_off::NEXT_CTX_W0 as i32, ctx_w0);
@@ -436,8 +483,10 @@ fn compile_opt_tier1_x86_into(
     asm.store_u(Reg::R12, ctx_off::EXIT_REASON as i32, Reg::Rax, 4);
     asm.jmp(epilogue_lbl);
 
-    // --- Common epilogue (returns eax) ---
+    // --- Common epilogue (flushes pinned GPRs to `regs_ptr`, returns eax) ---
     asm.bind(epilogue_lbl);
+    crate::pinned_abi::emit_x86_pinned_flush_all(asm, pinned_abi, PIN_STACK_OFFS);
+    asm.bind(epilogue_no_flush_lbl);
     emit_epilogue_pops(asm);
     asm.ret();
 
@@ -453,14 +502,18 @@ fn compile_opt_tier1_x86_into(
 }
 
 struct EmitState<'a> {
-    cold_direct: &'a mut Vec<(Label, u64, u32, u32)>,
+    cold_direct: &'a mut Vec<ColdDirectX64>,
     cold_bailouts: &'a mut Vec<(Label, u64, u32, u32)>,
     op_labels: &'a mut Vec<Label>,
     op_is_target: &'a mut Vec<bool>,
     cache: RegValCache,
+    ras_hints: &'a gndli_core::FastMap<u64, crate::tier2_ras::RasSiteHint>,
     epilogue_lbl: Label,
+    epilogue_no_flush_lbl: Label,
     smc_exit_lbl: Label,
     has_popcnt: bool,
+    fast_tlb: bool,
+    huge_shift: u8,
 }
 
 fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitState<'_>) {
@@ -560,13 +613,60 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
     let mut used_fault_rollback = false;
     let mut used_bail_rollback = false;
 
-    for (op_idx, &op) in ops.iter().enumerate() {
+    let mut op_idx = 0usize;
+    while op_idx < ops.len() {
+        let op = ops[op_idx];
         if has_intra_branch {
             if state.op_is_target[op_idx] {
                 state.cache.invalidate_all();
             }
             asm.bind(state.op_labels[op_idx]);
         }
+        // Fuse compare/`BoolNegate` writing a dead `Unique` immediately consumed by `CBranch`.
+        if let OptOp::Alu {
+            op: cmp_op,
+            dst:
+                OptDest::Unique {
+                    offset: uoff,
+                    size: usz,
+                },
+            lhs,
+            rhs,
+        } = op
+            && op_idx + 1 < ops.len()
+            && !(has_intra_branch && state.op_is_target[op_idx + 1])
+            && let OptOp::CBranch {
+                target,
+                cond:
+                    OptOperand::Unique {
+                        offset: coff,
+                        size: csz,
+                    },
+            } = ops[op_idx + 1]
+            && uoff == coff
+            && usz == csz
+            && unique_dead_after(&ops[op_idx + 2..], uoff, usz)
+            && let Some(cc) = try_emit_fused_cmp_cc(asm, &mut state.cache, cmp_op, lhs, rhs)
+        {
+            match target {
+                BranchTarget::IntraOp(t) => asm.jcc(cc, state.op_labels[t]),
+                BranchTarget::ExternalPc(pc) => {
+                    let lbl = asm.new_label();
+                    asm.jcc(cc, lbl);
+                    state.cold_direct.push(ColdDirectX64 {
+                        label: lbl,
+                        target_pc: pc,
+                        ctx_w0: inst.next_ctx_w0,
+                        retired: retired_after,
+                        check_smc: *has_store,
+                        ras_call: None,
+                    });
+                }
+            }
+            op_idx += 2;
+            continue;
+        }
+        op_idx += 1;
         match op {
             OptOp::Alu {
                 op: opcode,
@@ -615,26 +715,23 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
             }
             OptOp::LoadRam { dst, addr } => {
                 used_fault_rollback = true;
-                emit_load_ram(
-                    asm,
-                    &mut state.cache,
-                    dst,
-                    addr,
-                    allow_wb,
-                    fault_rollback_lbl,
-                    inst.pc,
-                );
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_load_ram(asm, &mut state.cache, dst, addr, allow_wb, mctx);
             }
             OptOp::StoreRam { addr, val } => {
                 used_fault_rollback = true;
-                emit_store_ram(
-                    asm,
-                    &mut state.cache,
-                    addr,
-                    val,
-                    fault_rollback_lbl,
-                    inst.pc,
-                );
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_store_ram(asm, &mut state.cache, addr, val, mctx);
             }
             OptOp::LoadRamPair {
                 addr,
@@ -642,38 +739,40 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 dst_hi,
             } => {
                 used_fault_rollback = true;
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
                 emit_load_ram_pair(
                     asm,
                     &mut state.cache,
                     (dst_lo, dst_hi),
                     addr,
                     allow_wb,
-                    fault_rollback_lbl,
-                    inst.pc,
+                    mctx,
                 );
             }
             OptOp::StoreRamPair { addr, lo, hi } => {
                 used_fault_rollback = true;
-                emit_store_ram_pair(
-                    asm,
-                    &mut state.cache,
-                    addr,
-                    lo,
-                    hi,
-                    fault_rollback_lbl,
-                    inst.pc,
-                );
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_store_ram_pair(asm, &mut state.cache, addr, (lo, hi), mctx);
             }
             OptOp::StoreRamQuad { addr, words } => {
                 used_fault_rollback = true;
-                emit_store_ram_quad(
-                    asm,
-                    &mut state.cache,
-                    addr,
-                    words,
-                    fault_rollback_lbl,
-                    inst.pc,
-                );
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_store_ram_quad(asm, &mut state.cache, addr, words, mctx);
             }
             OptOp::StoreRamSpan {
                 addr,
@@ -681,15 +780,13 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 byte_len,
             } => {
                 used_fault_rollback = true;
-                emit_store_ram_span(
-                    asm,
-                    &mut state.cache,
-                    addr,
-                    src_unique,
-                    byte_len,
-                    fault_rollback_lbl,
-                    inst.pc,
-                );
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_store_ram_span(asm, &mut state.cache, addr, src_unique, byte_len, mctx);
             }
             OptOp::BailIfNonZero { cond } => {
                 used_bail_rollback = true;
@@ -738,13 +835,86 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                     (fault_rollback_lbl, inst.pc),
                 );
             }
-            OptOp::Float { .. } | OptOp::FloatExt { .. } | OptOp::VecFloat { .. } => {
+            OptOp::Float { .. }
+            | OptOp::FloatExt { .. }
+            | OptOp::VecFloat { .. }
+            | OptOp::RvvOp { .. }
+            | OptOp::AvxGather { .. }
+            | OptOp::VecInt { .. }
+            | OptOp::VecMem { .. } => {
                 used_bail_rollback = true;
                 asm.jmp(bail_rollback_lbl);
             }
+            OptOp::CallOtherInline {
+                inst_pc,
+                fallthrough_pc,
+                next_ctx_w0,
+            } => {
+                emit_callother_inline(
+                    asm,
+                    &mut state.cache,
+                    CallOtherEmitArgs {
+                        inst_pc,
+                        fallthrough_pc,
+                        next_ctx_w0,
+                        retired_before,
+                        epilogue_no_flush_lbl: state.epilogue_no_flush_lbl,
+                    },
+                );
+            }
+            OptOp::FastSysreg {
+                kind,
+                cap_mask,
+                dst,
+                val,
+            } => {
+                used_bail_rollback = true;
+                crate::tier1_x86_ext::emit_fast_sysreg(
+                    asm,
+                    &mut state.cache,
+                    crate::tier1_x86_ext::FastSysregEmitArgs {
+                        kind,
+                        cap_mask,
+                        dst,
+                        val,
+                        retired_before,
+                        allow_wb,
+                        bail_lbl: bail_rollback_lbl,
+                    },
+                );
+            }
+            OptOp::CsrAccess {
+                space,
+                byte_offset,
+                dst,
+                val,
+                size,
+            } => {
+                used_fault_rollback = true;
+                emit_csr_access(
+                    asm,
+                    &mut state.cache,
+                    CsrEmitArgs {
+                        space,
+                        byte_offset,
+                        dst,
+                        val,
+                        size,
+                        allow_wb,
+                        fault_lbl: fault_rollback_lbl,
+                        inst_pc: inst.pc,
+                    },
+                );
+            }
             OptOp::ZeroCacheLine { addr } => {
                 used_fault_rollback = true;
-                emit_zero_cache_line(asm, &mut state.cache, addr, fault_rollback_lbl, inst.pc);
+                let mctx = MemEmitCtx {
+                    fast_tlb: state.fast_tlb,
+                    huge_shift: state.huge_shift,
+                    fault_lbl: fault_rollback_lbl,
+                    inst_pc: inst.pc,
+                };
+                emit_zero_cache_line(asm, &mut state.cache, addr, mctx);
             }
             OptOp::LoadSpace { dst, space, addr } => {
                 used_fault_rollback = true;
@@ -799,9 +969,21 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 BranchTarget::ExternalPc(pc) => {
                     let lbl = asm.new_label();
                     asm.jmp(lbl);
-                    state
-                        .cold_direct
-                        .push((lbl, pc, inst.next_ctx_w0, retired_after));
+                    let ras_call = match state.ras_hints.get(&inst.pc).copied() {
+                        Some(crate::tier2_ras::RasSiteHint::Call {
+                            fallthrough_pc,
+                            site_id,
+                        }) => Some((fallthrough_pc, site_id)),
+                        _ => None,
+                    };
+                    state.cold_direct.push(ColdDirectX64 {
+                        label: lbl,
+                        target_pc: pc,
+                        ctx_w0: inst.next_ctx_w0,
+                        retired: retired_after,
+                        check_smc: *has_store,
+                        ras_call,
+                    });
                     state.cache.invalidate_all();
                 }
             },
@@ -818,24 +1000,34 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                     BranchTarget::ExternalPc(pc) => {
                         let lbl = asm.new_label();
                         asm.jcc(Cc::Ne, lbl);
-                        state
-                            .cold_direct
-                            .push((lbl, pc, inst.next_ctx_w0, retired_after));
+                        state.cold_direct.push(ColdDirectX64 {
+                            label: lbl,
+                            target_pc: pc,
+                            ctx_w0: inst.next_ctx_w0,
+                            retired: retired_after,
+                            check_smc: *has_store,
+                            ras_call: None,
+                        });
                     }
                 }
             }
             OptOp::BranchInd { target } => {
+                let pinned_abi = state.cache.pinned_abi();
+                let ras_hint = state.ras_hints.get(&inst.pc).copied();
                 emit_branch_ind(
                     asm,
                     &mut state.cache,
                     target,
                     DynExitCtx {
                         addr_mask: opt.addr_mask,
+                        entry_ctx_w0: opt.entry_ctx.words[0],
                         next_ctx_w0: inst.next_ctx_w0,
                         retired_after,
                         smc_exit_lbl: state.smc_exit_lbl,
                         epilogue_lbl: state.epilogue_lbl,
                         check_smc: *has_store,
+                        pinned_abi,
+                        ras_hint,
                     },
                 );
                 state.cache.invalidate_all();
@@ -845,6 +1037,8 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                 tmode,
                 tmode_bit,
             } => {
+                let pinned_abi = state.cache.pinned_abi();
+                let ras_hint = state.ras_hints.get(&inst.pc).copied();
                 emit_arm_branch_ind(
                     asm,
                     &mut state.cache,
@@ -853,11 +1047,14 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
                     tmode_bit,
                     DynExitCtx {
                         addr_mask: opt.addr_mask,
+                        entry_ctx_w0: opt.entry_ctx.words[0],
                         next_ctx_w0: inst.next_ctx_w0,
                         retired_after,
                         smc_exit_lbl: state.smc_exit_lbl,
                         epilogue_lbl: state.epilogue_lbl,
                         check_smc: *has_store,
+                        pinned_abi,
+                        ras_hint,
                     },
                 );
                 state.cache.invalidate_all();
@@ -873,11 +1070,12 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
     }
     state.cache.clear_uniques();
 
+    let pinned_active = state.cache.pinned_abi().is_active();
     if *has_store {
         let no_smc = asm.new_label();
         asm.cmp_m32_imm(Reg::Rsp, SMC_PENDING_OFF, 0);
         asm.jcc(Cc::E, no_smc);
-        emit_commit_counts(asm, retired_after);
+        emit_commit_counts(asm, retired_after, pinned_active);
         asm.mov_ri64(Reg::Rax, inst.fallthrough_pc);
         asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
         asm.store_m32_imm(Reg::R12, ctx_off::NEXT_CTX_W0 as i32, inst.next_ctx_w0);
@@ -890,8 +1088,8 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
         asm.jmp(skip_handlers);
         if used_fault_rollback {
             asm.bind(fault_rollback_lbl);
-            emit_restore_undo(asm, undo_slots);
-            emit_commit_counts(asm, retired_before);
+            emit_restore_undo(asm, &state.cache, undo_slots);
+            emit_commit_counts(asm, retired_before, pinned_active);
             asm.mov_ri64(Reg::Rdx, inst.pc);
             asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rdx, 8);
             asm.store_m32_imm(
@@ -904,7 +1102,7 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
         }
         if used_bail_rollback {
             asm.bind(bail_rollback_lbl);
-            emit_restore_undo(asm, undo_slots);
+            emit_restore_undo(asm, &state.cache, undo_slots);
             let lbl = asm.new_label();
             asm.jmp(lbl);
             state
@@ -913,153 +1111,4 @@ fn emit_inst(asm: &mut X64Asm, inst: &OptInst, opt: &OptBlock, state: &mut EmitS
         }
         asm.bind(skip_handlers);
     }
-}
-
-pub(super) fn emit_commit_counts(asm: &mut X64Asm, retired: u32) {
-    if retired == 0 {
-        return;
-    }
-    asm.add_m64_imm(Reg::R12, ctx_off::INSNS_EXECUTED as i32, retired as i32);
-    asm.sub_m64_imm(Reg::R12, ctx_off::ICOUNT_BUDGET as i32, retired as i32);
-}
-
-fn emit_restore_undo(asm: &mut X64Asm, undo_slots: &[UndoSlot]) {
-    for (u_idx, slot) in undo_slots.iter().enumerate().rev() {
-        asm.load_u(Reg::Rcx, Reg::Rsp, (u_idx as i32) * 8, 8);
-        asm.store_u(Reg::R13, slot.reg_offset as i32, Reg::Rcx, slot.size);
-    }
-}
-
-pub(super) fn emit_check_store_status(asm: &mut X64Asm, fault_lbl: Label) {
-    let ok_lbl = asm.new_label();
-    asm.test_r32(Reg::Rax, Reg::Rax);
-    asm.jcc(Cc::E, ok_lbl);
-    asm.zext_in_place(Reg::Rax, 4);
-    asm.cmp_ri(Reg::Rax, STORE_STATUS_SMC as i32);
-    asm.jcc(Cc::Ne, fault_lbl);
-    asm.store_m32_imm(Reg::Rsp, SMC_PENDING_OFF, 1);
-    asm.bind(ok_lbl);
-}
-
-/// Records `inst_pc` into `ctx.next_pc` before invoking a cold memory helper (clobbers `RAX`).
-#[inline]
-pub(super) fn emit_store_next_pc(asm: &mut X64Asm, inst_pc: u64) {
-    asm.mov_ri64(Reg::Rax, inst_pc);
-    asm.store_u(Reg::R12, ctx_off::NEXT_PC as i32, Reg::Rax, 8);
-}
-
-pub(super) fn emit_probe_read_tlb_rsi(asm: &mut X64Asm, slow_lbl: Label) {
-    asm.load_u(Reg::Rdx, Reg::R12, ctx_off::TLB_READ as i32, 8);
-    asm.test_rr(Reg::Rdx, Reg::Rdx);
-    asm.jcc(Cc::E, slow_lbl);
-    asm.mov_rr(Reg::Rcx, Reg::Rsi);
-    asm.shr_imm(Reg::Rcx, 12);
-    asm.load_u(Reg::R8, Reg::R12, ctx_off::TLB_MASK as i32, 8);
-    asm.and_rr(Reg::Rcx, Reg::R8);
-    asm.shl_imm(Reg::Rcx, 4);
-    asm.add_rr(Reg::Rdx, Reg::Rcx);
-    asm.mov_rr(Reg::R8, Reg::Rsi);
-    asm.and_ri(Reg::R8, GUEST_PAGE_TAG_MASK as i32);
-    asm.cmp_m64_r(Reg::Rdx, tlb_off::TAG as i32, Reg::R8);
-    asm.jcc(Cc::Ne, slow_lbl);
-    asm.load_u(Reg::Rdx, Reg::Rdx, tlb_off::ADDEND as i32, 8);
-    asm.add_rr(Reg::Rdx, Reg::Rsi);
-}
-
-pub(super) fn emit_probe_write_tlb_rsi(asm: &mut X64Asm, slow_lbl: Label) {
-    asm.load_u(Reg::Rdx, Reg::R12, ctx_off::TLB_WRITE as i32, 8);
-    asm.test_rr(Reg::Rdx, Reg::Rdx);
-    asm.jcc(Cc::E, slow_lbl);
-    asm.mov_rr(Reg::Rcx, Reg::Rsi);
-    asm.shr_imm(Reg::Rcx, 12);
-    asm.load_u(Reg::R8, Reg::R12, ctx_off::TLB_MASK as i32, 8);
-    asm.and_rr(Reg::Rcx, Reg::R8);
-    asm.shl_imm(Reg::Rcx, 4);
-    asm.add_rr(Reg::Rdx, Reg::Rcx);
-    asm.mov_rr(Reg::R8, Reg::Rsi);
-    asm.and_ri(Reg::R8, GUEST_PAGE_TAG_MASK as i32);
-    asm.cmp_m64_r(Reg::Rdx, tlb_off::TAG as i32, Reg::R8);
-    asm.jcc(Cc::Ne, slow_lbl);
-    asm.load_u(Reg::Rdx, Reg::Rdx, tlb_off::ADDEND as i32, 8);
-    asm.add_rr(Reg::Rdx, Reg::Rsi);
-}
-
-fn emit_load_ram(
-    asm: &mut X64Asm,
-    cache: &mut RegValCache,
-    dst: OptDest,
-    addr: OptOperand,
-    allow_wb: bool,
-    fault_lbl: Label,
-    inst_pc: u64,
-) {
-    let size = dst.size();
-    let slow_lbl = asm.new_label();
-    let done_lbl = asm.new_label();
-
-    // rsi = guest_addr (preserved in arg2 register for slow-path call).
-    cache.load(asm, Reg::Rsi, addr);
-    cache.before_possible_call(asm);
-    if size > 1 {
-        asm.mov_rr(Reg::Rcx, Reg::Rsi);
-        asm.and_ri(Reg::Rcx, GUEST_PAGE_OFFSET_MASK as i32);
-        asm.cmp_ri(Reg::Rcx, (GUEST_PAGE_SIZE - u64::from(size)) as i32);
-        asm.jcc(Cc::A, slow_lbl);
-    }
-    emit_probe_read_tlb_rsi(asm, slow_lbl);
-    asm.load_u(Reg::Rax, Reg::Rdx, 0, size);
-    asm.jmp(done_lbl);
-
-    // Slow path: call helpers.mem_load(ctx, guest_addr, size).
-    asm.bind(slow_lbl);
-    asm.mov_rr(Reg::Rdi, Reg::R12);
-    asm.mov_ri32(Reg::Rdx, u32::from(size));
-    emit_store_next_pc(asm, inst_pc);
-    asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
-    asm.call_mem(Reg::Rax, helper_off::MEM_LOAD as i32);
-    asm.cmp_m32_imm(Reg::R12, ctx_off::EXIT_REASON as i32, 0);
-    asm.jcc(Cc::Ne, fault_lbl);
-    asm.zext_in_place(Reg::Rax, size);
-
-    asm.bind(done_lbl);
-    cache.store(asm, dst, Reg::Rax, allow_wb);
-}
-
-fn emit_store_ram(
-    asm: &mut X64Asm,
-    cache: &mut RegValCache,
-    addr: OptOperand,
-    val: OptOperand,
-    fault_lbl: Label,
-    inst_pc: u64,
-) {
-    let size = val.size();
-    let slow_lbl = asm.new_label();
-    let done_lbl = asm.new_label();
-
-    // rsi = guest_addr, r9 = value (kept across TLB check; moved to rdx on slow call).
-    cache.load(asm, Reg::Rsi, addr);
-    cache.load(asm, Reg::R9, val);
-    cache.before_possible_call(asm);
-    if size > 1 {
-        asm.mov_rr(Reg::Rcx, Reg::Rsi);
-        asm.and_ri(Reg::Rcx, GUEST_PAGE_OFFSET_MASK as i32);
-        asm.cmp_ri(Reg::Rcx, (GUEST_PAGE_SIZE - u64::from(size)) as i32);
-        asm.jcc(Cc::A, slow_lbl);
-    }
-    emit_probe_write_tlb_rsi(asm, slow_lbl);
-    asm.store_u(Reg::Rdx, 0, Reg::R9, size);
-    asm.jmp(done_lbl);
-
-    // Slow path: call helpers.mem_store(ctx, guest_addr, value, size).
-    asm.bind(slow_lbl);
-    asm.mov_rr(Reg::Rdi, Reg::R12);
-    asm.mov_rr(Reg::Rdx, Reg::R9);
-    asm.mov_ri32(Reg::Rcx, u32::from(size));
-    emit_store_next_pc(asm, inst_pc);
-    asm.load_u(Reg::Rax, Reg::R12, ctx_off::HELPER_TABLE as i32, 8);
-    asm.call_mem(Reg::Rax, helper_off::MEM_STORE as i32);
-    emit_check_store_status(asm, fault_lbl);
-
-    asm.bind(done_lbl);
 }

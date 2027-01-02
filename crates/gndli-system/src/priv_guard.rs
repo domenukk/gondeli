@@ -30,6 +30,61 @@ const FLAG_ALLOW_EL0_CNT: u8 = 1 << 4;
 /// Runtime bit set by `Chip::sync_priv_flags` when pre-instruction privilege checks are active.
 pub(crate) const FLAG_INSN_PRIV_ACTIVE: u8 = 1 << 5;
 
+/// Synthetic userop prepended by [`crate::priv_tables::PrivCheckDecoder`] to instructions that
+/// may violate [`PrivGuard`] at some privilege level, keeping non-privileged blocks on JIT.
+pub(crate) const PRIV_CHECK_USEROP_NAME: &str = "__gndli_priv_check";
+
+pub(crate) const PRIV_META_TVM_BIT: u64 = 1 << 8;
+pub(crate) const PRIV_META_TRVM_BIT: u64 = 1 << 9;
+
+/// Evaluate packed [`PRIV_CHECK_USEROP_NAME`] metadata against the active [`PrivGuard`].
+#[inline]
+#[must_use]
+pub(crate) const fn priv_meta_violates(meta: u64, guard: PrivGuard, priv_lvl: u8) -> bool {
+    if !guard.enabled {
+        return false;
+    }
+    let bit = 1u64 << (priv_lvl & 3);
+    let deny_mask = if guard.allow_el0_cnt {
+        (meta >> 4) & 0x0f
+    } else {
+        meta & 0x0f
+    };
+    if (deny_mask & bit) != 0 {
+        return true;
+    }
+    if priv_lvl == 1 {
+        if guard.trap_tvm && (meta & PRIV_META_TVM_BIT) != 0 {
+            return true;
+        }
+        if guard.trap_trvm && (meta & PRIV_META_TRVM_BIT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate either [`crate::a64_sys_dec::A64_PRIV_CHECK_USEROP_NAME`] (`is_a64_hook == true`)
+/// or [`PRIV_CHECK_USEROP_NAME`] (`is_a64_hook == false`) against packed `priv_flags`.
+#[inline]
+#[must_use]
+pub(crate) const fn combined_priv_check_violates(
+    is_a64_hook: bool,
+    meta: u64,
+    raw_flags: u8,
+    priv_lvl: u8,
+) -> bool {
+    if !PrivGuard::insn_priv_active(raw_flags) {
+        return false;
+    }
+    let guard = PrivGuard::from_flags(raw_flags);
+    if is_a64_hook {
+        crate::a64_sys_dec::a64_priv_meta_violates(meta, guard, priv_lvl)
+    } else {
+        priv_meta_violates(meta, guard, priv_lvl)
+    }
+}
+
 /// Category of a privileged operation rejected by [`PrivGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrivOpKind {
@@ -214,11 +269,29 @@ impl PrivGuard {
         decoded: &DecodedInst,
     ) -> Result<(), PrivViolation> {
         let reg_space = isa.registers.register_space();
+        let effective_ops = match decoded.ops.split_first() {
+            Some((first, rest))
+                if first.op == PcodeOp::CallOther
+                    && first
+                        .user_op
+                        .or_else(|| {
+                            first
+                                .inputs
+                                .first()
+                                .map(|v| gndli_sleigh::UserOpId(v.offset as u32))
+                        })
+                        .and_then(|uid| isa.user_op_name(uid))
+                        .is_some_and(|n| n == PRIV_CHECK_USEROP_NAME) =>
+            {
+                rest
+            }
+            _ => decoded.ops.as_slice(),
+        };
         if matches!(isa.arch, ArchId::X86 | ArchId::X86_64)
             && priv_level < 1
             && decoded.mnemonic.is_empty()
             && decoded.len == 1
-            && let [only] = decoded.ops.as_slice()
+            && let [only] = effective_ops
             && only.op == PcodeOp::Branch
             && let Some(target) = only.inputs.first()
             && target.space == decoded.addr.space
@@ -338,12 +411,15 @@ impl PrivGuard {
         priv_level: u8,
         userop_name: &str,
     ) -> Result<(), PrivViolation> {
-        if !self.enabled {
+        if !self.enabled || userop_name.starts_with("__gndli_") {
             return Ok(());
         }
-        let lower = userop_name.to_ascii_lowercase();
         match arch {
             ArchId::X86 | ArchId::X86_64 => {
+                if priv_level >= 1 {
+                    return Ok(());
+                }
+                let lower = userop_name.to_ascii_lowercase();
                 let kind = match lower.as_str() {
                     "invlpg" | "invlpga" | "invpcid" | "invept" | "invvpid" => {
                         Some(PrivOpKind::TlbMaintenance)
@@ -404,9 +480,7 @@ impl PrivGuard {
                     | "vmmcall" => Some(PrivOpKind::PrivilegedInstruction),
                     _ => None,
                 };
-                if let Some(k) = kind
-                    && priv_level < 1
-                {
+                if let Some(k) = kind {
                     return Err(PrivViolation::new(
                         arch,
                         priv_level,
@@ -418,7 +492,13 @@ impl PrivGuard {
                 }
             }
             ArchId::Aarch64 => {
-                if lower.starts_with("tlbi_") {
+                if priv_level >= 3 {
+                    return Ok(());
+                }
+                if userop_name.len() >= 5
+                    && userop_name.as_bytes()[..5].eq_ignore_ascii_case(b"tlbi_")
+                {
+                    let lower = userop_name.to_ascii_lowercase();
                     let req = a64_tlbi_min_el(&lower);
                     if priv_level < req {
                         return Err(PrivViolation::new(
@@ -432,48 +512,78 @@ impl PrivGuard {
                     }
                     return Ok(());
                 }
-                let req = match lower.as_str() {
-                    "exceptionreturn" | "eret" | "callsecuremonitor" | "smc" | "callhypervisor"
-                    | "hvc" | "waitforinterrupt" | "waitforevent" | "haltbreakpoint"
-                    | "ic_iallu" | "ic_ialluis" => Some(1),
-                    _ => None,
-                };
-                if let Some(r) = req
-                    && priv_level < r
-                {
+                if priv_level >= 1 {
+                    return Ok(());
+                }
+                let denied = userop_name.eq_ignore_ascii_case("exceptionreturn")
+                    || userop_name.eq_ignore_ascii_case("eret")
+                    || userop_name.eq_ignore_ascii_case("callsecuremonitor")
+                    || userop_name.eq_ignore_ascii_case("smc")
+                    || userop_name.eq_ignore_ascii_case("callhypervisor")
+                    || userop_name.eq_ignore_ascii_case("hvc")
+                    || userop_name.eq_ignore_ascii_case("waitforinterrupt")
+                    || userop_name.eq_ignore_ascii_case("waitforevent")
+                    || userop_name.eq_ignore_ascii_case("haltbreakpoint")
+                    || userop_name.eq_ignore_ascii_case("ic_iallu")
+                    || userop_name.eq_ignore_ascii_case("ic_ialluis");
+                if denied {
                     return Err(PrivViolation::new(
                         arch,
                         priv_level,
-                        r,
+                        1,
                         userop_name,
                         PrivOpKind::PrivilegedInstruction,
-                        format!("AArch64 `{userop_name}` requires EL{r}, got EL{priv_level}"),
+                        format!("AArch64 `{userop_name}` requires EL1, got EL{priv_level}"),
                     ));
                 }
             }
             ArchId::Riscv32 | ArchId::Riscv64 => {
-                let (req, kind) = match lower.as_str() {
-                    "mret" | "dret" => (Some(3), PrivOpKind::PrivilegedInstruction),
-                    "sret" | "wfi" => (Some(1), PrivOpKind::PrivilegedInstruction),
-                    "sfence.vma" | "sfence_vma" | "sfence.vm" => {
-                        (Some(1), PrivOpKind::TlbMaintenance)
-                    }
-                    _ => (None, PrivOpKind::PrivilegedInstruction),
-                };
-                if let Some(r) = req
-                    && priv_level < r
+                if priv_level >= 3 {
+                    return Ok(());
+                }
+                if userop_name.eq_ignore_ascii_case("mret")
+                    || userop_name.eq_ignore_ascii_case("dret")
                 {
                     return Err(PrivViolation::new(
                         arch,
                         priv_level,
-                        r,
+                        3,
                         userop_name,
-                        kind,
-                        format!("RISC-V `{userop_name}` requires priv {r}, got priv {priv_level}"),
+                        PrivOpKind::PrivilegedInstruction,
+                        format!("RISC-V `{userop_name}` requires priv 3, got priv {priv_level}"),
+                    ));
+                }
+                if priv_level >= 1 {
+                    return Ok(());
+                }
+                let kind = if userop_name.eq_ignore_ascii_case("sret")
+                    || userop_name.eq_ignore_ascii_case("wfi")
+                {
+                    Some(PrivOpKind::PrivilegedInstruction)
+                } else if userop_name.eq_ignore_ascii_case("sfence.vma")
+                    || userop_name.eq_ignore_ascii_case("sfence_vma")
+                    || userop_name.eq_ignore_ascii_case("sfence.vm")
+                {
+                    Some(PrivOpKind::TlbMaintenance)
+                } else {
+                    None
+                };
+                if let Some(k) = kind {
+                    return Err(PrivViolation::new(
+                        arch,
+                        priv_level,
+                        1,
+                        userop_name,
+                        k,
+                        format!("RISC-V `{userop_name}` requires priv 1, got priv {priv_level}"),
                     ));
                 }
             }
             ArchId::Arm | ArchId::Thumb => {
+                if priv_level >= 1 {
+                    return Ok(());
+                }
+                let lower = userop_name.to_ascii_lowercase();
                 let denied = matches!(
                     lower.as_str(),
                     "software_smc"
@@ -500,7 +610,7 @@ impl PrivGuard {
                         | "disabledataabortinterrupts"
                         | "waitforinterrupt"
                 );
-                if denied && priv_level < 1 {
+                if denied {
                     return Err(PrivViolation::new(
                         arch,
                         priv_level,

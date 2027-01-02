@@ -96,7 +96,24 @@ For kernel and bare-metal testing without recompiling the guest, `gndli sys` exp
 gndli sys aarch64_virt --kernel ./Image --kasan --kmsan --ktsan --kmemleak --quanta 200 --json
 ```
 
-> Note: `--kasan`/`--kmsan`/`--ktsan`/`--kmemleak` cannot be combined with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, `--workbench-ws`, `--lua-script`, or `--attack`.
+> Note: `--kasan`/`--kmsan`/`--ktsan`/`--kmemleak` compose cleanly with `--lua`/`--lua-script`/`--lua-memfs`, `--record-ttd`, and Safe Mode (`--secure` / `--secure-os`), and cannot be combined with `--interactive`, `--display`, `--simplefb`, `--quanta 0`, `--workbench-ws`, or `--attack`.
+
+## Safe Mode for Untrusted Firmware (`gndli sys --secure` / `--secure-os`)
+
+To boot and instrument untrusted firmware or kernel images with zero host side-effects, pass **`--secure`** or **`--secure-os`** on `gndli sys`:
+
+- **Strictly denied:** host TAP (`--tap`), host SLIRP egress (`--slirp`), host 9p shares (`--share-9p`), native plugins (`--plugin`), Tier-1/2 JIT (`--jit`), GDB listeners (`--gdb`), `/workbench/ws` (`--workbench-ws`), host-path outputs (`--gdb-source`, `--drcov`, `--lua-dir`).
+- **Enforced resource ceilings:** `--max-steps` (default `50,000,000`), `--timeout-ms` (default `30,000 ms`), and `--max-ram-mb` (default/ceiling `256 MiB` under `--secure`).
+- **Full instrumentation intact:** sandboxed `--lua FILE` / `--lua-script INLINE` / `--lua-memfs` (via `LuaSandbox::secure()`), kernel sanitizers (`--kasan`, `--kmsan`, `--ktsan`, `--kmemleak`), and deterministic multi-chip TTD (`--record-ttd`) all run safely together.
+
+```bash
+# Safely boot untrusted firmware with KASAN, TTD checkpoints, and sandboxed Lua MMIO hooks
+gndli sys --secure-os riscv64_virt \
+  --image ./untrusted_fw.bin \
+  --max-steps 5000000 --timeout-ms 10000 --max-ram-mb 64 \
+  --kasan --record-ttd \
+  --lua-script ./mock_periph.lua --lua-memfs --json
+```
 
 ## Multi-Machine Topologies (`WorldRuntime` / `gndli world`)
 

@@ -385,6 +385,27 @@ pub struct SysBootRequest {
     /// Optional target chip ID for Lua/peripheral attachment (defaults to `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chip_id: Option<u16>,
+    /// Optional total instruction step budget across all board chips (`--max-steps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// Optional wall-clock execution timeout in milliseconds (`--timeout-ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional guest RAM ceiling in MiB (`--max-ram-mb`, capped at `256 MiB` under `--secure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ram_mb: Option<u64>,
+    /// Enable deterministic in-memory multi-chip TTD checkpoint recording (`--record-ttd`).
+    #[serde(default)]
+    pub record_ttd: bool,
+    /// Optional host TAP interface name (`--tap`; strictly forbidden under `--secure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<String>,
+    /// Enable host SLIRP NAT network egress (`--slirp`; strictly forbidden under `--secure`).
+    #[serde(default)]
+    pub slirp: bool,
+    /// Optional host 9p directory share spec `DIR[:ro|:rw]` (`--share-9p`; strictly forbidden under `--secure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_9p: Option<String>,
 }
 
 /// Summary returned by `sys_boot`.
@@ -426,4 +447,7 @@ pub struct SysBootSummary {
     /// Auto-recorded [`gndli_core::DecodeProblemReport`] ID when exiting on decode/userop error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_problem_id: Option<u64>,
+    /// Number of in-memory multi-chip TTD checkpoints recorded when `record_ttd` was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttd_checkpoints: Option<usize>,
 }

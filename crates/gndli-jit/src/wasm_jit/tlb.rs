@@ -5,9 +5,11 @@
 
 use cit::wasm::{BlockType, Instruction, mem_arg_unaligned};
 
+use crate::pcode_opt::{OptDest, OptOperand, width_mask};
+
 use super::emit::{
-    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_STATUS, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A,
-    LOC_TMP_B, LOC_UNIQ_BASE, LOC_VAL,
+    EmitState, LOC_ADDR, LOC_CTX_BASE, LOC_SMC, LOC_STATUS, LOC_TLB_BASE, LOC_TLB_SLOT, LOC_TMP_A,
+    LOC_TMP_B, LOC_UNIQ_BASE, LOC_VAL, MemSlowCtx,
 };
 use super::wasm_ctx_off;
 
@@ -108,7 +110,7 @@ impl WasmTlbEntry {
 }
 
 /// Loads `LOC_TLB_BASE = i32.load(ctx_base + TLB_BASE)` once at function entry.
-pub(super) fn emit_load_tlb_base(state: &mut EmitState) {
+pub(super) fn emit_load_tlb_base(state: &mut EmitState<'_>) {
     state.insn(&Instruction::LocalGet(LOC_CTX_BASE));
     state.insn(&Instruction::I32Load(mem_arg_unaligned(
         wasm_ctx_off::TLB_BASE,
@@ -116,11 +118,189 @@ pub(super) fn emit_load_tlb_base(state: &mut EmitState) {
     state.insn(&Instruction::LocalSet(LOC_TLB_BASE));
 }
 
+fn emit_load_addr(state: &mut EmitState<'_>, addr: OptOperand, addr_mask: u64) {
+    state.emit_load_operand(addr);
+    let already_masked = (width_mask(addr.size()) & !addr_mask) == 0;
+    if state.enable_tlb && addr_mask != u64::MAX && !already_masked {
+        state.insns(&[Instruction::I64Const(addr_mask as i64), Instruction::I64And]);
+    }
+    state.insn(&Instruction::LocalSet(LOC_ADDR));
+}
+
+fn emit_load_ram_slow(state: &mut EmitState<'_>, ctx: MemSlowCtx<'_>) {
+    let f_load = state.helpers.mem_load;
+    let sz = i32::from(ctx.size);
+    state.insns(&[
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::I64Const(ctx.inst_pc as i64),
+        Instruction::I64Store(mem_arg_unaligned(wasm_ctx_off::NEXT_PC)),
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::LocalGet(LOC_ADDR),
+        Instruction::I32Const(sz),
+        Instruction::Call(f_load),
+        Instruction::LocalSet(LOC_TMP_A),
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::I32Load(mem_arg_unaligned(wasm_ctx_off::EXIT_REASON)),
+        Instruction::LocalTee(LOC_STATUS),
+    ]);
+    state.push_if(BlockType::Empty);
+    state.emit_restore_undo(ctx.undo_slots);
+    state.emit_return_exit_status(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+    state.pop_end();
+}
+
+fn emit_store_ram_slow(state: &mut EmitState<'_>, ctx: MemSlowCtx<'_>) {
+    let f_store = state.helpers.mem_store;
+    state.insns(&[
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::I64Const(ctx.inst_pc as i64),
+        Instruction::I64Store(mem_arg_unaligned(wasm_ctx_off::NEXT_PC)),
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::LocalGet(LOC_ADDR),
+        Instruction::LocalGet(LOC_VAL),
+        Instruction::I32Const(i32::from(ctx.size)),
+        Instruction::Call(f_store),
+        Instruction::LocalTee(LOC_STATUS),
+        Instruction::I32Const(1),
+        Instruction::I32Eq,
+    ]);
+    state.push_if(BlockType::Empty);
+    state.insns(&[Instruction::I32Const(1), Instruction::LocalSet(LOC_SMC)]);
+    state.pop_end();
+
+    state.insns(&[
+        Instruction::LocalGet(LOC_STATUS),
+        Instruction::I32Const(2),
+        Instruction::I32GeU,
+    ]);
+    state.push_if(BlockType::Empty);
+    state.emit_restore_undo(ctx.undo_slots);
+    state.insns(&[
+        Instruction::LocalGet(LOC_CTX_BASE),
+        Instruction::I32Load(mem_arg_unaligned(wasm_ctx_off::EXIT_REASON)),
+        Instruction::LocalSet(LOC_STATUS),
+    ]);
+    state.emit_return_exit_status(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+    state.pop_end();
+}
+
+/// Emits a complete `OptOp::LoadRam` (`ctx.size` load bytes, stored into `dst`).
+pub(super) fn emit_load_ram_op(
+    state: &mut EmitState<'_>,
+    dst: OptDest,
+    addr: OptOperand,
+    addr_mask: u64,
+    ctx: MemSlowCtx<'_>,
+) {
+    let size = ctx.size;
+    emit_load_addr(state, addr, addr_mask);
+    if state.enable_tlb && matches!(size, 1 | 2 | 4 | 8) {
+        emit_load_ram_tlb(state, size, |s| emit_load_ram_slow(s, ctx));
+    } else {
+        emit_load_ram_slow(state, ctx);
+    }
+    state.insn(&Instruction::LocalGet(LOC_TMP_A));
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        state.emit_mask(size);
+    }
+    state.emit_store_dest(dst);
+}
+
+/// Emits a complete `OptOp::LoadRamPair`.
+pub(super) fn emit_load_ram_pair_op(
+    state: &mut EmitState<'_>,
+    dst_lo: OptDest,
+    dst_hi: OptDest,
+    addr: OptOperand,
+    addr_mask: u64,
+    ctx: MemSlowCtx<'_>,
+) {
+    emit_load_addr(state, addr, addr_mask);
+    if state.enable_tlb {
+        emit_load_ram_pair_tlb(state, |s| {
+            s.emit_restore_undo(ctx.undo_slots);
+            s.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+        });
+    } else {
+        state.emit_restore_undo(ctx.undo_slots);
+        state.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+    }
+    state.insn(&Instruction::LocalGet(LOC_TMP_A));
+    state.emit_store_dest(dst_lo);
+    state.insn(&Instruction::LocalGet(LOC_TMP_B));
+    state.emit_store_dest(dst_hi);
+}
+
+/// Emits a complete `OptOp::StoreRam`.
+pub(super) fn emit_store_ram_op(
+    state: &mut EmitState<'_>,
+    addr: OptOperand,
+    val: OptOperand,
+    addr_mask: u64,
+    ctx: MemSlowCtx<'_>,
+) {
+    let size = ctx.size;
+    emit_load_addr(state, addr, addr_mask);
+    state.emit_load_operand(val);
+    state.insn(&Instruction::LocalSet(LOC_VAL));
+    if state.enable_tlb && matches!(size, 1 | 2 | 4 | 8) {
+        emit_store_ram_tlb(state, size, |s| emit_store_ram_slow(s, ctx));
+    } else {
+        emit_store_ram_slow(state, ctx);
+    }
+}
+
+/// Emits a complete `OptOp::StoreRamPair`.
+pub(super) fn emit_store_ram_pair_op(
+    state: &mut EmitState<'_>,
+    addr: OptOperand,
+    lo: OptOperand,
+    hi: OptOperand,
+    addr_mask: u64,
+    ctx: MemSlowCtx<'_>,
+) {
+    emit_load_addr(state, addr, addr_mask);
+    state.emit_load_operand(lo);
+    state.insn(&Instruction::LocalSet(LOC_VAL));
+    state.emit_load_operand(hi);
+    state.insn(&Instruction::LocalSet(LOC_TMP_B));
+    if state.enable_tlb {
+        emit_store_ram_pair_tlb(state, |s| {
+            s.emit_restore_undo(ctx.undo_slots);
+            s.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+        });
+    } else {
+        state.emit_restore_undo(ctx.undo_slots);
+        state.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+    }
+}
+
+/// Emits a complete `OptOp::StoreRamSpan` (up to `128` bytes; cross-page/miss/fault bails cleanly).
+pub(super) fn emit_store_ram_span_op(
+    state: &mut EmitState<'_>,
+    addr: OptOperand,
+    src_unique: u32,
+    byte_len: u8,
+    addr_mask: u64,
+    ctx: MemSlowCtx<'_>,
+) {
+    emit_load_addr(state, addr, addr_mask);
+    if state.enable_tlb && (1..=128).contains(&byte_len) {
+        emit_store_ram_span_tlb(state, src_unique, byte_len, |s| {
+            s.emit_restore_undo(ctx.undo_slots);
+            s.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+        });
+    } else {
+        state.emit_restore_undo(ctx.undo_slots);
+        state.emit_bailout_return(ctx.inst_pc, ctx.entry_ctx_w0, ctx.retired_before);
+    }
+}
+
 /// Emits an inline TLB-accelerated `size`-byte (`1 | 2 | 4 | 8`) load from `LOC_ADDR`, storing
 /// the loaded value into `LOC_TMP_A` on hit or invoking `emit_slow` on miss.
-pub(super) fn emit_load_ram_tlb<F>(state: &mut EmitState, size: u8, emit_slow: F)
+pub(super) fn emit_load_ram_tlb<F>(state: &mut EmitState<'_>, size: u8, emit_slow: F)
 where
-    F: FnOnce(&mut EmitState),
+    F: FnOnce(&mut EmitState<'_>),
 {
     emit_tlb_guard_and_hit(
         state,
@@ -143,9 +323,9 @@ where
 
 /// Emits an inline TLB-accelerated `size`-byte (`1 | 2 | 4 | 8`) store of `LOC_VAL` to
 /// `LOC_ADDR`, invoking `emit_slow` on miss (including read-only or code-cache pages).
-pub(super) fn emit_store_ram_tlb<F>(state: &mut EmitState, size: u8, emit_slow: F)
+pub(super) fn emit_store_ram_tlb<F>(state: &mut EmitState<'_>, size: u8, emit_slow: F)
 where
-    F: FnOnce(&mut EmitState),
+    F: FnOnce(&mut EmitState<'_>),
 {
     emit_tlb_guard_and_hit(
         state,
@@ -168,9 +348,9 @@ where
 
 /// Emits an inline TLB-accelerated 16-byte load from `LOC_ADDR` into `(LOC_TMP_A, LOC_TMP_B)`,
 /// invoking `emit_miss` on any TLB miss or cross-page access.
-pub(super) fn emit_load_ram_pair_tlb<F>(state: &mut EmitState, emit_miss: F)
+pub(super) fn emit_load_ram_pair_tlb<F>(state: &mut EmitState<'_>, emit_miss: F)
 where
-    F: FnOnce(&mut EmitState),
+    F: FnOnce(&mut EmitState<'_>),
 {
     emit_tlb_guard_and_hit(
         state,
@@ -191,9 +371,9 @@ where
 
 /// Emits an inline TLB-accelerated 16-byte store of `(LOC_VAL, LOC_TMP_B)` to `LOC_ADDR`,
 /// invoking `emit_miss` on any TLB miss, cross-page, read-only, or code-cache access.
-pub(super) fn emit_store_ram_pair_tlb<F>(state: &mut EmitState, emit_miss: F)
+pub(super) fn emit_store_ram_pair_tlb<F>(state: &mut EmitState<'_>, emit_miss: F)
 where
-    F: FnOnce(&mut EmitState),
+    F: FnOnce(&mut EmitState<'_>),
 {
     emit_tlb_guard_and_hit(
         state,
@@ -216,12 +396,12 @@ where
 /// src_unique` to `LOC_ADDR`, invoking `emit_miss` on any TLB miss, cross-page, read-only, or
 /// code-cache access (used for ARM `push`/`stmdb`/`vpush` spans).
 pub(super) fn emit_store_ram_span_tlb<F>(
-    state: &mut EmitState,
+    state: &mut EmitState<'_>,
     src_unique: u32,
     byte_len: u8,
     emit_miss: F,
 ) where
-    F: FnOnce(&mut EmitState),
+    F: FnOnce(&mut EmitState<'_>),
 {
     emit_tlb_guard_and_hit(
         state,
@@ -265,7 +445,7 @@ pub(super) fn emit_store_ram_span_tlb<F>(
     );
 }
 
-fn emit_effective_addr(state: &mut EmitState) {
+fn emit_effective_addr(state: &mut EmitState<'_>) {
     state.insn(&Instruction::LocalGet(LOC_TLB_SLOT));
     state.insn(&Instruction::I32Load(mem_arg_unaligned(HOST_DELTA_OFF)));
     state.insn(&Instruction::LocalGet(LOC_STATUS));
@@ -273,14 +453,14 @@ fn emit_effective_addr(state: &mut EmitState) {
 }
 
 fn emit_tlb_guard_and_hit<H, M>(
-    state: &mut EmitState,
+    state: &mut EmitState<'_>,
     size: u8,
     required_perm: u32,
     emit_hit: H,
     emit_slow: M,
 ) where
-    H: FnOnce(&mut EmitState),
-    M: FnOnce(&mut EmitState),
+    H: FnOnce(&mut EmitState<'_>),
+    M: FnOnce(&mut EmitState<'_>),
 {
     state.push_block(BlockType::Empty); // $done (depth 1 from inside $miss)
     state.push_block(BlockType::Empty); // $miss (depth 0 from inside $miss)

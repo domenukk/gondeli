@@ -39,6 +39,7 @@ mod host {
         cmdline: Option<String>,
         sleigh_dir: PathBuf,
         cache_dir: PathBuf,
+        block_cache_dir: Option<PathBuf>,
         ram_mib: u64,
         max_steps: u64,
         quantum_insns: u64,
@@ -62,6 +63,7 @@ mod host {
         let mut cmdline = None;
         let mut sleigh_dir = None;
         let mut cache_dir = PathBuf::from("/tmp/gndli_sys_boot_isa_cache");
+        let mut block_cache_dir = None;
         let mut ram_mib = 256u64;
         let mut max_steps = 50_000_000u64;
         let mut quantum_insns = 50_000u64;
@@ -86,6 +88,7 @@ mod host {
                 "--cmdline" => cmdline = Some(next()?),
                 "--sleigh-dir" => sleigh_dir = Some(PathBuf::from(next()?)),
                 "--cache-dir" => cache_dir = PathBuf::from(next()?),
+                "--block-cache" => block_cache_dir = Some(PathBuf::from(next()?)),
                 "--ram-mib" => {
                     ram_mib = next()?.parse().map_err(|e| format!("bad --ram-mib: {e}"))?;
                 }
@@ -146,6 +149,7 @@ mod host {
             cmdline,
             sleigh_dir,
             cache_dir,
+            block_cache_dir,
             ram_mib: ram_mib.max(16),
             max_steps: max_steps.max(1),
             quantum_insns: quantum_insns.max(1),
@@ -404,6 +408,12 @@ mod host {
                 };
                 chip.set_use_jit_with_config(jcfg)
                     .map_err(|e| format!("enable jit: {e}"))?;
+                if let Some(ref bdir) = args.block_cache_dir
+                    && let Some(jit) = chip.jit_mut()
+                {
+                    jit.set_block_cache_dir(bdir)
+                        .map_err(|e| format!("enable block cache: {e}"))?;
+                }
             }
             if let Some(pc_bp) = args.stop_pc {
                 let sp = chip.default_space();
@@ -463,6 +473,13 @@ mod host {
             }
         }
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        if args.block_cache_dir.is_some()
+            && let Some(chip) = machine.chip_mut(ChipId(0))
+            && let Some(jit) = chip.jit_mut()
+        {
+            jit.flush_block_cache()
+                .map_err(|e| format!("flush block cache: {e}"))?;
+        }
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         let serial = collect_serial(&args.arch, &machine, sbi_log.as_ref());
         if let Some(ref p) = args.out_serial {
@@ -540,8 +557,9 @@ mod host {
                 && let Some(jit) = chip.jit()
             {
                 let s = jit.stats();
+                let bc = jit.block_cache_stats();
                 println!(
-                    "  jit t0={} t1={}({}c) t2={}({}c) flushes={} smc={} bail={} l1={}/{} cache={}/{}",
+                    "  jit t0={} t1={}({}c) t2={}({}c) flushes={} smc={} bail={} l1={}/{} cache={}/{} blk_cache={}/{}({}ins/{}fl)",
                     s.tier0_insns,
                     s.tier1_insns,
                     s.tier1_compiles,
@@ -554,6 +572,10 @@ mod host {
                     s.l1_misses,
                     s.cache_hits,
                     s.cache_misses,
+                    bc.hits,
+                    bc.misses,
+                    bc.inserts,
+                    bc.shards_flushed,
                 );
             }
             if !serial.is_empty() {

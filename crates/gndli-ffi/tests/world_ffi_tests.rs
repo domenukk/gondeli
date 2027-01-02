@@ -529,7 +529,7 @@ fn world_sub_snapshots_and_cross_world_rejection() {
 }
 
 #[test]
-fn header_and_python_export_parity_is_146() {
+fn header_and_python_export_parity_is_147() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let header = std::fs::read_to_string(manifest_dir.join("include/gondeli.h")).expect("header");
     let py_ffi =
@@ -566,7 +566,7 @@ fn header_and_python_export_parity_is_146() {
         }
     }
 
-    assert_eq!(header_syms.len(), 146, "expected 146 C11 header exports");
+    assert_eq!(header_syms.len(), 147, "expected 147 C11 header exports");
     assert_eq!(
         header_syms, py_syms,
         "gondeli.h and _ffi.py symbol mismatch"

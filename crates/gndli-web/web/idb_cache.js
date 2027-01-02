@@ -276,12 +276,19 @@ export function matchIsaForProbe(index, probe) {
     return best;
 }
 export function matchIsaForBoard(index, board) {
+    if (board === "cortex_m33_tz") {
+        for (const langId of ["ARM:LE:32:v8-m", "ARM:LE:32:Cortex", "ARM:LE:32:v8"]) {
+            const exact = index.find((e) => e.language_id.toLowerCase() === langId.toLowerCase());
+            if (exact)
+                return exact;
+        }
+        return matchIsaForProbe(index, { language_id: "ARM:LE:32:Cortex", arch: "arm", bits: 32, endian: "LE" });
+    }
     const probeMap = {
         aarch64_virt: { language_id: "AARCH64:LE:64:v8A", arch: "aarch64", bits: 64, endian: "LE" },
         riscv64_virt: { language_id: "RISCV:LE:64:default", arch: "riscv64", bits: 64, endian: "LE" },
         arm_virt: { language_id: "ARM:LE:32:v8", arch: "arm", bits: 32, endian: "LE" },
         x86_64_pc: { language_id: "x86:LE:64:default", arch: "x86_64", bits: 64, endian: "LE" },
-        cortex_m33_tz: { language_id: "ARM:LE:32:Cortex", arch: "arm", bits: 32, endian: "LE" },
     };
     const probe = probeMap[board];
     return probe ? matchIsaForProbe(index, probe) : null;

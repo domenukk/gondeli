@@ -824,6 +824,54 @@ impl ChipTranslator {
         }
     }
 
+    /// Invalidate cached entries matching `(vpn, asid)` (retaining other ASIDs' non-global entries)
+    /// and return the largest evicted `(va_base, page_size)` span.
+    pub fn invalidate_va_asid_span(&self, vpn: AlignedVpn, asid: u16) -> Option<(u64, u64)> {
+        match self {
+            Self::Aarch64(t) => match t.inner.lock() {
+                Ok(mut g) => g.tlbi_va_asid_span(vpn.0, asid),
+                Err(_p) => None,
+            },
+            Self::Riscv(t) => match t.inner.lock() {
+                Ok(mut g) => g.sfence_vma_span(Some(vpn.0), Some(asid)),
+                Err(_p) => None,
+            },
+            _ => self.invalidate_va_span(vpn),
+        }
+    }
+
+    /// Invalidate non-global architectural TLB entries tagged with `asid`, preserving global kernel
+    /// mappings (`TLBI ASIDE1*`, RISC-V `sfence.vma x0, rs2`, ARMv7 `TLBIASID`).
+    pub fn invalidate_asid(&self, asid: u16) {
+        match self {
+            Self::Aarch64(t) => {
+                if let Ok(mut g) = t.inner.lock() {
+                    g.tlbi_asid(asid);
+                }
+            }
+            Self::Riscv(t) => {
+                if let Ok(mut g) = t.inner.lock() {
+                    g.sfence_vma(None, Some(asid));
+                }
+            }
+            Self::Armv7(t) => {
+                if let Ok(mut g) = t.inner.lock() {
+                    g.tlbi_asid(asid as u8);
+                }
+            }
+            Self::Armv7Lpae(t) => {
+                if let Ok(mut g) = t.inner.lock() {
+                    g.tlbi_asid(asid as u8);
+                }
+            }
+            Self::X86(t) => {
+                if let Ok(mut g) = t.inner.lock() {
+                    g.invalidate_all();
+                }
+            }
+        }
+    }
+
     /// Flush all cached entries inside the architectural MMU TLB.
     pub fn invalidate_all(&self) {
         match self {

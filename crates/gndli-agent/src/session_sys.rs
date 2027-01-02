@@ -549,6 +549,10 @@ pub(crate) fn load_board_images(
         let cmdline = req.cmdline.as_deref().unwrap_or("");
         let initrd = req.initrd.as_deref().filter(|b| !b.is_empty());
         let num_cpus = req.num_cpus.unwrap_or(1);
+        let ram_size = req
+            .max_ram_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_RAM_SIZE);
         let (ram_base, dtb_addr) = match req.board.as_str() {
             "aarch64_virt" | "aarch64_virt_el2" | "dual_chip_soc" => {
                 let info = load_aarch64_linux_smp(
@@ -558,7 +562,7 @@ pub(crate) fn load_board_images(
                     initrd,
                     PhysRange {
                         base: aarch64_virt_map::RAM_BASE,
-                        size: DEFAULT_RAM_SIZE,
+                        size: ram_size,
                     },
                     boot_el2,
                     num_cpus,
@@ -572,7 +576,7 @@ pub(crate) fn load_board_images(
                     cmdline,
                     initrd,
                     riscv64_virt_map::RAM_BASE,
-                    DEFAULT_RAM_SIZE,
+                    ram_size,
                 )?;
                 (riscv64_virt_map::RAM_BASE, info.boot_param_addr)
             }
@@ -582,8 +586,7 @@ pub(crate) fn load_board_images(
                         "custom `dtb` is unsupported on `x86_64_pc`".to_string(),
                     ));
                 }
-                let _info =
-                    load_x86_64_linux(machine, kernel_bytes, cmdline, initrd, DEFAULT_RAM_SIZE)?;
+                let _info = load_x86_64_linux(machine, kernel_bytes, cmdline, initrd, ram_size)?;
                 (x86_64_pc_map::RAM_BASE, None)
             }
             "arm_virt" => {
@@ -593,7 +596,7 @@ pub(crate) fn load_board_images(
                     cmdline,
                     initrd,
                     arm_virt_map::RAM_BASE,
-                    DEFAULT_RAM_SIZE,
+                    ram_size,
                 )?;
                 (arm_virt_map::RAM_BASE, info.boot_param_addr)
             }
@@ -612,7 +615,7 @@ pub(crate) fn load_board_images(
                     req.board
                 ))
             })?;
-            let ram_end = ram_base.saturating_add(DEFAULT_RAM_SIZE);
+            let ram_end = ram_base.saturating_add(ram_size);
             let dtb_end = addr.checked_add(dtb_bytes.len() as u64).ok_or_else(|| {
                 AgentError::InvalidArgument("custom `dtb` address overflow".to_string())
             })?;
@@ -845,13 +848,9 @@ pub(crate) fn run_sys_boot_with_sanitizers(
     req: SysBootRequest,
     san_cfg: SysSanitizerConfig,
 ) -> Result<SysSanitizedBootOutcome, AgentError> {
-    if req.use_jit {
-        inner.sandbox_mode.check_jit()?;
-    }
-    if !req.plugins.is_empty() {
-        inner.sandbox_mode.check_dynamic_plugins()?;
-    }
+    crate::session_sys_safe::check_sys_request_sandbox(&req, inner.sandbox_mode)?;
     let parsed_mode = validate_sys_boot_request(&req)?;
+    let ram_bytes = crate::session_sys_safe::resolve_sys_ram_bytes(&req, inner.sandbox_mode)?;
     if parsed_mode.use_mttcg {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -870,27 +869,44 @@ pub(crate) fn run_sys_boot_with_sanitizers(
         }
     }
     let quanta = req.quanta.clamp(1, 10_000);
-    let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
+    let (mut machine, default_load, is_dual) =
+        crate::session_sys_safe::build_board_machine_with_ram(
+            inner,
+            &req.board,
+            req.use_jit,
+            ram_bytes,
+        )?;
     let plugins_loaded = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    crate::session_sys_safe::attach_sys_host_devices(&mut machine, &req, inner.sandbox_mode)?;
     load_board_images(&mut machine, &req, default_load, is_dual)?;
     let has_access_hooks =
         san_cfg.kasan.is_some() || san_cfg.kmsan_max_reports.is_some() || san_cfg.ktsan.is_some();
     let wants_kmemleak = san_cfg.kmemleak_ptr_bytes.is_some();
     let _suite = machine.enable_sanitizers(san_cfg);
-    let report = machine.run_quanta(quanta)?;
+    let bounded = crate::session_sys_safe::run_machine_bounded(
+        &mut machine,
+        quanta,
+        req.max_steps,
+        req.timeout_ms,
+        req.record_ttd,
+    )?;
     if wants_kmemleak {
         let _scans = machine.scan_kmemleak_all()?;
     }
     let sanitizers = machine.sanitizer_report()?.unwrap_or_default();
     let jit_used = req.use_jit && !has_access_hooks;
-    let summary = crate::session_emu::finalize_sys_boot(
+    let mut summary = crate::session_emu::finalize_sys_boot(
         inner,
         req.board,
         jit_used,
         machine,
         plugins_loaded,
-        &report,
+        &bounded.report,
     );
+    if let Some(ov) = bounded.exit_override {
+        summary.exit = ov;
+    }
+    summary.ttd_checkpoints = bounded.ttd_checkpoints;
     Ok(SysSanitizedBootOutcome {
         summary,
         sanitizers,
@@ -910,13 +926,19 @@ pub(crate) fn prepare_sys_gdb(
             "{SANDBOX_VIOLATION_PREFIX}GDB TCP server (sys_serve_gdb) is forbidden in --secure mode"
         )));
     }
-    if !req.plugins.is_empty() {
-        inner.sandbox_mode.check_dynamic_plugins()?;
-    }
+    crate::session_sys_safe::check_sys_request_sandbox(req, inner.sandbox_mode)?;
     let _boot_el2 = validate_sys_boot_request(req)?;
+    let ram_bytes = crate::session_sys_safe::resolve_sys_ram_bytes(req, inner.sandbox_mode)?;
     let (addr, is_loopback) = parse_gdb_bind_addr(bind_addr)?;
-    let (mut machine, default_load, is_dual) = build_board_machine(inner, &req.board, req.use_jit)?;
+    let (mut machine, default_load, is_dual) =
+        crate::session_sys_safe::build_board_machine_with_ram(
+            inner,
+            &req.board,
+            req.use_jit,
+            ram_bytes,
+        )?;
     let _plugins = attach_board_plugins(&mut machine, &req.board, &req.plugins)?;
+    crate::session_sys_safe::attach_sys_host_devices(&mut machine, req, inner.sandbox_mode)?;
     load_board_images(&mut machine, req, default_load, is_dual)?;
     if let Some(cfg) = san_cfg
         && cfg.any_enabled()

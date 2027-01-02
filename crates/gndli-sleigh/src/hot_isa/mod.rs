@@ -11,16 +11,21 @@ mod aarch64_ext;
 pub(crate) mod aarch64_fp;
 mod aarch64_kern;
 mod aarch64_kern_ext;
+pub(crate) mod aarch64_mte;
+pub(crate) mod aarch64_sve;
 mod aarch64_sys;
 pub mod arm;
 mod arm_thumb;
 mod arm_thumb2;
+pub mod riscv32;
+mod riscv32_rvc;
 pub mod riscv64;
 pub(crate) mod riscv64_fp;
 mod riscv64_rva23;
 pub(crate) mod riscv64_rvc;
 pub(crate) mod riscv64_rvv;
 pub mod x86_64;
+pub(crate) mod x86_64_avx512;
 mod x86_64_ext;
 mod x86_64_modrm;
 mod x86_64_more;
@@ -35,12 +40,27 @@ use crate::model::{DecodedInst, PcodeInst, PcodeOp};
 /// Pre-resolved architectural register table for the active `hot_isa` backend.
 #[derive(Clone, Debug)]
 pub(crate) enum HotIsaDecoder {
-    /// 64-bit x86-64 (long mode, default `addrsize=2, opsize=1, rexprefix=0`).
-    X86_64(Box<x86_64::X86HotTable>),
-    /// 64-bit AArch64 (A64, little-endian).
-    Aarch64(Box<aarch64::Aarch64HotTable>),
-    /// 64-bit AArch64 FP/NEON architectural supplement (active even when `hot_isa` is off).
-    Aarch64Fp(Box<aarch64::Aarch64HotTable>),
+    /// 64-bit x86-64 (long mode, default `addrsize=2, opsize=1, rexprefix=0`) plus AVX-512.
+    X86_64(
+        Box<x86_64::X86HotTable>,
+        Option<Box<x86_64_avx512::X86Avx512Table>>,
+    ),
+    /// 64-bit x86-64 AVX-512 EVEX & opmask supplement (active even when `hot_isa` is off).
+    X86_64Avx512(Box<x86_64_avx512::X86Avx512Table>),
+    /// 64-bit AArch64 (A64, little-endian) plus SVE/SVE2/SME and MTE2.
+    Aarch64(
+        Box<aarch64::Aarch64HotTable>,
+        Option<Box<aarch64_sve::Aarch64SveTable>>,
+        Option<Box<aarch64_mte::Aarch64MteTable>>,
+    ),
+    /// 64-bit AArch64 FP/NEON + SVE/SVE2/SME + MTE2 architectural supplement (active when `hot_isa` is off).
+    Aarch64Fp(
+        Box<aarch64::Aarch64HotTable>,
+        Option<Box<aarch64_sve::Aarch64SveTable>>,
+        Option<Box<aarch64_mte::Aarch64MteTable>>,
+    ),
+    /// 32-bit RISC-V (RV32IMC + Zicsr, little-endian).
+    Riscv32(Box<riscv32::Riscv32HotTable>),
     /// 64-bit RISC-V (RV64IM + RVC + RVA23 + RVV 1.0, little-endian).
     Riscv64(Box<riscv64::Riscv64HotTable>),
     /// 64-bit RISC-V RVA23 / RVV 1.0 extension decoder (active even when `hot_isa` is off).
@@ -58,12 +78,15 @@ pub(crate) fn register_user_ops(
 ) {
     riscv64_rvv::register_user_op(arch, endian, addr_bits, user_ops);
     aarch64_fp::register_user_op(arch, endian, addr_bits, user_ops);
+    aarch64_sve::register_user_op(arch, endian, addr_bits, user_ops);
+    aarch64_mte::register_user_op(arch, endian, addr_bits, user_ops);
+    x86_64_avx512::register_user_op(arch, endian, addr_bits, user_ops);
 }
 
 impl HotIsaDecoder {
-    /// Builds a [`HotIsaDecoder`] honoring `enable_hot_isa`. For little-endian `riscv64` and
-    /// `aarch64`, returns the always-on architectural supplement even when `enable_hot_isa` is
-    /// `false`.
+    /// Builds a [`HotIsaDecoder`] honoring `enable_hot_isa`. For little-endian `x86_64`,
+    /// `riscv64`, and `aarch64`, returns the always-on architectural supplement even when
+    /// `enable_hot_isa` is `false`.
     pub(crate) fn build_for_config(info: &IsaInfo, enable_hot_isa: bool) -> Option<Self> {
         if enable_hot_isa {
             return Self::build(info);
@@ -77,12 +100,17 @@ impl HotIsaDecoder {
             return None;
         }
         match info.arch {
+            ArchId::X86_64 => {
+                x86_64_avx512::X86Avx512Table::build(info).map(|t| Self::X86_64Avx512(Box::new(t)))
+            }
             ArchId::Riscv64 => {
                 riscv64::Riscv64HotTable::build(info).map(|t| Self::Riscv64Rva23(Box::new(t)))
             }
-            ArchId::Aarch64 => {
-                aarch64::Aarch64HotTable::build(info).map(|t| Self::Aarch64Fp(Box::new(t)))
-            }
+            ArchId::Aarch64 => aarch64::Aarch64HotTable::build(info).map(|t| {
+                let sve = aarch64_sve::Aarch64SveTable::build(info).map(Box::new);
+                let mte = aarch64_mte::Aarch64MteTable::build(info).map(Box::new);
+                Self::Aarch64Fp(Box::new(t), sve, mte)
+            }),
             _ => None,
         }
     }
@@ -90,7 +118,10 @@ impl HotIsaDecoder {
     /// Returns `true` when the full `hot_isa` fast pre-decoder is enabled (not extension-only).
     #[inline]
     pub(crate) const fn is_hot_enabled(&self) -> bool {
-        !matches!(self, Self::Riscv64Rva23(_) | Self::Aarch64Fp(_))
+        !matches!(
+            self,
+            Self::X86_64Avx512(_) | Self::Riscv64Rva23(_) | Self::Aarch64Fp(_, _, _)
+        )
     }
 
     /// Builds a [`HotIsaDecoder`] from `info`, returning `None` for unsupported ISAs or
@@ -104,11 +135,17 @@ impl HotIsaDecoder {
             return None;
         }
         match (info.arch, info.addr_bits, ram.addr_bytes) {
-            (ArchId::X86_64, 64, 8) => {
-                x86_64::X86HotTable::build(info).map(|t| Self::X86_64(Box::new(t)))
-            }
-            (ArchId::Aarch64, 64, 8) => {
-                aarch64::Aarch64HotTable::build(info).map(|t| Self::Aarch64(Box::new(t)))
+            (ArchId::X86_64, 64, 8) => x86_64::X86HotTable::build(info).map(|t| {
+                let avx = x86_64_avx512::X86Avx512Table::build(info).map(Box::new);
+                Self::X86_64(Box::new(t), avx)
+            }),
+            (ArchId::Aarch64, 64, 8) => aarch64::Aarch64HotTable::build(info).map(|t| {
+                let sve = aarch64_sve::Aarch64SveTable::build(info).map(Box::new);
+                let mte = aarch64_mte::Aarch64MteTable::build(info).map(Box::new);
+                Self::Aarch64(Box::new(t), sve, mte)
+            }),
+            (ArchId::Riscv32, 32, 4) => {
+                riscv32::Riscv32HotTable::build(info).map(|t| Self::Riscv32(Box::new(t)))
             }
             (ArchId::Riscv64, 64, 8) => {
                 riscv64::Riscv64HotTable::build(info).map(|t| Self::Riscv64(Box::new(t)))
@@ -131,9 +168,28 @@ impl HotIsaDecoder {
         exec_only: bool,
     ) -> Option<DecodedInst> {
         match self {
-            Self::X86_64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
-            Self::Aarch64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
-            Self::Aarch64Fp(tbl) => tbl.decode_fp_only(addr, bytes, ctx, exec_only),
+            Self::X86_64(tbl, avx) => avx
+                .as_deref()
+                .and_then(|a| a.decode(addr, bytes, ctx, exec_only))
+                .or_else(|| tbl.decode(addr, bytes, ctx, exec_only)),
+            Self::X86_64Avx512(avx) => avx.decode(addr, bytes, ctx, exec_only),
+            Self::Aarch64(tbl, sve, mte) => mte
+                .as_deref()
+                .and_then(|m| m.decode(addr, bytes, ctx, exec_only))
+                .or_else(|| {
+                    sve.as_deref()
+                        .and_then(|s| s.decode(addr, bytes, ctx, exec_only))
+                })
+                .or_else(|| tbl.decode(addr, bytes, ctx, exec_only)),
+            Self::Aarch64Fp(tbl, sve, mte) => mte
+                .as_deref()
+                .and_then(|m| m.decode(addr, bytes, ctx, exec_only))
+                .or_else(|| {
+                    sve.as_deref()
+                        .and_then(|s| s.decode(addr, bytes, ctx, exec_only))
+                })
+                .or_else(|| tbl.decode_fp_only(addr, bytes, ctx, exec_only)),
+            Self::Riscv32(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Riscv64(tbl) => tbl.decode(addr, bytes, ctx, exec_only),
             Self::Riscv64Rva23(tbl) => tbl.decode_rva23_only(addr, bytes, ctx, exec_only),
             Self::Arm(tbl) => tbl.decode(addr, bytes, ctx, exec_only),

@@ -75,7 +75,12 @@ pub fn install_post_exec_seccomp(no_net: bool) -> Result<(), CliError> {
     }
 }
 
-/// Executable name of the pure-Rust Landlock + seccomp-BPF fallback launcher.
+/// Executable name of the pure-Rust OS sandbox launcher (`gndli-sandbox-launch`).
+#[cfg(windows)]
+pub const SANDBOX_LAUNCHER_BIN: &str = "gndli-sandbox-launch.exe";
+
+/// Executable name of the pure-Rust OS sandbox launcher (`gndli-sandbox-launch`).
+#[cfg(not(windows))]
 pub const SANDBOX_LAUNCHER_BIN: &str = "gndli-sandbox-launch";
 
 /// Selected OS-enforced sandbox backend for `--secure-os`.
@@ -203,29 +208,46 @@ pub fn build_launcher_plan(
             return Err(err);
         }
     };
-    let mut launcher_args: Vec<String> =
-        ["--no-net", "--no-rwx", "--require-landlock", "--chdir", "/"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+    let mut launcher_args: Vec<String> = vec!["--no-net".into(), "--no-rwx".into()];
+    #[cfg(target_os = "linux")]
+    launcher_args.push("--require-landlock".into());
+    #[cfg(unix)]
+    launcher_args.extend(["--chdir".into(), "/".into()]);
+
+    // Apply OS-level resource bounds for untrusted execution subcommands (`run` / `sys`).
+    if let Some((as_mb, cpu_secs, nofile)) = os_rlimits_for_command(cmd) {
+        launcher_args.extend([
+            "--max-as-mb".into(),
+            as_mb.to_string(),
+            "--max-cpu-secs".into(),
+            cpu_secs.to_string(),
+            "--max-nofile".into(),
+            nofile.to_string(),
+        ]);
+    }
 
     // Canonicalize only the fixed system library paths (handles merged-usr `/lib -> usr/lib`
     // symlinks) while keeping user-supplied paths strictly un-canonicalized and symlink-rejected.
-    let mut sys_ro = BTreeSet::new();
-    for cand in [
-        "/usr/lib",
-        "/usr/lib64",
-        "/lib",
-        "/lib64",
-        "/etc/ld.so.cache",
-    ] {
-        if let Ok(canon) = fs::canonicalize(cand) {
-            sys_ro.insert(canon);
+    #[cfg(target_os = "linux")]
+    {
+        let mut sys_ro = BTreeSet::new();
+        for cand in [
+            "/usr/lib",
+            "/usr/lib64",
+            "/lib",
+            "/lib64",
+            "/etc/ld.so.cache",
+        ] {
+            if let Ok(canon) = fs::canonicalize(cand) {
+                sys_ro.insert(canon);
+            }
+        }
+        for dir in sys_ro {
+            launcher_args.extend(["--ro".into(), dir.to_string_lossy().into_owned()]);
         }
     }
-    for dir in sys_ro {
-        launcher_args.extend(["--ro".into(), dir.to_string_lossy().into_owned()]);
-    }
+    #[cfg(not(target_os = "linux"))]
+    let _sys_ro_unused = BTreeSet::<PathBuf>::new();
     let exe_str = io.exe_canon.to_string_lossy().into_owned();
     launcher_args.extend(["--ro".into(), exe_str.clone()]);
 
@@ -253,4 +275,31 @@ pub fn build_launcher_plan(
         staged_out_file: io.staged_out_file,
         staged_out_dir: io.staged_out_dir,
     })
+}
+
+fn os_rlimits_for_command(cmd: &CliCommand) -> Option<(u64, u64, u64)> {
+    match cmd {
+        CliCommand::Run(r) => {
+            let guest_ram_mb = r.max_ram_mb.unwrap_or(256);
+            let as_mb = guest_ram_mb.saturating_add(2_048);
+            let timeout_ms = r.timeout_ms.unwrap_or(30_000);
+            let cpu_secs = (timeout_ms / 1_000).saturating_add(15).clamp(15, 600);
+            let nofile = r.max_fds.map_or(256u64, |fds| {
+                (fds as u64).saturating_add(128).clamp(128, 1024)
+            });
+            Some((as_mb, cpu_secs, nofile))
+        }
+        CliCommand::Sys(s) => {
+            let guest_ram_mb = s
+                .max_ram_mb
+                .unwrap_or(gndli_agent::DEFAULT_SECURE_SYS_MAX_RAM_MB);
+            let as_mb = guest_ram_mb.saturating_add(2_048);
+            let timeout_ms = s
+                .timeout_ms
+                .unwrap_or(gndli_agent::DEFAULT_SECURE_SYS_TIMEOUT_MS);
+            let cpu_secs = (timeout_ms / 1_000).saturating_add(15).clamp(15, 600);
+            Some((as_mb, cpu_secs, 256))
+        }
+        _ => None,
+    }
 }

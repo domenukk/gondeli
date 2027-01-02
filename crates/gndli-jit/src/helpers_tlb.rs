@@ -9,16 +9,23 @@ use std::sync::Arc;
 
 use gndli_emu::{BitExactPageSlot, ShadowState};
 
-use crate::abi::{DEFAULT_TLB_ENTRIES, NativeTlbEntry, SHADOW_TLB_ENTRIES};
+use crate::abi::{
+    DEFAULT_HUGE_TLB_ENTRIES, DEFAULT_TLB_ENTRIES, HUGE_PAGE_SHIFT, NativeTlbEntry,
+    SHADOW_TLB_ENTRIES,
+};
 
-/// Maximum number of resident per-`MmuMode` split TLB banks (`2 * 3 * 512 * 16 B = 48 KiB`).
+/// Maximum number of resident per-`MmuMode` split TLB banks.
 const MAX_TLB_BANKS: usize = 2;
 
 const _: () = {
     assert!(
-        MAX_TLB_BANKS * 3 * DEFAULT_TLB_ENTRIES * core::mem::size_of::<NativeTlbEntry>()
-            <= 48 * 1024
+        MAX_TLB_BANKS
+            * 3
+            * (DEFAULT_TLB_ENTRIES + DEFAULT_HUGE_TLB_ENTRIES)
+            * core::mem::size_of::<NativeTlbEntry>()
+            <= 256 * 1024
     );
+    assert!(DEFAULT_HUGE_TLB_ENTRIES.is_power_of_two());
 };
 
 struct TlbBank {
@@ -26,8 +33,13 @@ struct TlbBank {
     write: Box<[NativeTlbEntry]>,
     read_write: Box<[NativeTlbEntry]>,
     /// Bitmask superset of all slot indices holding a non-`INVALID` entry in any of the three
-    /// tables, enabling `O(live)` clears on `tlb_epoch` bumps and paged CoW invalidations.
+    /// `4 KiB` tables, enabling `O(live)` clears on `tlb_epoch` bumps and paged CoW invalidations.
     occ: Box<[u64]>,
+    huge_read: Box<[NativeTlbEntry]>,
+    huge_write: Box<[NativeTlbEntry]>,
+    huge_read_write: Box<[NativeTlbEntry]>,
+    /// Bitmask superset of all populated hugepage TLB slot indices (`O(live)` clears).
+    huge_occ: Box<[u64]>,
     instance_id: u64,
     epoch: u64,
     mmu_mode: u8,
@@ -35,12 +47,23 @@ struct TlbBank {
 }
 
 impl TlbBank {
-    fn new(len: usize, instance_id: u64, epoch: u64, mmu_mode: u8, last_used: u64) -> Self {
+    fn new(
+        len: usize,
+        huge_len: usize,
+        instance_id: u64,
+        epoch: u64,
+        mmu_mode: u8,
+        last_used: u64,
+    ) -> Self {
         Self {
             read: vec![NativeTlbEntry::INVALID; len].into_boxed_slice(),
             write: vec![NativeTlbEntry::INVALID; len].into_boxed_slice(),
             read_write: vec![NativeTlbEntry::INVALID; len].into_boxed_slice(),
             occ: vec![0u64; len.div_ceil(64)].into_boxed_slice(),
+            huge_read: vec![NativeTlbEntry::INVALID; huge_len].into_boxed_slice(),
+            huge_write: vec![NativeTlbEntry::INVALID; huge_len].into_boxed_slice(),
+            huge_read_write: vec![NativeTlbEntry::INVALID; huge_len].into_boxed_slice(),
+            huge_occ: vec![0u64; huge_len.div_ceil(64)].into_boxed_slice(),
             instance_id,
             epoch,
             mmu_mode,
@@ -61,6 +84,22 @@ impl TlbBank {
             }
             *word = 0;
         }
+        self.clear_huge_entries();
+    }
+
+    fn clear_huge_entries(&mut self) {
+        for (w, word) in self.huge_occ.iter_mut().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w << 6) | bit;
+                self.huge_read[idx] = NativeTlbEntry::INVALID;
+                self.huge_write[idx] = NativeTlbEntry::INVALID;
+                self.huge_read_write[idx] = NativeTlbEntry::INVALID;
+            }
+            *word = 0;
+        }
     }
 }
 
@@ -72,15 +111,24 @@ pub(crate) struct TlbRawParts {
     pub(crate) occ: *mut u64,
     pub(crate) len: usize,
     pub(crate) mask: u64,
+    pub(crate) huge_read: *mut NativeTlbEntry,
+    pub(crate) huge_write: *mut NativeTlbEntry,
+    pub(crate) huge_rw: *mut NativeTlbEntry,
+    pub(crate) huge_occ: *mut u64,
+    pub(crate) huge_len: usize,
+    pub(crate) huge_mask: u64,
+    pub(crate) huge_shift: u8,
 }
 
 /// Owned split direct-mapped native inline TLB partitioned across up to [`MAX_TLB_BANKS`]
-/// active `MmuMode`s (each holding read, write, and combined read+write tables) so privilege-level
-/// switches (`EL0 <-> EL1 <-> EL2`, `U <-> S`, `CPL3 <-> CPL0`) keep sibling banks warm while
-/// capping total footprint at `48 KiB`.
+/// active `MmuMode`s (each holding `4 KiB` and `2 MiB`/`1 MiB` hugepage read, write, and combined
+/// read+write tables) so privilege-level switches (`EL0 <-> EL1 <-> EL2`, `U <-> S`, `CPL3 <-> CPL0`)
+/// keep sibling banks warm.
 pub(crate) struct NativeTlb {
     banks: Vec<TlbBank>,
     entries: usize,
+    huge_entries: usize,
+    huge_shift: u8,
     active: usize,
     tick: u64,
 }
@@ -102,14 +150,34 @@ impl Default for NativeTlb {
 }
 
 impl NativeTlb {
-    /// Creates an empty partitioned split TLB with `entries` slots per table (power of two).
+    /// Creates an empty partitioned split TLB with `entries` `4 KiB` slots and
+    /// [`DEFAULT_HUGE_TLB_ENTRIES`] hugepage slots per table (power of two).
     pub(crate) fn new(entries: usize) -> Self {
         let len = entries.max(1).next_power_of_two();
+        let huge_len = DEFAULT_HUGE_TLB_ENTRIES.max(1).next_power_of_two();
         Self {
-            banks: vec![TlbBank::new(len, 0, u64::MAX, u8::MAX, 0)],
+            banks: vec![TlbBank::new(len, huge_len, 0, u64::MAX, u8::MAX, 0)],
             entries: len,
+            huge_entries: huge_len,
+            huge_shift: HUGE_PAGE_SHIFT as u8,
             active: 0,
             tick: 1,
+        }
+    }
+
+    /// Configures the inline hugepage TLB granularity (`21` for `2 MiB`, `20` for ARM32 `1 MiB`
+    /// sections), clearing hugepage entries whenever the active shift changes.
+    pub(crate) fn set_huge_shift(&mut self, shift: u8) {
+        let clamped = if shift == 20 {
+            20
+        } else {
+            HUGE_PAGE_SHIFT as u8
+        };
+        if self.huge_shift != clamped {
+            self.huge_shift = clamped;
+            for bank in &mut self.banks {
+                bank.clear_huge_entries();
+            }
         }
     }
 
@@ -121,8 +189,8 @@ impl NativeTlb {
         }
     }
 
-    /// Invalidates only the TLB slots overlapping `[start, start + len)` across all valid banks
-    /// (non-paged mode).
+    /// Invalidates both `4 KiB` and hugepage TLB slots overlapping `[start, start + len)` across
+    /// all valid banks in `O(spanned_pages)`.
     pub(crate) fn invalidate_range(&mut self, start: u64, len: u64) {
         let n = self.entries;
         if len == 0 || n == 0 {
@@ -133,6 +201,12 @@ impl NativeTlb {
         let last_pfn = end >> 12;
         let full = last_pfn.saturating_sub(first_pfn).saturating_add(1) >= n as u64;
         let mask = n - 1;
+        let hn = self.huge_entries;
+        let hshift = u32::from(self.huge_shift);
+        let first_hfn = start >> hshift;
+        let last_hfn = end >> hshift;
+        let hfull = hn == 0 || last_hfn.saturating_sub(first_hfn).saturating_add(1) >= hn as u64;
+        let hmask = hn.saturating_sub(1);
         for bank in &mut self.banks {
             if bank.instance_id == 0 {
                 continue;
@@ -148,6 +222,17 @@ impl NativeTlb {
                 bank.write[idx] = NativeTlbEntry::INVALID;
                 bank.read_write[idx] = NativeTlbEntry::INVALID;
                 bank.occ[idx >> 6] &= !(1u64 << (idx & 63));
+            }
+            if hfull {
+                bank.clear_huge_entries();
+            } else {
+                for hfn in first_hfn..=last_hfn {
+                    let hidx = (hfn as usize) & hmask;
+                    bank.huge_read[hidx] = NativeTlbEntry::INVALID;
+                    bank.huge_write[hidx] = NativeTlbEntry::INVALID;
+                    bank.huge_read_write[hidx] = NativeTlbEntry::INVALID;
+                    bank.huge_occ[hidx >> 6] &= !(1u64 << (hidx & 63));
+                }
             }
         }
     }
@@ -193,6 +278,7 @@ impl NativeTlb {
             let idx = self.banks.len();
             self.banks.push(TlbBank::new(
                 self.entries,
+                self.huge_entries,
                 instance_id,
                 mmu_epoch,
                 mmu_mode,
@@ -226,6 +312,7 @@ impl NativeTlb {
     pub(crate) fn raw_parts_mut(&mut self) -> TlbRawParts {
         let bank = &mut self.banks[self.active];
         let len = bank.read.len();
+        let huge_len = bank.huge_read.len();
         TlbRawParts {
             read: bank.read.as_mut_ptr(),
             write: bank.write.as_mut_ptr(),
@@ -233,6 +320,13 @@ impl NativeTlb {
             occ: bank.occ.as_mut_ptr(),
             len,
             mask: (len - 1) as u64,
+            huge_read: bank.huge_read.as_mut_ptr(),
+            huge_write: bank.huge_write.as_mut_ptr(),
+            huge_rw: bank.huge_read_write.as_mut_ptr(),
+            huge_occ: bank.huge_occ.as_mut_ptr(),
+            huge_len,
+            huge_mask: (huge_len - 1) as u64,
+            huge_shift: self.huge_shift,
         }
     }
 }

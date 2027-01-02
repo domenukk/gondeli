@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use gndli_sleigh::ExecutionFidelity;
 use serde::{Deserialize, Serialize};
 
+use crate::mmu::fast_tlb::FastTlbCache;
 use crate::mmu::{
     AddressTranslator, PhysMem, TranslateRequest, TranslationFault, TranslationFaultKind,
     TranslationPerms, TranslationResult,
@@ -325,6 +326,8 @@ pub struct RiscvSv {
     /// Integrated 64-entry PMP unit.
     pub pmp: Pmp,
     tlb: BTreeMap<(u16, u64), SvTlbEntry>,
+    #[serde(skip)]
+    fast_tlb: FastTlbCache<SvTlbEntry>,
 }
 
 impl Default for RiscvSv {
@@ -345,6 +348,7 @@ impl RiscvSv {
             svadu: false,
             pmp: Pmp::new(),
             tlb: BTreeMap::new(),
+            fast_tlb: FastTlbCache::new(),
         }
     }
 
@@ -397,24 +401,38 @@ impl RiscvSv {
             }
         };
         match (va, asid) {
-            (None, None) => self.tlb.clear(),
-            (Some(v), None) => self.tlb.retain(|_, e| {
-                if v >= e.va_base && v - e.va_base < e.page_size {
-                    record(e);
-                    false
-                } else {
-                    true
-                }
-            }),
-            (None, Some(a)) => self.tlb.retain(|_, e| e.global || e.asid != a),
-            (Some(v), Some(a)) => self.tlb.retain(|_, e| {
-                if !e.global && e.asid == a && v >= e.va_base && v - e.va_base < e.page_size {
-                    record(e);
-                    false
-                } else {
-                    true
-                }
-            }),
+            (None, None) => {
+                self.tlb.clear();
+                self.fast_tlb.clear_all();
+            }
+            (Some(v), None) => {
+                self.tlb.retain(|_, e| {
+                    if v >= e.va_base && v - e.va_base < e.page_size {
+                        record(e);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.fast_tlb.invalidate_va(v);
+            }
+            (None, Some(a)) => {
+                self.tlb.retain(|_, e| e.global || e.asid != a);
+                self.fast_tlb.retain(|e| e.global || e.asid != a);
+            }
+            (Some(v), Some(a)) => {
+                self.tlb.retain(|_, e| {
+                    if !e.global && e.asid == a && v >= e.va_base && v - e.va_base < e.page_size {
+                        record(e);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.fast_tlb.retain(|e| {
+                    e.global || e.asid != a || !(v >= e.va_base && v - e.va_base < e.page_size)
+                });
+            }
         }
         evicted
     }
@@ -503,8 +521,16 @@ impl RiscvSv {
         })
     }
 
-    fn lookup_tlb(&self, va: u64) -> Option<SvTlbEntry> {
+    fn lookup_tlb(&mut self, va: u64) -> Option<SvTlbEntry> {
         let asid = self.asid();
+        let cur_ctx = u64::from(asid);
+        let glob_ctx = u64::MAX;
+        if let Some(hit) = self.fast_tlb.lookup(va, cur_ctx, glob_ctx) {
+            return Some(hit);
+        }
+        if self.fast_tlb.is_complete() || self.tlb.is_empty() {
+            return None;
+        }
         let shifts = [12u32, 21, 30, 39, 48];
         for key_asid in [asid, 0] {
             for shift in shifts {
@@ -513,6 +539,12 @@ impl RiscvSv {
                     && (e.global || e.asid == asid)
                     && e.page_size == (1u64 << shift)
                 {
+                    let ctx = if e.global {
+                        glob_ctx
+                    } else {
+                        u64::from(e.asid)
+                    };
+                    self.fast_tlb.insert(e.va_base, e.page_size, ctx, e);
                     return Some(e);
                 }
             }
@@ -712,6 +744,13 @@ impl AddressTranslator for RiscvSv {
                 let _ack = a;
             }
             let _prev = self.tlb.insert((entry.asid, va_base >> 12), entry);
+            let ctx = if entry.global {
+                u64::MAX
+            } else {
+                u64::from(entry.asid)
+            };
+            self.fast_tlb
+                .insert(entry.va_base, entry.page_size, ctx, entry);
             return Ok(result);
         }
     }

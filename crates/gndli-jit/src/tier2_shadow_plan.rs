@@ -44,7 +44,14 @@ pub(crate) fn superblock_supports_inline_shadow(sb: &SuperBlock) -> bool {
                         | OptOp::Float { .. }
                         | OptOp::FloatExt { .. }
                         | OptOp::VecFloat { .. }
+                        | OptOp::VecInt { .. }
+                        | OptOp::VecMem { .. }
                         | OptOp::ArmBranchInd { .. }
+                        | OptOp::CallOtherInline { .. }
+                        | OptOp::CsrAccess { .. }
+                        | OptOp::FastSysreg { .. }
+                        | OptOp::RvvOp { .. }
+                        | OptOp::AvxGather { .. }
                 ) {
                     return false;
                 }

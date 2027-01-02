@@ -363,7 +363,7 @@ fn reject_libafl_only_fuzz_flags(args: &FuzzArgs) -> Result<(), CliError> {
 }
 
 pub(crate) fn check_lua_cli_allowed(
-    script: &Path,
+    label: &str,
     has_lua_dir: bool,
     sandbox: SandboxMode,
 ) -> Result<(), CliError> {
@@ -371,13 +371,12 @@ pub(crate) fn check_lua_cli_allowed(
     #[cfg(not(feature = "lua"))]
     {
         Err(CliError::runtime(format!(
-            "Lua script `{}` requires building `gndli` with `--features lua` (or `--features lua-jit`)",
-            script.display()
+            "Lua script `{label}` requires building `gndli` with `--features lua` (or `--features lua-jit`)"
         )))
     }
     #[cfg(feature = "lua")]
     {
-        let _checked = script;
+        let _checked = label;
         Ok(())
     }
 }
@@ -388,21 +387,34 @@ pub(crate) fn load_cli_lua_script(
     has_gdb: bool,
     sandbox: SandboxMode,
 ) -> Result<Option<LoadedLuaScript>, CliError> {
-    let Some(ref path) = obs.lua_script else {
+    if !obs.has_lua() {
         return Ok(None);
-    };
+    }
     if has_gdb {
         return Err(CliError::runtime(
-            "--lua-script cannot be combined with --gdb",
+            "--lua/--lua-script cannot be combined with --gdb",
         ));
     }
-    Ok(Some(LoadedLuaScript::from_file_with_io(
-        path,
-        obs.effective_lua_fuel(),
-        obs.lua_io_mode(),
-        sandbox,
-        false,
-    )?))
+    if let Some(ref path) = obs.lua_script {
+        return Ok(Some(LoadedLuaScript::from_file_with_io(
+            path,
+            obs.effective_lua_fuel(),
+            obs.lua_io_mode(),
+            sandbox,
+            false,
+        )?));
+    }
+    if let Some(ref src) = obs.lua_inline {
+        return Ok(Some(LoadedLuaScript::from_source_with_io(
+            Some("<inline>".to_string()),
+            src.clone(),
+            obs.effective_lua_fuel(),
+            obs.lua_io_mode(),
+            sandbox,
+            false,
+        )?));
+    }
+    Ok(None)
 }
 
 #[cfg(feature = "lua")]

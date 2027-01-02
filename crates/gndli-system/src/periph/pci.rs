@@ -16,6 +16,7 @@ use crate::bus::{BusError, Peripheral, checked_end};
 use crate::firewall_ip::FirewalledPhysMem;
 use crate::iommu_extra::SharedIommu;
 use crate::mmu::PhysMem;
+use crate::periph::gicv3::GicV3Its;
 use crate::time::ChipId;
 use crate::trust::{BusTxn, InitiatorId, SecurityState, SharedFabricFirewall};
 
@@ -37,6 +38,14 @@ pub const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 pub const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 /// PCI Command register bit 10: legacy INTx disable.
 pub const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+/// PCI Capability ID for Message Signaled Interrupts (`MSI`).
+pub const PCI_CAP_ID_MSI: u8 = 0x05;
+/// PCI Status bit 4: Capabilities List present.
+pub const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
+/// PCI MSI Message Control bit 0: MSI enable.
+pub const PCI_MSI_CTRL_ENABLE: u16 = 1 << 0;
+/// PCI MSI Message Control bit 7: 64-bit address capable.
+pub const PCI_MSI_CTRL_64BIT: u16 = 1 << 7;
 
 const MAX_PENDING_PCI_EVENTS: usize = 4096;
 const BAR_OFFSET_START: usize = 0x10;
@@ -446,6 +455,65 @@ impl PciDevice {
         self.dma_xfer(iova, mem, PciDmaBuf::Write(data))
     }
 
+    /// Program a standard 64-bit PCI MSI capability block at `cap_offset` (`>= 0x40`, dword-aligned)
+    /// and link the PCI Capabilities Pointer (`0x34`) / Status (`CAP_LIST`) to it.
+    pub fn configure_msi_capability(
+        &mut self,
+        cap_offset: usize,
+        address: u64,
+        data: u16,
+        enabled: bool,
+    ) -> Result<(), BusError> {
+        if cap_offset < 0x40 || (cap_offset & 0x3) != 0 || cap_offset + 16 > PCI_CONFIG_SPACE_SIZE {
+            return Err(BusError::InvalidSize {
+                size: cap_offset as u64,
+            });
+        }
+        self.config[0x34] = cap_offset as u8;
+        self.set_status(self.status() | PCI_STATUS_CAP_LIST);
+        self.config[cap_offset] = PCI_CAP_ID_MSI;
+        self.config[cap_offset + 1] = 0; // next pointer
+        let ctrl = PCI_MSI_CTRL_64BIT | if enabled { PCI_MSI_CTRL_ENABLE } else { 0 };
+        self.config[cap_offset + 2..cap_offset + 4].copy_from_slice(&ctrl.to_le_bytes());
+        self.config[cap_offset + 4..cap_offset + 8]
+            .copy_from_slice(&(address as u32).to_le_bytes());
+        self.config[cap_offset + 8..cap_offset + 12]
+            .copy_from_slice(&((address >> 32) as u32).to_le_bytes());
+        self.config[cap_offset + 12..cap_offset + 14].copy_from_slice(&data.to_le_bytes());
+        Ok(())
+    }
+
+    /// Read `(enabled, address, data)` from a 64-bit PCI MSI capability block at `cap_offset`.
+    #[must_use]
+    pub fn read_msi_capability(&self, cap_offset: usize) -> Option<(bool, u64, u32)> {
+        if cap_offset < 0x40
+            || cap_offset + 14 > PCI_CONFIG_SPACE_SIZE
+            || self.config[cap_offset] != PCI_CAP_ID_MSI
+        {
+            return None;
+        }
+        let ctrl = u16::from_le_bytes([self.config[cap_offset + 2], self.config[cap_offset + 3]]);
+        let lo = u32::from_le_bytes([
+            self.config[cap_offset + 4],
+            self.config[cap_offset + 5],
+            self.config[cap_offset + 6],
+            self.config[cap_offset + 7],
+        ]);
+        let (addr, data_off) = if (ctrl & PCI_MSI_CTRL_64BIT) != 0 {
+            let hi = u32::from_le_bytes([
+                self.config[cap_offset + 8],
+                self.config[cap_offset + 9],
+                self.config[cap_offset + 10],
+                self.config[cap_offset + 11],
+            ]);
+            (u64::from(lo) | (u64::from(hi) << 32), cap_offset + 12)
+        } else {
+            (u64::from(lo), cap_offset + 8)
+        };
+        let data = u16::from_le_bytes([self.config[data_off], self.config[data_off + 1]]);
+        Some(((ctrl & PCI_MSI_CTRL_ENABLE) != 0, addr, u32::from(data)))
+    }
+
     /// Reset mutable runtime state (command, status, BAR probe flags, and assigned BAR bases).
     pub fn reset(&mut self) {
         self.set_command(0);
@@ -593,6 +661,8 @@ pub struct PciBus {
     intx_callback: Option<PciIntxCallback>,
     #[serde(skip)]
     msi_callback: Option<PciMsiCallback>,
+    #[serde(skip)]
+    its_doorbells: BTreeMap<u64, GicV3Its>,
 }
 
 impl fmt::Debug for PciBus {
@@ -617,6 +687,7 @@ impl PciBus {
             pending_msis: VecDeque::new(),
             intx_callback: None,
             msi_callback: None,
+            its_doorbells: BTreeMap::new(),
         }
     }
 
@@ -671,6 +742,19 @@ impl PciBus {
         self.msi_callback = callback;
     }
 
+    /// Attach a [`GicV3Its`] doorbell at `translater_addr` (`its_base + GITS_TRANSLATER`).
+    ///
+    /// Any [`Self::trigger_msi`] targeting `translater_addr` automatically translates the device's
+    /// Requester/Stream ID and MSI payload (`EventID`) into an LPI on the ITS.
+    pub fn attach_its_doorbell(&mut self, translater_addr: u64, its: GicV3Its) {
+        let _prev = self.its_doorbells.insert(translater_addr, its);
+    }
+
+    /// Detach a previously attached [`GicV3Its`] doorbell at `translater_addr`.
+    pub fn detach_its_doorbell(&mut self, translater_addr: u64) -> Option<GicV3Its> {
+        self.its_doorbells.remove(&translater_addr)
+    }
+
     /// Record and notify a legacy INTx transition (`pin` must be `1..=4` for `INTA#..INTD#`).
     pub fn raise_intx(&mut self, bdf: PciBdf, pin: u8, asserted: bool) {
         if !(1..=4).contains(&pin) {
@@ -696,10 +780,12 @@ impl PciBus {
         }
     }
 
-    /// Record and notify an MSI write from `bdf`.
+    /// Record and notify an MSI write from `bdf` (forwarding to an attached [`GicV3Its`] doorbell
+    /// when `address` matches a registered `GITS_TRANSLATER` physical address).
     pub fn trigger_msi(&mut self, bdf: PciBdf, address: u64, data: u32) {
+        let norm = bdf.normalized();
         let event = PciMsiEvent {
-            bdf: bdf.normalized(),
+            bdf: norm,
             address,
             data,
         };
@@ -707,6 +793,30 @@ impl PciBus {
         if let Some(cb) = &self.msi_callback {
             cb(event);
         }
+        if let Some(its) = self.its_doorbells.get(&address) {
+            let device_id = self
+                .devices
+                .get(&norm)
+                .and_then(|dev| dev.dma_config().map(|cfg| cfg.stream_id))
+                .unwrap_or_else(|| u32::from(norm.to_u16()));
+            let _delivered = its.translate_msi_direct(device_id, data);
+        }
+    }
+
+    /// Trigger an MSI from `bdf` using its programmed PCI MSI capability at `cap_offset`.
+    ///
+    /// Returns `Ok(true)` if MSI is enabled and delivered, `Ok(false)` if disabled or absent.
+    pub fn trigger_device_msi(&mut self, bdf: PciBdf, cap_offset: usize) -> Result<bool, BusError> {
+        let norm = bdf.normalized();
+        let dev = self.require_device(norm)?;
+        let Some((enabled, address, data)) = dev.read_msi_capability(cap_offset) else {
+            return Ok(false);
+        };
+        if !enabled {
+            return Ok(false);
+        }
+        self.trigger_msi(norm, address, data);
+        Ok(true)
     }
 
     /// Drain all queued legacy INTx events in FIFO order.
@@ -844,6 +954,7 @@ impl Peripheral for PciBus {
         decoded.name = self.name.clone();
         decoded.intx_callback = self.intx_callback.clone();
         decoded.msi_callback = self.msi_callback.clone();
+        decoded.its_doorbells = self.its_doorbells.clone();
         *self = decoded;
         Ok(())
     }

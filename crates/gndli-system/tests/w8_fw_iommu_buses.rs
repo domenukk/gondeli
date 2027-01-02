@@ -200,6 +200,7 @@ fn firewall_privilege_vmid_stream_lock_and_audit() {
         rule_id: 42,
         locked: false,
         dma_only: false,
+        ..Default::default()
     };
     fw.upsert_rule(rule.clone()).unwrap();
 

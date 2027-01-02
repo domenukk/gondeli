@@ -18,9 +18,11 @@ const EFAULT: i64 = -14;
 pub(crate) const S_IFREG: u32 = 0o100_000;
 /// `S_IFDIR` file-type bits.
 pub(crate) const S_IFDIR: u32 = 0o040_000;
+/// `S_IFLNK` file-type bits (portable, also available on `wasm32` for `CowVfs`).
+pub(crate) const S_IFLNK_PORTABLE: u32 = 0o120_000;
 /// `S_IFLNK` file-type bits.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const S_IFLNK: u32 = 0o120_000;
+pub(crate) const S_IFLNK: u32 = S_IFLNK_PORTABLE;
 /// Default permission bits reported for regular files.
 pub(crate) const MODE_FILE_PERMS: u32 = 0o755;
 /// Default permission bits reported for directories.

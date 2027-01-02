@@ -6,39 +6,32 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gndli_agent::SandboxMode;
 use gndli_agent::gndli_emu::{
-    CodeInjector, CpuState, DEFAULT_STACK_TOP, DefaultUserOpHandler, ElfAuxvInfo, EmuExit,
-    EmuSnapshot, Emulator, LinuxUserEnv, NondetSource, PagePerm, SanitizerConfig, SoftMmu,
-    SyscallHandler, SyscallKind, UserOpContext, UserOpHandler, UserOpOutcome, Value,
-    validate_width,
+    CodeInjector, CpuState, DarwinUserEnv, DefaultUserOpHandler, EmuExit, EmuSnapshot, Emulator,
+    LinuxUserEnv, MockNetEvent, NondetSource, SanitizerConfig, SoftMmu, SyscallHandler,
+    SyscallKind, SyscallTraceEntry, UserOpContext, UserOpHandler, UserOpOutcome, Value,
+    Win32UserEnv, run_emulator_with_limits, validate_width,
 };
 use gndli_agent::gndli_jit::{INTERCEPT_CALLOTHER, JitConfig, JitEngine, TierPolicy};
-use gndli_agent::gndli_lift::{
-    apply_context_paints, normalize_arm_interwork, tmode_mask_and_value,
-};
-use gndli_agent::gndli_loader::{LoadOptions, load_bytes};
 use gndli_agent::gndli_sleigh::{CompiledIsa, DecodedInst, IsaInfo, UserOpId};
-use gndli_agent::{SandboxMode, decode_hex, encode_hex};
-use gndli_core::{Address, ArchId, Perms, ShadowTagMode};
+#[cfg(feature = "lua")]
+use gndli_agent::lua_bridge::LuaCodeInjector;
+use gndli_core::{Address, ArchId, ShadowTagMode};
 
 use crate::dto::{
-    FfiJitStatsInitialized, FfiJitStatsUninitialized, FfiLinuxStdioReport, FfiLoadElfOptions,
-    FfiLoadElfReport, FfiSanitizerOptions, encode_dto, parse_opt_dto, parse_req_dto,
+    FfiJitStatsInitialized, FfiJitStatsUninitialized, FfiSanitizerOptions, encode_dto,
+    parse_req_dto,
 };
 pub(crate) use crate::emu_support::{
     check_total_mapped_pages, decode_page_perms, load_isa_cached, validate_mem_range,
 };
+use crate::emu_user::FfiSafeModeState;
 use crate::error::FfiError;
 use crate::sandbox::{check_jit_allowed, global_sandbox_mode};
 
 /// Marker prefix used to defer a syscall hook invocation until after the emulator mutex is dropped.
 const SYSCALL_DEFER_TAG: &str = "__gndli_ffi_defer_syscall__";
-
-/// Default user-mode Linux stack size (`2 MiB`).
-const DEFAULT_LINUX_STACK_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Maximum Linux stack size accepted via `opts_json` (`64 MiB`).
-const MAX_LINUX_STACK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Recorded single-instruction memory access delivered to an external mem hook.
 #[derive(Clone, Copy, Debug)]
@@ -78,45 +71,167 @@ fn encode_syscall_kind(kind: SyscallKind) -> PendingSyscall {
     }
 }
 
-/// Lightweight [`CodeInjector`] capturing memory accesses for the current step.
-struct FfiMemCapture {
-    enabled: Arc<AtomicBool>,
-    events: Arc<Mutex<Vec<MemHookEvent>>>,
+/// Lightweight [`CodeInjector`] capturing memory accesses for C mem hooks and optional Lua hooks.
+pub(crate) struct FfiMemCapture {
+    pub(crate) enabled: Arc<AtomicBool>,
+    pub(crate) events: Arc<Mutex<Vec<MemHookEvent>>>,
+    #[cfg(feature = "lua")]
+    pub(crate) lua: Option<LuaCodeInjector>,
 }
 
 impl CodeInjector for FfiMemCapture {
-    fn on_insn_start(&mut self, _addr: Address, _decoded: &DecodedInst, _cpu: &CpuState) {}
+    fn on_insn_start(&mut self, addr: Address, decoded: &DecodedInst, cpu: &CpuState) {
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            lua.on_insn_start(addr, decoded, cpu);
+        }
+        #[cfg(not(feature = "lua"))]
+        let _unused = (addr, decoded, cpu);
+    }
+
+    fn on_edge(&mut self, from: Address, to: Address, is_indirect: bool) {
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            lua.on_edge(from, to, is_indirect);
+        }
+        #[cfg(not(feature = "lua"))]
+        let _unused = (from, to, is_indirect);
+    }
 
     fn on_mem_read(&mut self, addr: Address, size: u32) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Ok(mut guard) = self.events.lock() {
+        if self.enabled.load(Ordering::Relaxed)
+            && let Ok(mut guard) = self.events.lock()
+        {
             guard.push(MemHookEvent {
                 addr: addr.offset,
                 size,
                 is_write: false,
             });
         }
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            lua.on_mem_read(addr, size);
+        }
     }
 
     fn on_mem_write(&mut self, addr: Address, size: u32) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Ok(mut guard) = self.events.lock() {
+        if self.enabled.load(Ordering::Relaxed)
+            && let Ok(mut guard) = self.events.lock()
+        {
             guard.push(MemHookEvent {
                 addr: addr.offset,
                 size,
                 is_write: true,
             });
         }
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            lua.on_mem_write(addr, size);
+        }
+    }
+
+    fn on_mem_fault(&mut self, pc: Address, addr: Address, size: u32, is_write: bool) {
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            lua.on_mem_fault(pc, addr, size, is_write);
+        }
+        #[cfg(not(feature = "lua"))]
+        let _unused = (pc, addr, size, is_write);
+    }
+
+    fn take_pending_trap(&mut self) -> Option<EmuExit> {
+        #[cfg(feature = "lua")]
+        if let Some(ref mut lua) = self.lua {
+            return lua.take_pending_trap();
+        }
+        None
     }
 }
 
-/// Syscall router supporting a deferred C hook plus optional [`LinuxUserEnv`] fallback.
+/// Captured guest stdio and optional Linux syscall / mock-network traces.
+pub(crate) struct UserStdioAndTraces {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) mock_net_events: Vec<MockNetEvent>,
+    pub(crate) syscalls: Vec<SyscallTraceEntry>,
+}
+
+/// Active user-mode environment attached to an [`FfiEmulator`].
+#[derive(Clone)]
+pub(crate) enum FfiUserEnv {
+    Linux(Arc<Mutex<LinuxUserEnv>>),
+    Win32(Arc<Mutex<Win32UserEnv>>),
+    Darwin(Arc<Mutex<DarwinUserEnv>>),
+}
+
+impl FfiUserEnv {
+    fn handle_syscall(
+        &self,
+        cpu: &mut CpuState,
+        mmu: &mut SoftMmu,
+        isa: &IsaInfo,
+        addr: Address,
+        kind: SyscallKind,
+        nondet: Option<&mut dyn NondetSource>,
+    ) -> Result<Option<i32>, EmuExit> {
+        match self {
+            Self::Linux(arc) => arc
+                .lock()
+                .map_err(|_p| EmuExit::HostTrap("linux env lock poisoned".to_owned()))?
+                .handle_syscall(cpu, mmu, isa, addr, kind, nondet),
+            Self::Win32(arc) => arc
+                .lock()
+                .map_err(|_p| EmuExit::HostTrap("win32 env lock poisoned".to_owned()))?
+                .handle_syscall(cpu, mmu, isa, addr, kind, nondet),
+            Self::Darwin(arc) => arc
+                .lock()
+                .map_err(|_p| EmuExit::HostTrap("darwin env lock poisoned".to_owned()))?
+                .handle_syscall(cpu, mmu, isa, addr, kind, nondet),
+        }
+    }
+
+    pub(crate) fn stdio_and_traces(&self) -> Result<UserStdioAndTraces, FfiError> {
+        match self {
+            Self::Linux(arc) => {
+                let g = arc
+                    .lock()
+                    .map_err(|_p| FfiError::panic_error("linux env lock poisoned"))?;
+                Ok(UserStdioAndTraces {
+                    stdout: g.stdout().to_vec(),
+                    stderr: g.stderr().to_vec(),
+                    mock_net_events: g.mock_net_events().to_vec(),
+                    syscalls: g.syscall_trace().to_vec(),
+                })
+            }
+            Self::Win32(arc) => {
+                let g = arc
+                    .lock()
+                    .map_err(|_p| FfiError::panic_error("win32 env lock poisoned"))?;
+                Ok(UserStdioAndTraces {
+                    stdout: g.stdout().to_vec(),
+                    stderr: g.stderr().to_vec(),
+                    mock_net_events: Vec::new(),
+                    syscalls: Vec::new(),
+                })
+            }
+            Self::Darwin(arc) => {
+                let g = arc
+                    .lock()
+                    .map_err(|_p| FfiError::panic_error("darwin env lock poisoned"))?;
+                Ok(UserStdioAndTraces {
+                    stdout: g.stdout().to_vec(),
+                    stderr: g.stderr().to_vec(),
+                    mock_net_events: Vec::new(),
+                    syscalls: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
+/// Syscall router supporting a deferred C hook plus optional user-mode OS env fallback.
 struct FfiSyscallRouter {
-    linux: Option<Arc<Mutex<LinuxUserEnv>>>,
+    user_env: Option<FfiUserEnv>,
     has_hook: Arc<AtomicBool>,
     bypass_once: Arc<AtomicBool>,
     pending: Arc<Mutex<Option<PendingSyscall>>>,
@@ -143,10 +258,7 @@ impl SyscallHandler for FfiSyscallRouter {
             *slot = Some(info);
             return Err(EmuExit::HostTrap(SYSCALL_DEFER_TAG.to_owned()));
         }
-        if let Some(ref linux) = self.linux {
-            let mut env = linux
-                .lock()
-                .map_err(|_p| EmuExit::HostTrap("linux env lock poisoned".to_owned()))?;
+        if let Some(ref env) = self.user_env {
             env.handle_syscall(cpu, mmu, isa, addr, kind, nondet)
         } else {
             Err(EmuExit::HostTrap(format!(
@@ -223,14 +335,6 @@ pub(crate) struct TaggedEmuSnapshot {
     snap: EmuSnapshot,
 }
 
-fn arches_compatible(elf_arch: ArchId, emu_arch: ArchId) -> bool {
-    elf_arch == emu_arch
-        || matches!(
-            (elf_arch, emu_arch),
-            (ArchId::Arm, ArchId::Thumb) | (ArchId::Thumb, ArchId::Arm)
-        )
-}
-
 /// Execution summary of a single FFI `step` or `run` chunk (returned while mutex is held).
 pub(crate) struct StepChunk {
     /// Emulation exit reason.
@@ -247,15 +351,16 @@ pub(crate) struct StepChunk {
 
 /// Opaque standalone emulator stored behind a [`crate::HandleKind::Emulator`] handle.
 pub(crate) struct FfiEmulator {
-    emu: Emulator,
+    pub(crate) emu: Emulator,
     jit: Option<JitEngine>,
-    use_jit: bool,
-    sandbox: SandboxMode,
-    linux: Option<Arc<Mutex<LinuxUserEnv>>>,
-    last_exit_code: Option<i32>,
+    pub(crate) use_jit: bool,
+    pub(crate) sandbox: SandboxMode,
+    pub(crate) safe_cfg: FfiSafeModeState,
+    pub(crate) user_env: Option<FfiUserEnv>,
+    pub(crate) last_exit_code: Option<i32>,
     dirty_base: Option<EmuSnapshot>,
-    mem_hook_enabled: Arc<AtomicBool>,
-    mem_events: Arc<Mutex<Vec<MemHookEvent>>>,
+    pub(crate) mem_hook_enabled: Arc<AtomicBool>,
+    pub(crate) mem_events: Arc<Mutex<Vec<MemHookEvent>>>,
     syscall_hook_enabled: Arc<AtomicBool>,
     syscall_bypass_once: Arc<AtomicBool>,
     syscall_pending: Arc<Mutex<Option<PendingSyscall>>>,
@@ -276,9 +381,11 @@ impl FfiEmulator {
         emu.set_code_injector(Some(Box::new(FfiMemCapture {
             enabled: Arc::clone(&mem_hook_enabled),
             events: Arc::clone(&mem_events),
+            #[cfg(feature = "lua")]
+            lua: None,
         })));
         emu.set_syscall_handler(Some(Box::new(FfiSyscallRouter {
-            linux: None,
+            user_env: None,
             has_hook: Arc::clone(&syscall_hook_enabled),
             bypass_once: Arc::clone(&syscall_bypass_once),
             pending: Arc::clone(&syscall_pending),
@@ -287,12 +394,14 @@ impl FfiEmulator {
             default: DefaultUserOpHandler,
             hook: Arc::clone(&userop_hook),
         }));
+        let sandbox = global_sandbox_mode();
         Self {
             emu,
             jit: None,
             use_jit: false,
-            sandbox: global_sandbox_mode(),
-            linux: None,
+            sandbox,
+            safe_cfg: FfiSafeModeState::for_sandbox(sandbox),
+            user_env: None,
             last_exit_code: None,
             dirty_base: None,
             mem_hook_enabled,
@@ -305,7 +414,7 @@ impl FfiEmulator {
         }
     }
 
-    fn default_space(&self) -> gndli_core::AddressSpaceId {
+    pub(crate) fn default_space(&self) -> gndli_core::AddressSpaceId {
         self.emu.isa_info().default_space
     }
 
@@ -560,6 +669,17 @@ impl FfiEmulator {
         self.code_hook_installed
     }
 
+    pub(crate) fn step_budget_for(&self, max_insns: u64) -> u64 {
+        match self.safe_cfg.limits.effective_step_budget() {
+            Some(cap) => max_insns.min(cap),
+            None => max_insns,
+        }
+    }
+
+    pub(crate) fn timeout_ms(&self) -> Option<u64> {
+        self.safe_cfg.limits.timeout_ms
+    }
+
     pub(crate) fn decode_insn_len(&mut self, pc: u64) -> u32 {
         let sp = self.default_space();
         let ctx = self.emu.context();
@@ -570,7 +690,11 @@ impl FfiEmulator {
     }
 
     /// Execute one chunk (1 instruction when hooks are installed, or up to `budget` otherwise).
-    pub(crate) fn run_chunk(&mut self, budget: u64) -> Result<StepChunk, FfiError> {
+    pub(crate) fn run_chunk(
+        &mut self,
+        budget: u64,
+        remaining_timeout_ms: Option<u64>,
+    ) -> Result<StepChunk, FfiError> {
         if self.use_jit {
             check_jit_allowed(self.sandbox)?;
         }
@@ -582,9 +706,32 @@ impl FfiEmulator {
         }
         let before = self.emu.icount();
         let hooked = self.needs_single_step();
-        let (exit, tier) = if hooked || budget == 1 {
+        let eff_budget = match self.safe_cfg.limits.effective_step_budget() {
+            Some(cap) => budget.min(cap),
+            None => budget,
+        };
+        #[cfg(feature = "lua")]
+        let lua_res = self.run_lua_hooks_chunk(eff_budget, remaining_timeout_ms)?;
+        #[cfg(not(feature = "lua"))]
+        let lua_res: Option<EmuExit> = None;
+
+        let (exit, tier) = if let Some(ex) = lua_res {
+            (ex, "tier0_lua")
+        } else if hooked || eff_budget == 1 {
             let ex = self.emu.step_insn();
             (ex, if hooked { "tier0_hooked" } else { "tier0" })
+        } else if remaining_timeout_ms.is_some()
+            || self.safe_cfg.limits.timeout_ms.is_some()
+            || self.safe_cfg.safe_mode
+            || self.safe_cfg.limits.max_steps.is_some()
+        {
+            let mut lim = self.safe_cfg.limits;
+            lim.max_steps = Some(eff_budget);
+            if let Some(rem_ms) = remaining_timeout_ms {
+                lim.timeout_ms = Some(rem_ms);
+            }
+            let ex = run_emulator_with_limits(&mut self.emu, &lim, None);
+            (ex, "tier0_bounded")
         } else if self.use_jit {
             check_jit_allowed(self.sandbox)?;
             self.ensure_jit()?;
@@ -593,11 +740,11 @@ impl FfiEmulator {
                 .as_mut()
                 .ok_or_else(|| FfiError::runtime_error("JIT engine missing"))?;
             let ex = jit
-                .run(&mut self.emu, budget)
+                .run(&mut self.emu, eff_budget)
                 .map_err(|err| FfiError::runtime_error(format!("JIT run: {err}")))?;
             (ex, "jit")
         } else {
-            let ex = self.emu.run(budget);
+            let ex = self.emu.run(eff_budget);
             (ex, "tier0")
         };
         let retired = self.emu.icount().saturating_sub(before);
@@ -767,164 +914,18 @@ impl FfiEmulator {
             .get_reg_range(vn.offset as usize, vn.size as usize))
     }
 
-    /// Load a static Linux ELF into the emulator and configure [`LinuxUserEnv`].
-    pub(crate) fn load_elf(
-        &mut self,
-        data: &[u8],
-        opts_json: Option<&str>,
-    ) -> Result<String, FfiError> {
-        let parsed: FfiLoadElfOptions = parse_opt_dto(opts_json, "opts_json")?;
-        let argv = match parsed.argv {
-            Some(list) if !list.is_empty() => list,
-            _ => vec!["guest".to_owned()],
-        };
-        let envp = parsed.envp.unwrap_or_default();
-        let stdin_bytes = match parsed.stdin_hex {
-            Some(hex) => decode_hex(&hex)
-                .map_err(|err| FfiError::parse_error(format!("invalid stdin_hex: {err}")))?,
-            None => Vec::new(),
-        };
-        let stack_size = match parsed.stack_size {
-            Some(sz) => {
-                if sz == 0 || sz > MAX_LINUX_STACK_BYTES {
-                    return Err(FfiError::invalid_arg(format!(
-                        "stack_size must be in 1..={MAX_LINUX_STACK_BYTES}"
-                    )));
-                }
-                sz
-            }
-            None => DEFAULT_LINUX_STACK_BYTES,
-        };
-        let aux = ElfAuxvInfo::parse(data);
-        let mut opts = LoadOptions::new()
-            .with_load_dwarf(false)
-            .with_load_dwarf_lines(false);
-        if let Some(info) = aux
-            && info.is_pie
-            && info.min_load_vaddr == 0
-        {
-            opts = opts.with_base_addr(0x0040_0000);
-        }
-        let (db, rep) = load_bytes(data, &opts)
-            .map_err(|err| FfiError::parse_error(format!("load ELF: {err}")))?;
-        let emu_arch = self.emu.isa_info().arch;
-        if !arches_compatible(rep.arch, emu_arch) {
-            return Err(FfiError::invalid_arg(format!(
-                "ELF arch `{}` does not match emulator ISA arch `{emu_arch}`",
-                rep.arch
-            )));
-        }
-        let view = db.view();
-        self.emu
-            .mmu_mut()
-            .load_from_program_view(&view)
-            .map_err(|err| FfiError::runtime_error(format!("map ELF: {err}")))?;
-        let sp = self.default_space();
-        let is_32 = self.emu.isa_info().addr_bits <= 32;
-        let stack_top = if is_32 {
-            0xbf80_0000u64
-        } else {
-            DEFAULT_STACK_TOP
-        };
-        let stack_base = stack_top.saturating_sub(stack_size);
-        self.emu
-            .mmu_mut()
-            .map_range(
-                Address::new(sp, stack_base),
-                stack_size,
-                PagePerm::RW | PagePerm::INIT,
-            )
-            .map_err(|err| FfiError::runtime_error(format!("map stack: {err}")))?;
-        let mut max_end = if is_32 {
-            0x0100_0000u64
-        } else {
-            0x1000_0000u64
-        };
-        for seg in view.segments() {
-            if seg.perms.intersects(Perms::RWX) && seg.range.end > max_end {
-                max_end = seg.range.end;
-            }
-        }
-        let mut linux = LinuxUserEnv::new();
-        linux.set_brk_base(max_end.saturating_add(0x10000));
-        if !stdin_bytes.is_empty() {
-            linux.set_stdin(stdin_bytes);
-        }
-        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let envp_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
-        let extra = aux
-            .map(|i| i.to_auxv_pairs(rep.base_addr.wrapping_sub(i.min_load_vaddr)))
-            .unwrap_or_default();
-        let info = self.emu.isa_info().clone();
-        let mut cpu = self.emu.cpu().clone();
-        linux
-            .setup_initial_stack(
-                &mut cpu,
-                self.emu.mmu_mut(),
-                &info,
-                stack_top.saturating_sub(0x1000),
-                &argv_refs,
-                &envp_refs,
-                &extra,
-            )
-            .map_err(|err| FfiError::runtime_error(format!("setup stack: {err}")))?;
-        *self.emu.cpu_mut() = cpu;
-        let entry = rep.entry_points.first().map_or(rep.base_addr, |a| a.offset);
-        let (norm, bctx, _) = normalize_arm_interwork(
-            self.emu.isa_info(),
-            Address::new(sp, entry),
-            self.emu.context(),
-        );
-        let (mut ectx, _, _) = apply_context_paints(&view, norm, bctx);
-        if matches!(rep.arch, ArchId::Thumb)
-            || (matches!(rep.arch, ArchId::Arm) && (entry & 1) != 0)
-        {
-            let (mask, val) = tmode_mask_and_value(self.emu.isa_info(), true);
-            ectx = ectx.apply_commit(mask, val);
-        }
-        self.emu.set_context(ectx);
-        self.emu.set_pc(norm);
-        let shared = Arc::new(Mutex::new(linux));
-        self.linux = Some(Arc::clone(&shared));
+    pub(crate) fn attach_user_env(&mut self, env: FfiUserEnv) -> Result<(), FfiError> {
+        self.user_env = Some(env.clone());
         self.last_exit_code = None;
         self.emu
             .set_syscall_handler(Some(Box::new(FfiSyscallRouter {
-                linux: Some(shared),
+                user_env: Some(env),
                 has_hook: Arc::clone(&self.syscall_hook_enabled),
                 bypass_once: Arc::clone(&self.syscall_bypass_once),
                 pending: Arc::clone(&self.syscall_pending),
             })));
         let _events = self.emu.drain_smc_events();
-        self.flush_jit_and_decode()?;
-        encode_dto(&FfiLoadElfReport {
-            arch: format!("{}", rep.arch),
-            base: rep.base_addr,
-            entry: norm.offset,
-            stack_top,
-            stack_size,
-        })
-    }
-
-    pub(crate) fn linux_stdio_json(&self) -> Result<String, FfiError> {
-        let Some(ref linux) = self.linux else {
-            return encode_dto(&FfiLinuxStdioReport {
-                stdout_hex: String::new(),
-                stderr_hex: String::new(),
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: self.last_exit_code,
-            });
-        };
-        let guard = linux
-            .lock()
-            .map_err(|_p| FfiError::panic_error("linux env lock poisoned"))?;
-        encode_dto(&FfiLinuxStdioReport {
-            stdout_hex: encode_hex(guard.stdout()),
-            stderr_hex: encode_hex(guard.stderr()),
-            stdout: String::from_utf8_lossy(guard.stdout()).into_owned(),
-            stderr: String::from_utf8_lossy(guard.stderr()).into_owned(),
-            exit_code: self.last_exit_code,
-        })
+        self.flush_jit_and_decode()
     }
 }
 

@@ -6,15 +6,14 @@
 
 use std::borrow::Cow;
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AliasRegionData, Block as ClifBlock, FuncRef, InstBuilder, MemFlagsData, SigRef, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, Variable};
 use gndli_core::{FastMap, FastSet, new_fast_map, new_fast_set};
 
-use crate::abi::{JitExitReason, ctx_off};
-use crate::pcode_opt::{OptDest, OptInst, OptInstKind, OptOp, OptOperand, width_mask};
+use crate::abi::ctx_off;
+use crate::pcode_opt::{OptDest, OptInst, OptInstKind, OptOperand, width_mask};
 use crate::superblock::SuperBlock;
 use crate::tier2_alu::mask_val;
 use crate::tier2_lazy::LazyFlags;
@@ -37,7 +36,7 @@ pub(crate) const MAX_PINNED_QWORDS: usize = 8;
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const MAX_PINNED_DWORDS: usize = 10;
 
-/// Five disjoint Cranelift `AliasRegion` `MemFlagsData` descriptors.
+/// Six disjoint Cranelift `AliasRegion` `MemFlagsData` descriptors.
 #[derive(Clone, Copy)]
 pub(crate) struct RegionFlags {
     pub(crate) vm: MemFlagsData,
@@ -48,6 +47,7 @@ pub(crate) struct RegionFlags {
     pub(crate) unique: MemFlagsData,
     pub(crate) tlb: MemFlagsData,
     pub(crate) mem: MemFlagsData,
+    pub(crate) rvv: MemFlagsData,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +62,9 @@ pub(crate) struct HelperSigs {
     pub(crate) store_quad: SigRef,
     pub(crate) store_span: SigRef,
     pub(crate) udiv128: SigRef,
+    pub(crate) callother_inline: SigRef,
+    pub(crate) csr_read: SigRef,
+    pub(crate) csr_write: SigRef,
 }
 
 /// One 8-byte-aligned guest register qword bucket pinned to a Cranelift SSA `Variable` across
@@ -86,11 +89,18 @@ pub(crate) struct PinPlan {
     pub(crate) pin_shift: u8,
     /// Minimum `regs_ptr` byte length required to safely load/store every pinned bucket.
     pub(crate) min_regs_bytes: usize,
+    /// Bitmask of `PinnedGprAbi` slots (`bit i` for `i in 0..5`) kept memory-backed inside
+    /// `regs_ptr` rather than in `pinned` (straddled by wide/unaligned register ops in `sb`, or
+    /// never touched inside the hot loop body of a looping superblock).
+    pub(crate) straddling_abi_mask: u8,
+    /// Number of `PinnedGprAbi` slots actively accessed inside hot regions of `sb` (loop body for
+    /// looping superblocks, any access for acyclic superblocks) for accurate regalloc budgeting.
+    pub(crate) abi_hot_count: usize,
 }
 
 #[cfg(test)]
 pub(crate) fn compute_pin_plan_superblock(sb: &SuperBlock) -> PinPlan {
-    compute_pin_plan_superblock_ext(sb, false)
+    compute_pin_plan_superblock_ext(sb, false, crate::pinned_abi::PinnedGprAbi::NONE)
 }
 
 /// Selects up to [`MAX_PINNED_QWORDS`] (64-bit ISA) or [`MAX_PINNED_DWORDS`] (32-bit ISA)
@@ -98,18 +108,48 @@ pub(crate) fn compute_pin_plan_superblock(sb: &SuperBlock) -> PinPlan {
 /// first (`J4`), skipping buckets straddled by wider or unaligned register accesses, and
 /// optionally skipping single-use buckets (`cnt <= 1`) inside acyclic superblocks where
 /// `RegCache` already avoids redundant spills.
-pub(crate) fn compute_pin_plan_superblock_ext(sb: &SuperBlock, skip_acyclic_once: bool) -> PinPlan {
+pub(crate) fn compute_pin_plan_superblock_ext(
+    sb: &SuperBlock,
+    skip_acyclic_once: bool,
+    pinned_abi: crate::pinned_abi::PinnedGprAbi,
+) -> PinPlan {
     let pin_shift: u8 = if sb.addr_mask <= 0xFFFF_FFFF { 2 } else { 3 };
     let bucket_bytes = 1u32 << pin_shift;
     let lane_mask = bucket_bytes - 1;
-    let max_buckets = if pin_shift == 2 {
-        MAX_PINNED_DWORDS
+    let abi_active = pinned_abi.is_active() && pinned_abi.pin_shift == pin_shift;
+    let base_max_buckets = if pin_shift == 2 {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if sb.has_load_ram && sb.has_store_ram {
+                8
+            } else {
+                MAX_PINNED_DWORDS
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            MAX_PINNED_DWORDS
+        }
     } else {
-        MAX_PINNED_QWORDS
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if !sb.has_load_ram && !sb.has_store_ram {
+                10
+            } else if !sb.has_store_ram {
+                9
+            } else {
+                MAX_PINNED_QWORDS
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            MAX_PINNED_QWORDS
+        }
     };
     let flag_buckets: FastSet<u32> = sb.flag_bytes.iter().map(|&b| b >> pin_shift).collect();
     let mut flag_written_buckets: FastSet<u32> = new_fast_set();
     let mut loop_written_buckets: FastSet<u32> = new_fast_set();
+    let mut loop_touched_buckets: FastSet<u32> = new_fast_set();
     let mut counts: FastMap<u32, (usize, bool)> = new_fast_map();
     let mut subword_write_lanes: FastMap<u32, u8> = new_fast_map();
     let mut excluded: FastSet<u32> = new_fast_set();
@@ -140,8 +180,11 @@ pub(crate) fn compute_pin_plan_superblock_ext(sb: &SuperBlock, skip_acyclic_once
             let entry = counts.entry(q).or_insert((0, false));
             entry.0 = entry.0.saturating_add(weight);
             entry.1 |= is_write;
-            if is_write && weight > 1 {
-                loop_written_buckets.insert(q);
+            if weight > 1 {
+                loop_touched_buckets.insert(q);
+                if is_write {
+                    loop_written_buckets.insert(q);
+                }
             }
         }
     };
@@ -159,7 +202,9 @@ pub(crate) fn compute_pin_plan_superblock_ext(sb: &SuperBlock, skip_acyclic_once
                 record(slot.reg_offset, slot.size, false, weight);
             }
             for &op in ops {
-                visit_op_regs(op, &mut |off, sz, w| record(off, sz, w, weight));
+                crate::tier2_mem_ext::visit_op_regs(op, &mut |off, sz, w| {
+                    record(off, sz, w, weight)
+                });
             }
         }
     }
@@ -171,15 +216,41 @@ pub(crate) fn compute_pin_plan_superblock_ext(sb: &SuperBlock, skip_acyclic_once
     } else {
         0
     };
-    let prune_outer = cfg!(not(target_arch = "aarch64"))
-        && sb.has_load_ram
-        && sb.has_store_ram
-        && sb.flag_bytes.is_empty()
-        && max_cnt >= 256;
+    let prune_outer =
+        cfg!(not(target_arch = "aarch64")) && sb.has_load_ram && sb.has_store_ram && max_cnt >= 256;
+    let mut straddling_abi_mask = 0u8;
+    let mut abi_hot_count = 0usize;
+    if abi_active {
+        for idx in 0..crate::pinned_abi::PINNED_GPR_COUNT {
+            let q = pinned_abi.bucket(idx);
+            if excluded.contains(&q) {
+                straddling_abi_mask |= 1u8 << idx;
+            } else if is_acyclic {
+                if counts.contains_key(&q) {
+                    abi_hot_count += 1;
+                }
+            } else if loop_touched_buckets.contains(&q) {
+                abi_hot_count += 1;
+            } else {
+                // Loop body never touches this ABI GPR: keep it memory-backed in `regs_ptr`
+                // (1 entry store + 1 load per exit) instead of a live range across every loop
+                // iteration that steals a host register from the hot body.
+                straddling_abi_mask |= 1u8 << idx;
+            }
+        }
+    }
+    // Budget extra pinned buckets against ABI registers actually active in the hot region so
+    // tight loops that don't touch all 5 ABI GPRs keep their full hot-loop register budget.
+    let max_buckets = if abi_active {
+        base_max_buckets.saturating_sub(abi_hot_count).max(4)
+    } else {
+        base_max_buckets
+    };
     let mut ranked: Vec<(bool, usize, u32, bool)> = counts
         .into_iter()
         .filter(|(q, (cnt, _))| {
             !excluded.contains(q)
+                && !(abi_active && pinned_abi.find_bucket(*q).is_some())
                 && *cnt >= min_cnt
                 && q.saturating_mul(bucket_bytes) <= (i32::MAX as u32) - bucket_bytes
                 && (!prune_outer || cnt.saturating_mul(8) >= max_cnt)
@@ -217,180 +288,16 @@ pub(crate) fn compute_pin_plan_superblock_ext(sb: &SuperBlock, skip_acyclic_once
         min_regs_bytes = min_regs_bytes.max(end);
     }
     buckets.sort_unstable_by_key(|&(q, _)| q);
+    if abi_active {
+        min_regs_bytes = min_regs_bytes.max(pinned_abi.min_regs_bytes);
+    }
     PinPlan {
         buckets,
         write_through,
         pin_shift,
         min_regs_bytes,
-    }
-}
-
-fn visit_op_regs(op: OptOp, record: &mut impl FnMut(u32, u8, bool)) {
-    match op {
-        OptOp::Alu { dst, lhs, rhs, .. } => {
-            if let OptOperand::Reg { offset, size } = lhs {
-                record(offset, size, false);
-            }
-            if let Some(OptOperand::Reg { offset, size }) = rhs {
-                record(offset, size, false);
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::SubPiece { dst, src, .. } => {
-            if let OptOperand::Reg { offset, size } = src {
-                record(offset, size, false);
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::LoadRam { dst, addr } | OptOp::LoadSpace { dst, addr, .. } => {
-            if let OptOperand::Reg { offset, size } = addr {
-                record(offset, size, false);
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::StoreRam { addr, val } | OptOp::StoreSpace { addr, val, .. } => {
-            if let OptOperand::Reg { offset, size } = addr {
-                record(offset, size, false);
-            }
-            if let OptOperand::Reg { offset, size } = val {
-                record(offset, size, false);
-            }
-        }
-        OptOp::StoreRamPair { addr, lo, hi } => {
-            for op in [addr, lo, hi] {
-                if let OptOperand::Reg { offset, size } = op {
-                    record(offset, size, false);
-                }
-            }
-        }
-        OptOp::LoadRamPair {
-            addr,
-            dst_lo,
-            dst_hi,
-        } => {
-            if let OptOperand::Reg { offset, size } = addr {
-                record(offset, size, false);
-            }
-            for d in [dst_lo, dst_hi] {
-                if let OptDest::Reg { offset, size } = d {
-                    record(offset, size, true);
-                }
-            }
-        }
-        OptOp::StoreRamQuad { addr, words } => {
-            if let OptOperand::Reg { offset, size } = addr {
-                record(offset, size, false);
-            }
-            for w in words {
-                if let OptOperand::Reg { offset, size } = w {
-                    record(offset, size, false);
-                }
-            }
-        }
-        OptOp::ZeroCacheLine { addr } | OptOp::StoreRamSpan { addr, .. } => {
-            if let OptOperand::Reg { offset, size } = addr {
-                record(offset, size, false);
-            }
-        }
-        OptOp::UDiv128 {
-            dst_q,
-            dst_r,
-            lo,
-            hi,
-            div,
-        }
-        | OptOp::SDiv128 {
-            dst_q,
-            dst_r,
-            lo,
-            hi,
-            div,
-        } => {
-            for op in [lo, hi, div] {
-                if let OptOperand::Reg { offset, size } = op {
-                    record(offset, size, false);
-                }
-            }
-            for d in [dst_q, dst_r] {
-                if let OptDest::Reg { offset, size } = d {
-                    record(offset, size, true);
-                }
-            }
-        }
-        OptOp::BailIfNonZero { cond } => {
-            if let OptOperand::Reg { offset, size } = cond {
-                record(offset, size, false);
-            }
-        }
-        OptOp::DivRem { dst, lhs, rhs, .. } | OptOp::UMulHi { dst, lhs, rhs } => {
-            if let OptOperand::Reg { offset, size } = lhs {
-                record(offset, size, false);
-            }
-            if let OptOperand::Reg { offset, size } = rhs {
-                record(offset, size, false);
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::Float { dst, lhs, rhs, .. } => {
-            if let OptOperand::Reg { offset, size } = lhs {
-                record(offset, size, false);
-            }
-            if let Some(OptOperand::Reg { offset, size }) = rhs {
-                record(offset, size, false);
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::FloatExt { dst, a, b, c, .. } => {
-            for op in [Some(a), b, c].into_iter().flatten() {
-                if let OptOperand::Reg { offset, size } = op {
-                    record(offset, size, false);
-                }
-            }
-            if let OptDest::Reg { offset, size } = dst {
-                record(offset, size, true);
-            }
-        }
-        OptOp::VecFloat {
-            kind, dst, a, b, c, ..
-        } => {
-            if let crate::pcode_opt::VecLoc::Reg(off) = dst {
-                record(off, 16, true);
-            }
-            let a_opt = (kind != crate::pcode_opt::VecFloatKind::Zero).then_some(a);
-            for loc in [a_opt, b, c].into_iter().flatten() {
-                if let crate::pcode_opt::VecLoc::Reg(off) = loc {
-                    record(off, 16, false);
-                }
-            }
-        }
-        OptOp::CBranch { cond, .. } => {
-            if let OptOperand::Reg { offset, size } = cond {
-                record(offset, size, false);
-            }
-        }
-        OptOp::BranchInd { target } => {
-            if let OptOperand::Reg { offset, size } = target {
-                record(offset, size, false);
-            }
-        }
-        OptOp::ArmBranchInd { target, tmode, .. } => {
-            for op in [target, tmode] {
-                if let OptOperand::Reg { offset, size } = op {
-                    record(offset, size, false);
-                }
-            }
-        }
-        OptOp::Branch { .. } => {}
+        straddling_abi_mask,
+        abi_hot_count,
     }
 }
 
@@ -566,8 +473,14 @@ pub(crate) struct LowerEnv {
     pub(crate) pinned: FastMap<u32, PinnedBucket>,
     /// Log2 byte width of each pinned bucket (`2` = 4-byte, `3` = 8-byte).
     pub(crate) pin_shift: u8,
-    /// Sorted list of statically-written pinned buckets flushed on external exits.
+    /// Sorted list of statically-written non-ABI pinned buckets flushed on external exits.
     pub(crate) pinned_written: Vec<(u32, Variable)>,
+    /// Active canonical cross-block pinned-GPR ABI (`NONE` for shadow/legacy blocks).
+    pub(crate) pinned_abi: crate::pinned_abi::PinnedGprAbi,
+    /// SSA variables holding the `PINNED_GPR_COUNT` live ABI GPRs (`None` when inactive or straddled).
+    pub(crate) abi_vars: [Option<Variable>; crate::pinned_abi::PINNED_GPR_COUNT],
+    /// Per-instruction compile-time RAS push/pop hints keyed by guest instruction PC.
+    pub(crate) ras_hints: FastMap<u64, crate::tier2_ras::RasSiteHint>,
     pub(crate) vec_pinned: FastMap<u32, Variable>,
     pub(crate) vec_pinned_written: Vec<(u32, Variable)>,
     pub(crate) vec_uniques: FastMap<u32, Value>,
@@ -594,7 +507,10 @@ pub(crate) struct LowerEnv {
     pub(crate) addr_mask: u64,
     pub(crate) entry_ctx_w0: u32,
     pub(crate) strict_fp: bool,
+    pub(crate) enable_huge_tlb: bool,
+    pub(crate) cold_mode: bool,
     pub(crate) shared_tail_blk: Option<ClifBlock>,
+    pub(crate) abi_tail_blk: Option<ClifBlock>,
     pub(crate) shadow: Option<ShadowEnv>,
 }
 
@@ -614,8 +530,9 @@ impl LowerEnv {
             sh.flush_all_ignoring_deferred(b, self.ctx_ptr);
         }
     }
-    /// Flushes all statically-written pinned scalar and vector register buckets back to `regs_ptr`.
-    pub(crate) fn flush_pinned(&self, b: &mut FunctionBuilder<'_>) {
+    /// Flushes only statically-written non-ABI pinned scalar and vector buckets back to `regs_ptr`
+    /// (used on chained `CallConv::Tail` jumps where the 5 ABI GPRs stay live in registers).
+    pub(crate) fn flush_pinned_non_abi(&self, b: &mut FunctionBuilder<'_>) {
         if self.pinned_written.is_empty() && self.vec_pinned_written.is_empty() {
             return;
         }
@@ -637,6 +554,66 @@ impl LowerEnv {
             let val = b.use_var(var);
             let _st = b.ins().store(self.flags.regs, val, regs_ptr, off as i32);
         }
+    }
+
+    /// Unconditionally flushes all live cross-block `PinnedGprAbi` GPRs back to `regs_ptr`
+    /// (required before EVERY JIT -> Rust exit and `CallOtherInline` because chained predecessors
+    /// may have dirtied any of the 5 ABI GPRs without writing them to memory).
+    pub(crate) fn flush_abi_only(&self, b: &mut FunctionBuilder<'_>) {
+        if !self.pinned_abi.is_active() {
+            return;
+        }
+        let any_live = self.abi_vars.iter().any(Option::is_some);
+        if !any_live {
+            return;
+        }
+        let regs_ptr = self.load_regs_ptr(b);
+        let width = self.pinned_abi.reg_width;
+        for (idx, slot) in self.abi_vars.iter().enumerate() {
+            if let Some(var) = *slot {
+                let val = b.use_var(var);
+                emit_mem_store(
+                    b,
+                    self.flags.regs,
+                    regs_ptr,
+                    self.pinned_abi.offsets[idx] as i32,
+                    val,
+                    width,
+                );
+            }
+        }
+    }
+
+    /// Flushes all statically-written pinned scalar/vector buckets AND all live cross-block
+    /// `PinnedGprAbi` registers back to `regs_ptr` (for JIT -> Rust exits and `CallOtherInline`).
+    pub(crate) fn flush_pinned(&self, b: &mut FunctionBuilder<'_>) {
+        self.flush_pinned_non_abi(b);
+        self.flush_abi_only(b);
+    }
+
+    /// Builds the `CallConv::Tail` argument slice (`[ctx_ptr]` when legacy, or
+    /// `[ctx_ptr, g0, g1, g2, g3, g4]` when `pinned_abi` is active).
+    pub(crate) fn tail_call_args(&self, b: &mut FunctionBuilder<'_>) -> ([Value; 6], usize) {
+        let mut args = [self.ctx_ptr; 6];
+        if !self.pinned_abi.is_active() {
+            return (args, 1);
+        }
+        let mut lazy_regs_ptr: Option<Value> = None;
+        for (idx, slot) in self.abi_vars.iter().enumerate() {
+            args[1 + idx] = if let Some(var) = *slot {
+                b.use_var(var)
+            } else {
+                let rp = *lazy_regs_ptr.get_or_insert_with(|| self.load_regs_ptr(b));
+                emit_mem_load_u(
+                    b,
+                    self.flags.regs,
+                    rp,
+                    self.pinned_abi.offsets[idx] as i32,
+                    self.pinned_abi.reg_width,
+                )
+            };
+        }
+        (args, 1 + crate::pinned_abi::PINNED_GPR_COUNT)
     }
 
     /// Flushes dirty non-pinned entries in `reg_cache` (loading `ctx.regs_ptr` only if dirty).
@@ -716,8 +693,13 @@ impl LowerEnv {
         size: u8,
         val: Value,
     ) {
-        invalidate_cached_reg(&mut self.tlb_cache, offset, size);
-        self.addr_bases.invalidate_reg(offset, size);
+        let reg_width: u32 = if self.addr_mask <= u64::from(u32::MAX) {
+            4
+        } else {
+            8
+        };
+        invalidate_cached_reg(&mut self.tlb_cache, offset, size, reg_width);
+        self.addr_bases.invalidate_reg(offset, size, reg_width);
         let q_lo = offset >> 3;
         let q_hi = offset.saturating_add(u32::from(size.saturating_sub(1))) >> 3;
         for qb in q_lo..=q_hi {
@@ -860,17 +842,19 @@ impl LowerEnv {
     }
 
     /// Registers (or retrieves) the tail-call `FuncRef` for an appended patchable exit stub
-    /// targeting `(target_pc, ctx_w0_xor)`.
+    /// targeting `(target_pc, ctx_w0_xor, target_ctx_w0)`.
     pub(crate) fn get_or_add_chain_stub(
         &mut self,
         b: &mut FunctionBuilder<'_>,
         target_pc: u64,
         ctx_w0_xor: u32,
+        target_ctx_w0: u32,
     ) -> Option<FuncRef> {
         let stubs = self.chain_stubs.as_mut()?;
         let key = crate::tier2_stubs::Tier2StubTarget {
             pc: target_pc,
             ctx_w0_xor,
+            target_ctx_w0,
         };
         if let Some(&(_idx, fref)) = stubs.by_target.get(&key) {
             return Some(fref);
@@ -928,7 +912,7 @@ pub(crate) fn read_operand(
                 let uptr = env.unique_ptr.unwrap_or_else(|| {
                     b.ins().load(
                         env.ptr_ty,
-                        env.flags.vm_ro,
+                        env.flags.vm,
                         env.ctx_ptr,
                         ctx_off::UNIQUE_PTR as i32,
                     )
@@ -956,7 +940,7 @@ pub(crate) fn write_unique_raw(
         let uptr = env.unique_ptr.unwrap_or_else(|| {
             b.ins().load(
                 env.ptr_ty,
-                env.flags.vm_ro,
+                env.flags.vm,
                 env.ctx_ptr,
                 ctx_off::UNIQUE_PTR as i32,
             )
@@ -1031,155 +1015,6 @@ pub(crate) fn cast_u64_to_ptr(
     }
 }
 
-use crate::tier2_ibtc::emit_smc_guard;
 /// Computes `insns_executed += orig_budget - new_budget` and stores both `insns_executed` and
-pub(crate) use crate::tier2_ibtc::{emit_commit_counts, emit_const_exit};
-
-/// Transfers control to a direct constant `next_pc` (either an internal superblock node or a
-/// chained external exit stub). Only checks `smc_var` when `check_smc` is `true` (`J4`).
-pub(crate) fn emit_direct_transfer(
-    b: &mut FunctionBuilder<'_>,
-    env: &mut LowerEnv,
-    next_pc: u64,
-    next_ctx_w0: u32,
-    retired_in_node: u64,
-    check_smc: bool,
-) {
-    env.flush_reg_cache(b);
-    if next_ctx_w0 == env.entry_ctx_w0
-        && let Some(target) = env.internal_nodes.get(&next_pc).cloned()
-    {
-        if check_smc {
-            emit_smc_guard(b, env, next_pc, next_ctx_w0, retired_in_node);
-        }
-        if retired_in_node > 0 {
-            let cb = b.use_var(env.budget_var);
-            let nb = b.ins().iadd_imm_s(cb, -(retired_in_node as i64));
-            b.def_var(env.budget_var, nb);
-        }
-        let skip_budget_check = env.cur_hoist_budget
-            && target.loop_weight == env.cur_loop_weight
-            && target.rpo_pos > env.cur_rpo_pos;
-        if !skip_budget_check {
-            let cur_b = b.use_var(env.budget_var);
-            let low =
-                b.ins()
-                    .icmp_imm_s(IntCC::UnsignedLessThan, cur_b, target.entry_budget as i64);
-            let oob_blk = b.create_block();
-            b.set_cold_block(oob_blk);
-            let ok_blk = b.create_block();
-            b.ins().brif(low, oob_blk, &[], ok_blk, &[]);
-
-            b.switch_to_block(oob_blk);
-            emit_const_exit(
-                b,
-                env,
-                &env.lazy,
-                next_pc,
-                next_ctx_w0,
-                JitExitReason::BudgetExhausted,
-                0,
-            );
-
-            b.switch_to_block(ok_blk);
-        }
-        // Budget check passed: `target` will execute to completion (or fault), so any flag in
-        // `target.dead_in_local` is guaranteed overwritten before any read, fault, or exit.
-        env.lazy.drop_dead_bytes(&target.dead_in_local);
-        if let Some(sh) = &mut env.shadow {
-            sh.drop_dead_flags(&target.dead_in_local);
-        }
-        if target.single_pred {
-            env.lazy.clear_uniques();
-            if let Some(sh) = &mut env.shadow {
-                sh.flush_deferred_flags(b);
-            }
-            env.incoming_state[target.node_idx] = Some(IncomingNodeState {
-                lazy: env.lazy.clone(),
-                tlb_cache: env.tlb_cache.clone(),
-            });
-            b.ins().jump(target.body_blk, &[]);
-            return;
-        }
-        if let Some(plb) = target.post_load_blk
-            && env.shadow.is_none()
-            && env.cur_loop_weight >= target.loop_weight
-            && env.peeled_edges < 6
-            && !target.load_prefix_insts.is_empty()
-            && env.lazy.has_any_reg_in(&target.dead_after_load_prefix)
-        {
-            env.peeled_edges += 1;
-            env.lazy.clear_uniques();
-            let saved_uniques = core::mem::take(&mut env.ssa_uniques);
-            let saved_uvars = core::mem::take(&mut env.unique_vars);
-            for pinst in &target.load_prefix_insts {
-                let _term = crate::tier2_lower::lower_inst(b, env, pinst);
-            }
-            env.ssa_uniques = saved_uniques;
-            env.unique_vars = saved_uvars;
-            env.lazy.drop_dead_bytes(&target.dead_after_load_prefix);
-            env.flush_lazy_regs_only(b);
-            env.flush_reg_cache(b);
-            b.ins().jump(plb, &[]);
-            return;
-        }
-        env.flush_lazy_regs_only(b);
-        env.flush_reg_cache(b);
-        if let Some(sh) = &mut env.shadow {
-            sh.flush_deferred_flags(b);
-        }
-        b.ins().jump(target.body_blk, &[]);
-        return;
-    }
-
-    if check_smc {
-        emit_smc_guard(b, env, next_pc, next_ctx_w0, retired_in_node);
-    }
-    env.flush_pinned(b);
-    env.flush_shadow(b);
-    if !env.lazy.is_empty() {
-        let rp = env.load_regs_ptr(b);
-        env.lazy.flush_to_mem(b, rp, env.flags.regs);
-    }
-    let new_budget = emit_commit_counts(b, env, retired_in_node);
-    let pc_val = b.ins().iconst(types::I64, next_pc as i64);
-    b.ins()
-        .store(env.flags.vm, pc_val, env.ctx_ptr, ctx_off::NEXT_PC as i32);
-    let ctx_w0 = b.ins().iconst(types::I32, i64::from(next_ctx_w0));
-    b.ins().store(
-        env.flags.vm,
-        ctx_w0,
-        env.ctx_ptr,
-        ctx_off::NEXT_CTX_W0 as i32,
-    );
-
-    if let Some(stub_ref) = env.get_or_add_chain_stub(b, next_pc, next_ctx_w0 ^ env.entry_ctx_w0) {
-        let zero_b = b.ins().icmp_imm_s(IntCC::Equal, new_budget, 0);
-        let bud_blk = b.create_block();
-        b.set_cold_block(bud_blk);
-        let tail_blk = b.create_block();
-        b.ins().brif(zero_b, bud_blk, &[], tail_blk, &[]);
-        b.switch_to_block(bud_blk);
-        let bud_code = b
-            .ins()
-            .iconst(types::I32, JitExitReason::BudgetExhausted as i64);
-        b.ins().store(
-            env.flags.vm,
-            bud_code,
-            env.ctx_ptr,
-            ctx_off::EXIT_REASON as i32,
-        );
-        b.ins().return_(&[bud_code]);
-        b.switch_to_block(tail_blk);
-        b.ins().return_call(stub_ref, &[env.ctx_ptr]);
-    } else {
-        let ok_code = b.ins().iconst(types::I32, JitExitReason::NextBlock as i64);
-        b.ins().store(
-            env.flags.vm,
-            ok_code,
-            env.ctx_ptr,
-            ctx_off::EXIT_REASON as i32,
-        );
-        b.ins().return_(&[ok_code]);
-    }
-}
+/// `icount_budget`, plus direct-transfer lowering split into `tier2_ibtc.rs`.
+pub(crate) use crate::tier2_ibtc::{emit_commit_counts, emit_const_exit, emit_direct_transfer};

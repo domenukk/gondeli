@@ -45,7 +45,8 @@ pub const fn usage() -> &'static str {
     concat!(
         "Usage:\n",
         "  gndli-sandbox-launch [--ro <path>]... [--rw <path>]... [--no-net] [--no-rwx]\n",
-        "                       [--require-landlock] [--chdir <dir>] [--setenv <KEY=VAL>]...\n",
+        "                       [--require-landlock] [--max-as-mb <MB>] [--max-cpu-secs <S>]\n",
+        "                       [--max-nofile <N>] [--chdir <dir>] [--setenv <KEY=VAL>]...\n",
         "                       -- <program> [args...]\n",
         "  gndli-sandbox-launch --probe\n",
         "\n",
@@ -55,6 +56,9 @@ pub const fn usage() -> &'static str {
         "  --no-net             Deny socket/network syscalls and Landlock ABI v4+ TCP bind/connect\n",
         "  --no-rwx             Deny mmap/mprotect/pkey_mprotect (W|X) and shmat (SHM_EXEC)\n",
         "  --require-landlock   Require Landlock enforcement (default: enabled, fail closed)\n",
+        "  --max-as-mb <MB>     Cap process virtual memory / job memory limit in MiB\n",
+        "  --max-cpu-secs <S>   Cap process CPU time in seconds (RLIMIT_CPU / Job time limit)\n",
+        "  --max-nofile <N>     Cap open file descriptors (RLIMIT_NOFILE)\n",
         "  --chdir <dir>        Change working directory to <dir> before exec (no symlinks)\n",
         "  --setenv <KEY=VAL>   Set an explicit env var (rejects linker, glibc-unsecure, and shell-startup vars)\n",
         "  --probe              Print JSON kernel capability report (exit 0 if ready, 1 otherwise)\n",
@@ -154,6 +158,25 @@ where
             saw_policy_flag = true;
             continue;
         }
+        if let Some(val) = take_option_value(flag_str, "--max-as-mb", &items, &mut idx)? {
+            let mb = parse_positive_u64(&val, "--max-as-mb")?;
+            let bytes = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                SandboxError::Usage("--max-as-mb overflows byte limit".to_string())
+            })?;
+            policy.max_as_bytes = Some(bytes);
+            saw_policy_flag = true;
+            continue;
+        }
+        if let Some(val) = take_option_value(flag_str, "--max-cpu-secs", &items, &mut idx)? {
+            policy.max_cpu_secs = Some(parse_positive_u64(&val, "--max-cpu-secs")?);
+            saw_policy_flag = true;
+            continue;
+        }
+        if let Some(val) = take_option_value(flag_str, "--max-nofile", &items, &mut idx)? {
+            policy.max_nofile = Some(parse_positive_u64(&val, "--max-nofile")?);
+            saw_policy_flag = true;
+            continue;
+        }
         if let Some(val) = take_option_value(flag_str, "--chdir", &items, &mut idx)? {
             let path = PathBuf::from(val);
             validate_path(&path)?;
@@ -207,6 +230,22 @@ fn take_option_value(
         return Ok(Some(OsString::from(rest)));
     }
     Ok(None)
+}
+
+fn parse_positive_u64(raw: &OsStr, flag: &str) -> Result<u64, SandboxError> {
+    let Some(s) = raw.to_str() else {
+        return Err(SandboxError::Usage(format!(
+            "{flag} value must be valid UTF-8"
+        )));
+    };
+    let parsed = s
+        .trim()
+        .parse::<u64>()
+        .map_err(|_err| SandboxError::Usage(format!("invalid integer `{s}` for {flag}")))?;
+    if parsed == 0 {
+        return Err(SandboxError::Usage(format!("{flag} must be > 0")));
+    }
+    Ok(parsed)
 }
 
 fn parse_env_entry(raw: &OsStr) -> Result<EnvEntry, SandboxError> {
@@ -504,6 +543,12 @@ fn exec_linux(spec: &LaunchSpec) -> SandboxError {
         cmd.env(&entry.key, &entry.value);
     }
 
+    if let Err(err) = crate::linux_sys::apply_rlimits(&spec.policy) {
+        return SandboxError::PlatformSandbox {
+            mechanism: "setrlimit",
+            source: err,
+        };
+    }
     if let Err(err) = crate::apply_sandbox(&spec.policy) {
         return err;
     }
@@ -541,6 +586,11 @@ mod tests {
             "--no-net",
             "--no-rwx",
             "--require-landlock",
+            "--max-as-mb",
+            "512",
+            "--max-cpu-secs=30",
+            "--max-nofile",
+            "128",
             "--chdir",
             "/",
             "--setenv",
@@ -562,10 +612,16 @@ mod tests {
         assert!(spec.policy.no_rwx);
         assert!(spec.policy.require_landlock);
         assert!(spec.policy.reject_symlinks);
+        assert_eq!(spec.policy.max_as_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(spec.policy.max_cpu_secs, Some(30));
+        assert_eq!(spec.policy.max_nofile, Some(128));
         assert_eq!(spec.chdir, Some(PathBuf::from("/")));
         assert_eq!(spec.program, PathBuf::from("/usr/bin/true"));
         assert_eq!(spec.args, vec![OsString::from("--flag")]);
         assert_eq!(spec.env.len(), 1);
+        assert!(parse_args(["--max-as-mb", "0", "--", "/bin/true"]).is_err());
+        assert!(parse_args(["--max-cpu-secs", "0", "--", "/bin/true"]).is_err());
+        assert!(parse_args(["--max-nofile", "0", "--", "/bin/true"]).is_err());
     }
 
     #[test]

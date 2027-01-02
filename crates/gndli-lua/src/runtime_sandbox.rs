@@ -379,6 +379,8 @@ do
         if os ~= nil then
             os.execute = nil
             os.exit = nil
+            os.getenv = nil
+            os.setlocale = nil
             if deterministic then
                 os.clock = nil
                 os.time = nil
@@ -996,7 +998,8 @@ fn scan_forbidden_namespaces(bytes: &[u8], start: usize) -> Result<(), LuaError>
         if let Some(ns) = pending_ns.take() {
             let is_single_dot = b == b'.' && !(i + 1 < len && bytes[i + 1] == b'.');
             let is_single_colon = b == b':' && !(i + 1 < len && bytes[i + 1] == b':');
-            if is_single_dot || is_single_colon {
+            let is_index_bracket = b == b'[';
+            if is_single_dot || is_single_colon || is_index_bracket {
                 return Err(forbidden_ns_err(ns));
             }
         }

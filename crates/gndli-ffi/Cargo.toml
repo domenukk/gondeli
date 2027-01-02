@@ -17,7 +17,7 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["bundled-specs"]
+default = ["bundled-specs", "lua"]
 bundled-specs = ["gndli-agent/bundled-specs"]
 lua = ["gndli-agent/lua"]
 vcs-jj = ["gndli-agent/vcs-jj"]

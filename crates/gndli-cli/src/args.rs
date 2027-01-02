@@ -12,6 +12,10 @@ use gndli_loader::DiffMode;
 
 pub use crate::args_patch::{AsmArgs, AsmOutputFormat, InjectPayload, PatchAction, PatchArgs};
 use crate::args_patch::{parse_asm, parse_patch};
+pub use crate::args_srv::{
+    DEFAULT_DISPLAY_HEIGHT, DEFAULT_DISPLAY_WIDTH, DisplaySize, MAX_DISPLAY_HEIGHT,
+    MAX_DISPLAY_WIDTH, SysArgs, SysBoard,
+};
 use crate::args_srv::{parse_collab, parse_mcp, parse_sys, parse_web};
 use crate::args_sub::{
     GlobalPolicy, parse_decompile, parse_diff, parse_disasm, parse_emu, parse_info, parse_ir,
@@ -30,7 +34,7 @@ pub use crate::commands_objdump::{DEFAULT_OBJDUMP_MAX_INSNS, ObjdumpArgs, Objdum
 pub use crate::commands_rewrite::RewriteArgs;
 use crate::commands_rewrite::parse_rewrite;
 use crate::commands_run::parse_run;
-pub use crate::commands_run::{DEFAULT_RUN_MAX_INSNS, RunArgs};
+pub use crate::commands_run::{DEFAULT_RUN_MAX_INSNS, RunArgs, RunNetMode, RunTargetOs};
 pub use crate::commands_spec::InstallBinsMode;
 pub use crate::commands_w2::{
     AnnotateArgs, DaemonArgs, DebugRcaArgs, OutputFormat, SpecAction, SpecArgs,
@@ -126,56 +130,6 @@ impl DecompileFormat {
             Self::Json => "json",
             Self::ExportC => "export-c",
             Self::ExportRs => "export-rs",
-        }
-    }
-}
-
-/// Supported full-system board presets for the `sys` subcommand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SysBoard {
-    /// AArch64 virt machine (EL1).
-    Aarch64Virt,
-    /// AArch64 virt hypervisor machine (EL2 + Stage-2 + vGIC).
-    Aarch64VirtEl2,
-    /// ARMv7-A 32-bit virt machine.
-    ArmVirt,
-    /// RISC-V 64-bit virt machine.
-    Riscv64Virt,
-    /// ARM Cortex-M33 with TrustZone.
-    CortexM33Tz,
-    /// Dual-chip SoC preset.
-    DualChipSoc,
-    /// x86_64 PC preset (RAM, NS16550A/COM1, LAPIC, I/O APIC, paging, SMM).
-    X86_64Pc,
-}
-
-impl SysBoard {
-    pub(crate) fn parse(raw: &str) -> Result<Self, CliError> {
-        match raw.to_ascii_lowercase().as_str() {
-            "aarch64_virt" => Ok(Self::Aarch64Virt),
-            "aarch64_virt_el2" => Ok(Self::Aarch64VirtEl2),
-            "arm_virt" => Ok(Self::ArmVirt),
-            "riscv64_virt" => Ok(Self::Riscv64Virt),
-            "cortex_m33_tz" => Ok(Self::CortexM33Tz),
-            "dual_chip_soc" => Ok(Self::DualChipSoc),
-            "x86_64_pc" => Ok(Self::X86_64Pc),
-            other => Err(CliError::usage(format!(
-                "unknown board `{other}` (expected aarch64_virt, aarch64_virt_el2, arm_virt, riscv64_virt, cortex_m33_tz, dual_chip_soc, or x86_64_pc)"
-            ))),
-        }
-    }
-
-    /// Return the canonical board identifier expected by `gndli-agent` / `gndli-system`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Aarch64Virt => "aarch64_virt",
-            Self::Aarch64VirtEl2 => "aarch64_virt_el2",
-            Self::ArmVirt => "arm_virt",
-            Self::Riscv64Virt => "riscv64_virt",
-            Self::CortexM33Tz => "cortex_m33_tz",
-            Self::DualChipSoc => "dual_chip_soc",
-            Self::X86_64Pc => "x86_64_pc",
         }
     }
 }
@@ -392,98 +346,6 @@ pub struct EmuArgs {
     pub argv: Vec<String>,
     /// Guest `KEY=VAL` environment entries supplied via repeatable `--env`.
     pub env: Vec<String>,
-    /// Emit structured JSON output.
-    pub json: bool,
-    /// Active sandbox policy (`--secure`).
-    pub sandbox: SandboxMode,
-    /// Active decompilation policy (`--no-decompile`), gating `--gdb-source` and `monitor decomp`.
-    pub decompile_policy: DecompilePolicy,
-}
-
-/// Default display width when `gndli sys --workbench-ws` is enabled without `--display`.
-pub const DEFAULT_DISPLAY_WIDTH: u32 = 640;
-
-/// Default display height when `gndli sys --workbench-ws` is enabled without `--display`.
-pub const DEFAULT_DISPLAY_HEIGHT: u32 = 480;
-
-/// Maximum supported `gndli sys --display` width in pixels.
-pub const MAX_DISPLAY_WIDTH: u32 = 1_920;
-
-/// Maximum supported `gndli sys --display` height in pixels.
-pub const MAX_DISPLAY_HEIGHT: u32 = 1_080;
-
-/// Parsed `WxH` display resolution for `gndli sys --display`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DisplaySize {
-    /// Width in pixels (`1..=1920`).
-    pub width: u32,
-    /// Height in pixels (`1..=1080`).
-    pub height: u32,
-}
-
-impl Default for DisplaySize {
-    fn default() -> Self {
-        Self {
-            width: DEFAULT_DISPLAY_WIDTH,
-            height: DEFAULT_DISPLAY_HEIGHT,
-        }
-    }
-}
-
-/// Options for `gndli sys`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SysArgs {
-    /// Board preset to boot.
-    pub board: SysBoard,
-    /// Optional raw image file loaded into the board.
-    pub image: Option<PathBuf>,
-    /// Optional Linux kernel image (`--kernel PATH`).
-    pub kernel: Option<PathBuf>,
-    /// Optional Linux initrd/initramfs image (`--initrd PATH`).
-    pub initrd: Option<PathBuf>,
-    /// Optional Linux kernel command line (`--cmdline STR`).
-    pub cmdline: Option<String>,
-    /// Optional custom Flattened Device Tree (`.dtb`) path (`--dtb PATH`).
-    pub dtb: Option<PathBuf>,
-    /// Optional SMP vCPU count (`--smp N`, `1..=64`).
-    pub smp: Option<u32>,
-    /// Optional execution mode override (`--exec-mode el1|el2` or `--el2`).
-    pub exec_mode: Option<String>,
-    /// Optional entry address override.
-    pub entry: Option<u64>,
-    /// Number of execution quanta to run (`0` runs unbounded in interactive mode).
-    pub quanta: u64,
-    /// Enable Tier-1/2 JIT (`ChipConfig::use_jit`) on the board chips.
-    pub jit: bool,
-    /// Optional TCP bind address (`<host:port>`, default loopback) for GDB RSP + TTD over MMIO.
-    pub gdb: Option<String>,
-    /// Optional output directory for synthetic DWARF source sidecars (`.c` + `.debug.elf` + `load.gdb`).
-    pub gdb_source: Option<PathBuf>,
-    /// Optional native `GndliPluginV1` `cdylib` peripheral plugin specs (`PATH` or `PATH@0xADDR`).
-    pub plugins: Vec<String>,
-    /// Optional loopback bind address (`HOST:PORT`) exposing `/workbench/ws` for live `VirtioGpu`
-    /// `GDFB` frames, serial `GDTX`, and `GDKB`/`GDPT` input (default `640x480`; forbidden under `--secure`).
-    pub workbench_ws: Option<String>,
-    /// Run interactively in short slices until guest halt/shutdown, sleeping briefly when idle on WFI.
-    pub interactive: bool,
-    /// Optional display resolution (`WxH`, defaults to `640x480` when `--workbench-ws` or `--simplefb` is set).
-    pub display: Option<DisplaySize>,
-    /// Also attach/poll a RAM-backed `SimpleFb` framebuffer (XRGB8888 -> RGBA8888).
-    pub simplefb: bool,
-    /// Optional SLEIGH processor directory override.
-    pub sleigh_dir: Option<PathBuf>,
-    /// Optional `.gisa` cache directory.
-    pub cache: Option<PathBuf>,
-    /// Shared observability flags.
-    pub obs: EmuObservabilityFlags,
-    /// Enable kernel AddressSanitizer (`--kasan`) shadow-byte checks on guest RAM accesses.
-    pub kasan: bool,
-    /// Enable kernel MemorySanitizer (`--kmsan`) uninitialized-read checks on guest RAM accesses.
-    pub kmsan: bool,
-    /// Enable kernel ThreadSanitizer (`--ktsan`) cross-chip data-race detection.
-    pub ktsan: bool,
-    /// Enable kernel memory leak scanner (`--kmemleak`) sweep at boot completion.
-    pub kmemleak: bool,
     /// Emit structured JSON output.
     pub json: bool,
     /// Active sandbox policy (`--secure`).
@@ -739,7 +601,10 @@ where
         }
         if s.starts_with('-') {
             let (flag, inline) = split_flag(s);
-            if inline.is_none() && crate::sandbox_os::flag_takes_value_for(subcmd, flag) {
+            if inline.is_none()
+                && ((subcmd == Some("run") && flag == "--os")
+                    || crate::sandbox_os::flag_takes_value_for(subcmd, flag))
+            {
                 i += 2;
                 continue;
             }
@@ -766,7 +631,8 @@ fn wants_bool_flag_exact(rest: &[String], subcmd: &str, target: &str) -> bool {
                     return true;
                 }
             } else if inline.is_none()
-                && crate::sandbox_os::flag_takes_value_for(Some(subcmd), flag)
+                && ((subcmd == "run" && flag == "--os")
+                    || crate::sandbox_os::flag_takes_value_for(Some(subcmd), flag))
             {
                 i += 2;
                 continue;

@@ -59,12 +59,82 @@ mod openbsd {
     /// OpenBSD `EBADF` errno value (`<sys/errno.h>`).
     const EBADF: i32 = 9;
 
-    // SAFETY: Prototypes match OpenBSD `<unistd.h>`: `pledge(2)`, `unveil(2)`, `closefrom(2)`;
-    // string arguments are NUL-terminated C strings or NULL.
+    /// OpenBSD `RLIMIT_CPU` resource identifier (`<sys/resource.h>`).
+    const RLIMIT_CPU_RESOURCE: c_int = 0;
+    /// OpenBSD `RLIMIT_CORE` resource identifier (`<sys/resource.h>`).
+    const RLIMIT_CORE_RESOURCE: c_int = 4;
+    /// OpenBSD `RLIMIT_NOFILE` resource identifier (`<sys/resource.h>`).
+    const RLIMIT_NOFILE_RESOURCE: c_int = 8;
+    /// OpenBSD `RLIM_INFINITY`.
+    const RLIM_INFINITY_U64: u64 = u64::MAX;
+
+    /// OpenBSD `struct rlimit` (`rlim_t` is `unsigned long long`).
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+
+    // SAFETY: Prototypes match OpenBSD `<unistd.h>` and `<sys/resource.h>`: `pledge(2)`,
+    // `unveil(2)`, `closefrom(2)`, `getrlimit(2)`, `setrlimit(2)`; string arguments are
+    // NUL-terminated C strings or NULL and rlimit pointers reference caller-owned storage.
     unsafe extern "C" {
         fn pledge(promises: *const c_char, execpromises: *const c_char) -> c_int;
         fn unveil(path: *const c_char, permissions: *const c_char) -> c_int;
         fn closefrom(fd: c_int) -> c_int;
+        fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
+        fn setrlimit(resource: c_int, rlp: *const Rlimit) -> c_int;
+    }
+
+    fn set_rlimit_capped(resource: c_int, desired: u64) -> io::Result<()> {
+        let mut current = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `&mut current` points to valid writable `struct rlimit` storage.
+        if unsafe { getrlimit(resource, &mut current) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let capped = if current.rlim_max == RLIM_INFINITY_U64 {
+            desired
+        } else {
+            desired.min(current.rlim_max)
+        };
+        let next = Rlimit {
+            rlim_cur: capped,
+            rlim_max: capped,
+        };
+        // SAFETY: `&next` points to a valid initialized `struct rlimit` for the call's duration.
+        if unsafe { setrlimit(resource, &next) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn apply_rlimits(policy: &SandboxPolicy) -> Result<(), SandboxError> {
+        set_rlimit_capped(RLIMIT_CORE_RESOURCE, 0).map_err(|source| {
+            SandboxError::PlatformSandbox {
+                mechanism: "setrlimit(RLIMIT_CORE)",
+                source,
+            }
+        })?;
+        if let Some(secs) = policy.max_cpu_secs {
+            set_rlimit_capped(RLIMIT_CPU_RESOURCE, secs).map_err(|source| {
+                SandboxError::PlatformSandbox {
+                    mechanism: "setrlimit(RLIMIT_CPU)",
+                    source,
+                }
+            })?;
+        }
+        if let Some(nofile) = policy.max_nofile {
+            set_rlimit_capped(RLIMIT_NOFILE_RESOURCE, nofile).map_err(|source| {
+                SandboxError::PlatformSandbox {
+                    mechanism: "setrlimit(RLIMIT_NOFILE)",
+                    source,
+                }
+            })?;
+        }
+        Ok(())
     }
 
     fn cstring(bytes: &[u8], path: &Path) -> Result<CString, SandboxError> {
@@ -153,6 +223,9 @@ mod openbsd {
         }
         if let Some(dir) = spec.chdir.as_deref() {
             cmd.current_dir(dir);
+        }
+        if let Err(err) = apply_rlimits(&spec.policy) {
+            return err;
         }
         let rules = unveil_rules(&spec.policy, Some(&program));
         if let Err(err) = apply_unveil(&rules, spec.policy.reject_symlinks) {

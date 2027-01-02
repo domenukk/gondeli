@@ -809,13 +809,13 @@ impl Chip {
         if active == self.sanitizer_hooks_active {
             return Ok(active);
         }
-        let has_overlay = self.has_user_op_overlay();
+        let needs_overlay_intercept = self.overlay_requires_callother_intercept();
         if let Some(jit) = self.jit.as_mut() {
             if active {
                 let _evicted = jit.flush_data_tlbs(&self.emu)?;
                 let mask = jit.intercept_mask() | gndli_jit::INTERCEPT_CALLOTHER;
                 jit.set_intercept_mask(mask);
-            } else if !has_overlay {
+            } else if !needs_overlay_intercept {
                 let mask = jit.intercept_mask() & !gndli_jit::INTERCEPT_CALLOTHER;
                 jit.set_intercept_mask(mask);
             }

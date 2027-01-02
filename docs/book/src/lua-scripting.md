@@ -22,9 +22,39 @@ cargo build --release -p gndli-cli --features lua-jit
 
 ## Sandbox, `--secure`, and Fuel Model
 
-By default, `cit-lua` scripts run deterministically in hermetic isolation: `os`, `io`, `package`, `require`, `debug`, `collectgarbage`, `load`, `loadfile`, `dofile`, `coroutine`, and `string.dump` are removed, and `print(...)` is captured into the run report. Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`) and memory caps so a runaway loop terminates cleanly. Script files loaded from disk must be regular, non-symlink UTF-8 files up to `1 MiB`.
+By default, `cit-lua` scripts run deterministically in hermetic isolation via `LuaSandbox::secure()`: `os.execute`, `os.exit`, `os.getenv`, `os.setlocale`, `io`, `package`, `require`, `debug`, `collectgarbage`, `load`, `loadfile`, `dofile`, `coroutine`, `string.dump`, and internal namespaces (`boajit`, `luafl`, `cit`, `jit`, `ffi`) are stripped or blocked, and `print(...)` is captured into the run report. Every callback invocation is bounded by deterministic instruction fuel (`--lua-fuel`, default `1,000,000`, capped at `10,000,000` in `--secure`) and memory caps (`16 MiB` default, `64 MiB` max in `--secure`) so a runaway loop terminates cleanly. Script files loaded from disk must be regular, non-symlink UTF-8 files up to `1 MiB`.
 
-Under **`--secure`** (and `--secure-os`), `--lua-script` (and inline `lua_script` over MCP) is **allowed** on non-JIT `--features lua` builds: `cit-lua` executes strictly in `Interpreter` mode with zero JIT code generation and zero host disk I/O (under `--secure-os`, the script file is bind-mounted read-only). Because `--secure` forbids JIT code generation, builds with `--features lua-jit` reject `--lua-script` under `--secure`. Over MCP, host-file `lua_path` remains disabled under `--secure` (pass inline `lua_script` instead).
+Under **`--secure`** and **`--secure-os`**, `--lua FILE`, `--lua-script FILE|INLINE`, and `--lua-memfs` (plus Python `Emulator(..., safe_mode=True, lua_script=...)` and inline MCP `lua_script`) are **allowed** across `gndli run`, `gndli emu`, and `gndli sys`: `cit-lua` executes strictly in pure-Rust `Interpreter` mode with zero JIT code generation and zero host disk I/O (under `--secure-os`, `--lua <file>` is bind-mounted read-only and inline `--lua-script` never touches host disk). Builds with `--features lua-jit`, `--lua-dir` host disk access, and MCP host-file `lua_path` are rejected under `--secure`.
+
+## Untrusted Guest Hooking (`gndli run --secure --lua`)
+
+When testing untrusted Linux binaries under `gndli run --secure` / `--secure-os` (or Python `gndli.Emulator`), a sandboxed Lua script can define any combination of guest hook callbacks to inspect, log, or deterministically override guest behavior:
+
+| Callback | Signature | Capabilities |
+| --- | --- | --- |
+| `on_syscall` | `function(emu, ev)` | Inspect `ev.num`, `ev.name`, `ev.args`, `ev.pc`, read/write guest regs & memory via `emu`, or return `{ return_val = ... }` / `{ override_args = {...} }` / `{ abort = "msg" }` to spoof or block syscalls. |
+| `on_mock_net` | `function(ev)` | Intercept `--net mock` socket operations (`ev.op`, `ev.fd`, `ev.addr`, `ev.port`, `ev.payload`) and return `{ inject_recv = "..." }` / `{ errno = -13 }` / `{ abort = "msg" }` to feed deterministic C2 or server responses without touching host sockets. |
+| `on_insn` | `function(pc, mnemonic)` | Observe every executed instruction; return `false` or `"stop"` to halt execution cleanly. |
+| `on_block` | `function(emu, addr)` | Observe every basic block entry (or register via `gndli.hook_block`). |
+| `on_mem_read` / `on_mem_write` | `function(addr, size)` | Observe guest memory reads/writes; return `false` or `"stop"` to trap immediately. |
+| `on_fault` | `function(pc, addr, size, is_write)` | Observe invalid/unmapped memory faults. |
+
+```lua
+-- Intercept outbound mock connections and spoof a deterministic server reply
+function on_mock_net(ev)
+  print("mock_net " .. ev.op .. " fd=" .. tostring(ev.fd))
+  if ev.op == "recv" then
+    return { inject_recv = "HTTP/1.0 200 OK\r\n\r\nSAFE_MOCK_BODY" }
+  end
+end
+
+-- Override getuid() to return 0 and block execve of unexpected paths
+function on_syscall(emu, ev)
+  if ev.name == "getuid" then
+    return { return_val = 0 }
+  end
+end
+```
 
 ## Virtual & Scoped Filesystem (`--lua-memfs` and `--lua-dir`)
 

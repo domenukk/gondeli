@@ -206,6 +206,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     _bind(lib, "gndli_emu_set_mem_hook", [c_u64, c_void_p, c_void_p])
     _bind(lib, "gndli_emu_set_syscall_hook", [c_u64, c_void_p, c_void_p])
     _bind(lib, "gndli_emu_set_userop_hook", [c_u64, c_void_p, c_void_p])
+    _bind(lib, "gndli_emu_set_safe_mode_json", [c_u64, c_char_p])
     _bind(lib, "gndli_emu_set_sanitizers_json", [c_u64, c_char_p])
     _bind(lib, "gndli_emu_set_taint_mode", [c_u64, c_u32])
     _bind(lib, "gndli_emu_taint_mem", [c_u64, c_u64, c_usize, c_u32])

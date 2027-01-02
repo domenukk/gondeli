@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use gndli_core::{Address, AddressSpaceId, ArchId, FastMap, new_fast_map};
+use gndli_core::{Address, AddressSpaceId, ArchId, FastMap, FastSet, new_fast_map};
 use gndli_sleigh::IsaInfo;
 
 use crate::elf_interp::{
@@ -18,6 +18,11 @@ use crate::elf_interp::{
 use crate::error::EmuExit;
 use crate::linux_abi_ext::ExtLinuxAbi;
 use crate::linux_user::{DEFAULT_MMAP_BASE, DEFAULT_STACK_TOP};
+use crate::linux_user_fd::StdioStream;
+use crate::linux_user_fs::GuestFile;
+use crate::linux_user_mmap::SharedMapping;
+use crate::linux_user_net::{POLLHUP, POLLIN, POLLOUT, poll::EpollInstance};
+use crate::linux_user_special_fds::SpecialFd;
 use crate::linux_user_threads::{ReservationSet, ThreadState, syscall_insn_len, write_ret};
 use crate::mem::{MemSnapshot, PAGE_SIZE, PagePerm, SoftMmu};
 use crate::state::CpuState;
@@ -30,6 +35,14 @@ const MAX_CSTR: usize = 4_096;
 const MAX_VEC: usize = 256;
 const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
 const SYSCALL_ARG_COUNT: usize = 6;
+/// Maximum length of a `#!` shebang first line (`BINPRM_BUF_SIZE` = 256).
+const MAX_SHEBANG_LINE: usize = 256;
+/// `SIGCHLD` number written into `siginfo_t.si_signo` by `waitid`.
+const SIGCHLD: u32 = 17;
+/// `CLD_EXITED` code written into `siginfo_t.si_code` by `waitid`.
+const CLD_EXITED: u32 = 1;
+/// Size of Linux `siginfo_t` (`128` bytes).
+const SIGINFO_SIZE: usize = 128;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProcContext {
@@ -47,6 +60,15 @@ pub(crate) struct ProcContext {
     pub cpu: CpuState,
     pub mem: MemSnapshot,
     pub pipe_ends: FastMap<i32, PipeEnd>,
+    pub files: BTreeMap<i32, GuestFile>,
+    pub stdio_open: [bool; 3],
+    pub stdio_aliases: BTreeMap<i32, StdioStream>,
+    pub fd_cloexec: FastSet<i32>,
+    pub fd_nonblock: FastSet<i32>,
+    pub cwd: String,
+    pub epolls: BTreeMap<i32, EpollInstance>,
+    pub special_fds: BTreeMap<i32, SpecialFd>,
+    pub shared_maps: Vec<SharedMapping>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +88,9 @@ pub(crate) enum PipeEnd {
 pub(crate) struct ProcState {
     pub next_pid: u32,
     pub next_pipe_id: i32,
+    pub total_procs_spawned: usize,
     pub children: FastMap<u32, ProcContext>,
+    pub blocked_procs: VecDeque<ProcContext>,
     pub zombies: BTreeMap<u32, (u32, i32)>,
     pub waiters: Vec<(ProcContext, WaitSpec)>,
     pub exec_images: FastMap<String, Vec<u8>>,
@@ -80,7 +104,9 @@ impl Default for ProcState {
         Self {
             next_pid: 0,
             next_pipe_id: 0,
+            total_procs_spawned: 1,
             children: new_fast_map(),
+            blocked_procs: VecDeque::new(),
             zombies: BTreeMap::new(),
             waiters: Vec::new(),
             exec_images: new_fast_map(),
@@ -160,6 +186,61 @@ impl ProcState {
             *cnt = cnt.saturating_sub(1);
         }
         let _rem = self.pipe_ends.remove(&fd);
+    }
+
+    pub fn dup_pipe_fd(&mut self, old_fd: i32, new_fd: i32) -> bool {
+        let Some(end) = self.pipe_ends.get(&old_fd).copied() else {
+            return false;
+        };
+        if let PipeEnd::Write(id) = end
+            && let Some(cnt) = self.pipe_writers.get_mut(&id)
+        {
+            *cnt = cnt.saturating_add(1);
+        }
+        let _prev = self.pipe_ends.insert(new_fd, end);
+        true
+    }
+
+    pub fn pipe_has_writers(&self, fd: i32) -> bool {
+        let Some(PipeEnd::Read(id)) = self.pipe_ends.get(&fd).copied() else {
+            return false;
+        };
+        self.pipe_writers.get(&id).copied().unwrap_or(0) > 0
+    }
+
+    pub fn pipe_readable_bytes(&self, fd: i32) -> Option<usize> {
+        let PipeEnd::Read(id) = self.pipe_ends.get(&fd).copied()? else {
+            return None;
+        };
+        Some(self.pipe_bufs.get(&id).map_or(0, VecDeque::len))
+    }
+
+    pub fn pipe_readiness(&self, fd: i32) -> Option<u32> {
+        match self.pipe_ends.get(&fd).copied()? {
+            PipeEnd::Read(id) => {
+                let mut bits = 0u32;
+                if self.pipe_bufs.get(&id).is_some_and(|b| !b.is_empty()) {
+                    bits |= POLLIN;
+                }
+                if self.pipe_writers.get(&id).copied().unwrap_or(0) == 0 {
+                    bits |= POLLHUP;
+                }
+                Some(bits)
+            }
+            PipeEnd::Write(id) => {
+                let len = self.pipe_bufs.get(&id).map_or(0, VecDeque::len);
+                Some(if len < MAX_PIPE_BYTES { POLLOUT } else { 0 })
+            }
+        }
+    }
+
+    pub fn pop_next_runnable_proc(&mut self) -> Option<ProcContext> {
+        if let Some(cpid) = self.children.keys().copied().min()
+            && let Some(child) = self.children.remove(&cpid)
+        {
+            return Some(child);
+        }
+        self.blocked_procs.pop_front()
     }
 
     pub fn alloc_child_pid(&mut self) -> u32 {
@@ -248,17 +329,108 @@ pub(crate) const fn echild() -> i64 {
     ECHILD
 }
 
-/// Read `(pathname, argv, envp)` from guest memory for `execve`.
+/// Write a Linux `siginfo_t` for `waitid` describing an exited child (`CLD_EXITED`).
+pub(crate) fn write_waitid_siginfo(
+    mmu: &mut SoftMmu,
+    space: AddressSpaceId,
+    isa: &IsaInfo,
+    infop: u64,
+    pid: u32,
+    uid: u32,
+    exit_code: i32,
+) -> Result<(), i64> {
+    if infop == 0 {
+        return Ok(());
+    }
+    let mut raw = [0u8; SIGINFO_SIZE];
+    let put32 = |dst: &mut [u8], val: u32| {
+        let b = match isa.endian {
+            gndli_core::Endianness::Little => val.to_le_bytes(),
+            gndli_core::Endianness::Big => val.to_be_bytes(),
+        };
+        dst.copy_from_slice(&b);
+    };
+    put32(&mut raw[0..4], SIGCHLD);
+    put32(&mut raw[8..12], CLD_EXITED);
+    // On 64-bit Linux `siginfo_t._sifields._sigchld` starts at offset 16 (32-bit at 12).
+    let chld_off = if isa.addr_bits <= 32 {
+        12usize
+    } else {
+        16usize
+    };
+    put32(&mut raw[chld_off..chld_off + 4], pid);
+    put32(&mut raw[chld_off + 4..chld_off + 8], uid);
+    put32(
+        &mut raw[chld_off + 8..chld_off + 12],
+        (exit_code as u32) & 0xff,
+    );
+    mmu.write_bytes(Address::new(space, infop), &raw)
+        .map_err(|_fault| EFAULT)
+}
+
+/// Return `true` when `bytes` begins with a POSIX `#!` shebang script marker.
+#[must_use]
+pub fn is_shebang_script(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == b'#' && bytes[1] == b'!'
+}
+
+/// Parse a `#!interpreter [optional-arg]` line into `(interpreter_path, optional_arg)`.
+#[must_use]
+pub fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    if !is_shebang_script(bytes) {
+        return None;
+    }
+    let tail = &bytes[2..bytes.len().min(MAX_SHEBANG_LINE)];
+    let line_end = tail
+        .iter()
+        .position(|&b| b == b'\n' || b == 0)
+        .unwrap_or(tail.len());
+    let Ok(raw_str) = std::str::from_utf8(&tail[..line_end]) else {
+        return None;
+    };
+    let line = raw_str.trim_end_matches('\r').trim();
+    if line.is_empty() {
+        return None;
+    }
+    match line.find([' ', '\t']) {
+        Some(idx) => {
+            let interp = line[..idx].trim();
+            let arg = line[idx..].trim();
+            if interp.is_empty() {
+                None
+            } else if arg.is_empty() {
+                Some((interp.to_string(), None))
+            } else {
+                Some((interp.to_string(), Some(arg.to_string())))
+            }
+        }
+        None => Some((line.to_string(), None)),
+    }
+}
+
+/// Read `(pathname, argv, envp)` from guest memory for `execve` / `execveat`.
 pub(crate) fn read_execve_args(
     mmu: &mut SoftMmu,
     space: AddressSpaceId,
     isa: &IsaInfo,
     args: &[u64; 6],
 ) -> Result<(String, Vec<String>, Vec<String>), i64> {
+    read_execve_ptrs(mmu, space, isa, args[0], args[1], args[2])
+}
+
+/// Read `(pathname, argv, envp)` from arbitrary guest pointers (`execve` or `execveat`).
+pub(crate) fn read_execve_ptrs(
+    mmu: &mut SoftMmu,
+    space: AddressSpaceId,
+    isa: &IsaInfo,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<(String, Vec<String>, Vec<String>), i64> {
     let ptr_sz = if isa.addr_bits <= 32 { 4 } else { 8 };
-    let path = read_cstr(mmu, space, args[0])?;
-    let argv = read_str_array(mmu, space, args[1], ptr_sz, isa)?;
-    let envp = read_str_array(mmu, space, args[2], ptr_sz, isa)?;
+    let path = read_cstr(mmu, space, path_ptr)?;
+    let argv = read_str_array(mmu, space, argv_ptr, ptr_sz, isa)?;
+    let envp = read_str_array(mmu, space, envp_ptr, ptr_sz, isa)?;
     Ok((path, argv, envp))
 }
 
@@ -378,6 +550,8 @@ pub(crate) fn load_exec_elf(
     let mapped_end = interp_plan
         .as_ref()
         .map_or(main_plan.end, |placed| placed.plan.end);
+    let aligned_end =
+        crate::linux_user_stack::align_up_checked(mapped_end, PAGE_SIZE as u64).ok_or(ENOMEM)?;
     Ok(LoadedExec {
         entry,
         max_end,
@@ -390,7 +564,7 @@ pub(crate) fn load_exec_elf(
             None => info.to_auxv_pairs(bias),
         },
         thumb: start.thumb,
-        mmap_floor: DEFAULT_MMAP_BASE.max(mapped_end.next_multiple_of(PAGE_SIZE as u64)),
+        mmap_floor: DEFAULT_MMAP_BASE.max(aligned_end),
     })
 }
 
@@ -701,6 +875,15 @@ mod tests {
             cpu: cpu.clone(),
             mem: mem.clone(),
             pipe_ends: new_fast_map(),
+            files: BTreeMap::new(),
+            stdio_open: [true, true, true],
+            stdio_aliases: BTreeMap::new(),
+            fd_cloexec: gndli_core::new_fast_set(),
+            fd_nonblock: gndli_core::new_fast_set(),
+            cwd: "/".to_string(),
+            epolls: BTreeMap::new(),
+            special_fds: BTreeMap::new(),
+            shared_maps: Vec::new(),
         }
     }
 
