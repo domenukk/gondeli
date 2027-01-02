@@ -268,6 +268,22 @@ impl SleighBackend for SlaV4Backend {
         )
     }
 
+    fn decode_raw_exec_only(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Result<RawDecoded, SleighError> {
+        decode_instruction_with_lut(
+            &self.tables.spec,
+            self.tables.root_lut.as_ref(),
+            addr,
+            bytes,
+            ctx,
+            true,
+        )
+    }
+
     fn serialize_backend(&self) -> Result<Vec<u8>, SleighError> {
         let mut out = Vec::new();
         self.tables.encode_v3(&mut out)?;

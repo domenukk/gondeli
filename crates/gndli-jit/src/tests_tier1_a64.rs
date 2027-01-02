@@ -20,11 +20,12 @@ use gndli_sleigh::{CompiledIsa, ContextState, LanguageRegistry, PcodeOp};
 use crate::a64_asm::{A64_INSN_BYTES, A64Asm, Cond, MemWidth, OP_NOP, Reg64, encode_logical_imm64};
 use crate::abi::{
     JitExitReason, STORE_STATUS_ABORT, STORE_STATUS_OK, STORE_STATUS_SMC, ShadowJitFrame,
-    TLB_INVALID_TAG, ctx_off, helper_off, tlb_off,
+    TLB_INVALID_TAG, ctx_off, helper_off, shadow_frame_off, tlb_off,
 };
+use crate::pinned_abi::{PinnedAbiId, PinnedGprAbi, encode_a64_pinned_exit_trampoline};
 use crate::tier1_a64::{
-    ResolvedChainExit, Tier1Artifact, compile_tier1_a64, encode_bp_trampoline,
-    finalize_tier1_relocs,
+    ResolvedChainExit, Tier1Artifact, compile_tier1_a64, compile_tier1_a64_tail,
+    encode_bp_trampoline, finalize_tier1_relocs,
 };
 use crate::tier2_ibtc::{IBTC_ENTRIES, IBTC_HASH_SHIFT, IBTC_MASK, IBTC_WAYS, IbtcEntry};
 use crate::{BranchTarget, OptBlock, OptDest, OptInst, OptInstKind, OptOp, OptOperand, UndoSlot};
@@ -872,4 +873,263 @@ fn tier1_a64_inline_ibtc_two_way_hit_miss_and_budget() {
     h.set_r(R0, pc_a);
     assert_eq!(h.run_at(CODE_BASE), JitExitReason::BudgetExhausted);
     assert_eq!([h.reg(R1), h.ctx64(ctx_off::INSNS_EXECUTED)], [0, 1]);
+}
+
+#[test]
+fn tier1_a64_tail_pinned_abi_chain_ibtc_rollback_and_budget() {
+    const BLOCK3_BASE: u64 = 0x0010_6000;
+    const EXIT_TRAMP_BASE: u64 = 0x0010_9000;
+    const IBTC_BASE: u64 = 0x0070_0000;
+    const TAIL_SAVED: &[Sent] = &[
+        sent("x19", 0x1919_0000_AAAA_1111),
+        sent("x20", 0x2020_0000_BBBB_2222),
+        sent("x21", 0x2121_0000_CCCC_3333),
+        sent("x22", 0x2222_0000_DDDD_4444),
+        sent("x23", 0x2323_0000_EEEE_5555),
+        sent("x24", 0x2424_0000_1111_AAAA),
+        sent("x25", 0x2525_0000_2222_BBBB),
+        sent("x26", 0x2626_0000_3333_CCCC),
+        sent("x27", 0x2727_0000_4444_DDDD),
+        sent("x28", 0x2828_0000_FFFF_6666),
+        sent("x29", 0x2929_0000_7777_8888),
+    ];
+    let run_tail = |h: &mut A64Harness, entry: u64, pins: [u64; 5]| -> JitExitReason {
+        h.emu.set_reg("x2", u128::from(CTX_BASE)).expect("x2");
+        for (reg, val) in ["x3", "x4", "x5", "x6", "x7"].into_iter().zip(pins) {
+            h.emu.set_reg(reg, u128::from(val)).expect(reg);
+        }
+        h.emu.set_reg("x30", u128::from(RETURN_PC)).expect("x30");
+        h.emu.set_reg("sp", u128::from(STACK_INIT)).expect("sp");
+        for s in TAIL_SAVED {
+            h.emu.set_reg(s.name, u128::from(s.val)).expect(s.name);
+        }
+        let ret_addr = h.addr(RETURN_PC);
+        h.emu.add_breakpoint(ret_addr);
+        h.emu.set_pc(h.addr(entry));
+        assert_eq!(h.emu.run(MAX_EMU_STEPS), EmuExit::Breakpoint(ret_addr));
+        assert_eq!(h.emu.get_reg("sp").expect("sp") as u64, STACK_INIT);
+        for s in TAIL_SAVED {
+            assert_eq!(
+                h.emu.get_reg(s.name).expect(s.name) as u64,
+                s.val,
+                "clobbered callee-saved {}",
+                s.name
+            );
+        }
+        let ret = (h.emu.get_reg("x2").expect("x2") as u64) as u32;
+        assert_eq!(ret, h.r32(CTX_BASE + ctx_off::EXIT_REASON as u64));
+        JitExitReason::from_u32(ret)
+    };
+
+    let abi = PinnedGprAbi {
+        id: PinnedAbiId::Aarch64,
+        reg_width: 8,
+        pin_shift: 3,
+        offsets: [R0, R1, R2, R3, R4],
+        min_regs_bytes: 0x200,
+    };
+    let mut h = A64Harness::new(10, false);
+    let tramp = encode_a64_pinned_exit_trampoline(abi).expect("exit tramp");
+    h.put_code(EXIT_TRAMP_BASE, &tramp);
+    h.set_ctx64(shadow_frame_off::PINNED_EXIT_TRAMP, EXIT_TRAMP_BASE);
+
+    // b1: g0 += 7; b2 (at 0x5004): g1 = g1 + g0; g5 (unpinned) = g2; fallthrough to 0x5008.
+    let b1 = blk(
+        0x5000,
+        0x5004,
+        vec![ins(
+            0x5000,
+            0,
+            vec![op2(PcodeOp::IntAdd, dr(R0, 8), ro(R0, 8), im(7, 8))],
+            None,
+        )],
+    );
+    let b2 = blk(
+        0x5004,
+        0x5008,
+        vec![ins(
+            0x5004,
+            0,
+            vec![
+                op2(PcodeOp::IntAdd, dr(R1, 8), ro(R1, 8), ro(R0, 8)),
+                op1(PcodeOp::Copy, dr(R5, 8), ro(R2, 8)),
+            ],
+            None,
+        )],
+    );
+    let art1 = compile_tier1_a64_tail(b1, abi, 0).expect("t1 tail b1");
+    let art2 = compile_tier1_a64_tail(b2, abi, 0).expect("t1 tail b2");
+    let exits1 = h.install(CODE_BASE, &art1);
+    let _exits2 = h.install(BLOCK2_BASE, &art2);
+
+    // 1. Unchained direct exit flushes pinned regs via `PINNED_EXIT_TRAMP` (not pre-filled memory).
+    for off in [R0, R1, R2, R3, R4, R5] {
+        h.set_r(off, 0xDEAD_BEEF);
+    }
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [10, 20, 30, 40, 50]),
+        JitExitReason::NextBlock
+    );
+    assert_eq!(
+        [h.reg(R0), h.reg(R1), h.reg(R2), h.reg(R3), h.reg(R4)],
+        [17, 20, 30, 40, 50]
+    );
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), 0x5004);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 9);
+
+    // 2. Direct `B imm26` chain carries updated g0 in x3 straight into b2 before flushing at exit.
+    let e_ft = exits1.iter().find(|e| e.target_pc == 0x5004).expect("ft");
+    assert_eq!(e_ft.kind, BranchPatchKind::Aarch64Branch26);
+    let pa = CODE_BASE + e_ft.patch_offset as u64;
+    let linked = encode_atomic_branch_word(
+        BranchPatchKind::Aarch64Branch26,
+        pa as usize,
+        BLOCK2_BASE as usize,
+        h.r32(pa),
+    )
+    .expect("link tail");
+    h.w32(pa, linked);
+    for off in [R0, R1, R2, R3, R4, R5] {
+        h.set_r(off, 0xBAD0_0000);
+    }
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [100, 5, 0x99, 0xAA, 0xBB]),
+        JitExitReason::NextBlock
+    );
+    assert_eq!(
+        [
+            h.reg(R0),
+            h.reg(R1),
+            h.reg(R2),
+            h.reg(R3),
+            h.reg(R4),
+            h.reg(R5)
+        ],
+        [107, 112, 0x99, 0xAA, 0xBB, 0x99]
+    );
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), 0x5008);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 8);
+
+    // 3. Entry budget-exhausted exit flushes live pinned regs and leaves NEXT_PC at entry.
+    h.set_r(R0, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 0);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [0x42, 1, 2, 3, 4]),
+        JitExitReason::BudgetExhausted
+    );
+    assert_eq!(h.reg(R0), 0x42);
+    assert_eq!(h.ctx64(ctx_off::NEXT_PC), 0x5000);
+
+    // 4. Inline IBTC hit tail-jumps directly into b2 preserving x3..x7 without flushing first.
+    let ibtc_bytes = (IBTC_ENTRIES * size_of::<IbtcEntry>()) as u64;
+    let rw = PagePerm::READ | PagePerm::WRITE | PagePerm::INIT;
+    h.map(IBTC_BASE, ibtc_bytes.div_ceil(PAGE) * PAGE, rw);
+    for i in 0..IBTC_ENTRIES {
+        let off = IBTC_BASE + (i * size_of::<IbtcEntry>()) as u64;
+        h.w64(off, u64::MAX);
+        h.w64(off + 8, 0);
+    }
+    let set = ((0x5004u64 ^ (0x5004u64 >> IBTC_HASH_SHIFT)) & IBTC_MASK) as usize;
+    let set_off = IBTC_BASE + (set * IBTC_WAYS * size_of::<IbtcEntry>()) as u64;
+    h.w64(set_off, 0x5004);
+    h.w64(set_off + 8, BLOCK2_BASE);
+    h.w64(
+        CTX_BASE + offset_of!(ShadowJitFrame, t1_ibtc_ptr) as u64,
+        IBTC_BASE,
+    );
+    h.w32(CTX_BASE + offset_of!(ShadowJitFrame, ibtc_ctx_w0) as u64, 0);
+    let b_ind = blk(
+        0x7000,
+        0x7004,
+        vec![ins(
+            0x7000,
+            0,
+            vec![
+                op2(PcodeOp::IntAdd, dr(R0, 8), ro(R0, 8), im(3, 8)),
+                OptOp::BranchInd { target: ro(R4, 8) },
+            ],
+            None,
+        )],
+    );
+    let art_ind = compile_tier1_a64_tail(b_ind, abi, 0).expect("t1 tail ind");
+    let _exits_ind = h.install(BLOCK3_BASE, &art_ind);
+    h.set_r(R0, 0);
+    h.set_r(R1, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, BLOCK3_BASE, [10, 1, 0x55, 0, 0x5004]),
+        JitExitReason::NextBlock
+    );
+    assert_eq!([h.reg(R0), h.reg(R1), h.reg(R5)], [13, 14, 0x55]);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 8);
+
+    // 5. Fault rollback restores mutated pinned g0 and commits only retired prefix instructions.
+    let bf = blk(
+        0x6000,
+        0x6008,
+        vec![
+            ins(0x6000, 0, vec![cp(R0, 0x1111)], None),
+            ins(
+                0x6004,
+                1,
+                vec![cp(R0, 0x9999), ld(R6, FAULT_ADDR)],
+                Some(R0),
+            ),
+        ],
+    );
+    let art_f = compile_tier1_a64_tail(bf, abi, 0).expect("t1 tail fault");
+    let _ef = h.install(CODE_BASE, &art_f);
+    h.set_r(R0, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [1, 2, 3, 4, 5]),
+        JitExitReason::Fault
+    );
+    assert_eq!([h.reg(R0), h.ctx64(ctx_off::NEXT_PC)], [0x1111, 0x6004]);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 9);
+
+    // 6. Bailout rollback restores mutated pinned g0 and returns BailoutToInterp in w2.
+    let bb = blk(
+        0x6100,
+        0x6104,
+        vec![ins(
+            0x6100,
+            0,
+            vec![
+                op2(PcodeOp::IntAdd, dr(R0, 8), ro(R0, 8), im(50, 8)),
+                OptOp::BailIfNonZero { cond: ro(R1, 8) },
+            ],
+            Some(R0),
+        )],
+    );
+    let art_b = compile_tier1_a64_tail(bb, abi, 0).expect("t1 tail bail");
+    let _eb = h.install(CODE_BASE, &art_b);
+    h.set_r(R0, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [77, 1, 0, 0, 0]),
+        JitExitReason::BailoutToInterp
+    );
+    assert_eq!([h.reg(R0), h.ctx64(ctx_off::NEXT_PC)], [77, 0x6100]);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 10);
+
+    // 7. Unpinned `CallConv::Tail` (`PinnedGprAbi::NONE`) returns in w2 without exit trampoline.
+    h.set_ctx64(shadow_frame_off::PINNED_EXIT_TRAMP, 0);
+    let b_np = blk(
+        0x6200,
+        0x6204,
+        vec![ins(0x6200, 0, vec![cp(R0, 0xCAFE)], None)],
+    );
+    let art_np = compile_tier1_a64_tail(b_np, PinnedGprAbi::NONE, 0).expect("t1 tail unpinned");
+    let _enp = h.install(CODE_BASE, &art_np);
+    h.set_ctx64(ctx_off::INSNS_EXECUTED, 0);
+    h.set_ctx64(ctx_off::ICOUNT_BUDGET, 10);
+    assert_eq!(
+        run_tail(&mut h, CODE_BASE, [0; 5]),
+        JitExitReason::NextBlock
+    );
+    assert_eq!([h.reg(R0), h.ctx64(ctx_off::INSNS_EXECUTED)], [0xCAFE, 1]);
+    assert_eq!(h.ctx64(ctx_off::ICOUNT_BUDGET), 9);
 }

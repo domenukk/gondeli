@@ -41,6 +41,11 @@ struct RepRegs {
     df: Varnode,
 }
 
+#[inline]
+pub(super) fn is_fast_x64_rep(decoded: &DecodedInst) -> bool {
+    classify_x64_rep(decoded).is_some()
+}
+
 fn classify_x64_rep(decoded: &DecodedInst) -> Option<RepKind> {
     match decoded.mnemonic.as_str() {
         "STOSB.REP" if decoded.ops.len() == 11 && decoded.operands_text == "RDI" => {
@@ -111,7 +116,7 @@ fn write_u64_reg(emu: &mut Emulator, vn: Varnode, val: u64) {
     }
 }
 
-fn decoded_is_block_terminator(
+pub(super) fn decoded_is_block_terminator(
     decoded: &DecodedInst,
     const_space: gndli_core::AddressSpaceId,
 ) -> bool {
@@ -198,7 +203,7 @@ impl Emulator {
                 return self.upgrade_mem_fault(fault);
             }
         }
-        match self.exec_decoded_inner(&decoded, max_steps, None, entry.can_fault) {
+        match self.exec_decoded_inner(&decoded, max_steps, None, entry.meta) {
             StepOutcome::Continue(_used) => EmuExit::StepLimit,
             StepOutcome::Stop(_used, exit) => exit,
         }
@@ -219,7 +224,6 @@ impl Emulator {
         let start_ctx = self.cpu.context;
         let start_mode = self.mmu.current_mmu_mode();
         let start_paging = self.mmu.paging_enabled();
-        let const_space = self.info.const_space;
         for _ in 0..COLD_BLOCK_MAX_INSNS {
             if remaining == 0 || self.cpu.halted {
                 break;
@@ -265,8 +269,8 @@ impl Emulator {
                     return self.upgrade_mem_fault(fault);
                 }
             }
-            let is_term = decoded_is_block_terminator(&decoded, const_space);
-            match self.exec_decoded_inner(&decoded, remaining, None, entry.can_fault) {
+            let is_term = entry.meta.is_block_term();
+            match self.exec_decoded_inner(&decoded, remaining, None, entry.meta) {
                 StepOutcome::Continue(used) => {
                     remaining = remaining.saturating_sub(used);
                     if is_term {

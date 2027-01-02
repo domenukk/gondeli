@@ -699,8 +699,12 @@ pub(crate) fn build_superblock_function(
 
     let budget_var = b.declare_var(types::I64);
     b.def_var(budget_var, init_budget);
+    // Upper bound on pinned guest GPRs on non-AArch64 hosts that still keeps a secondary
+    // read-only MRU TLB pair (`<= 8` spills on `x86_64` while `<= 6` cuts 2-stream warm time).
+    const MAX_HOST_PINNED_FOR_RO_MRU: usize = 6;
     let total_pinned = pin_plan.buckets.len() + pin_plan.abi_hot_count;
-    let use_ro_mru = !shadow_inline && (cfg!(target_arch = "aarch64") || total_pinned <= 4);
+    let use_ro_mru = !shadow_inline
+        && (cfg!(target_arch = "aarch64") || total_pinned <= MAX_HOST_PINNED_FOR_RO_MRU);
     let mru_tlb = MruTlb::new_with_mode(
         b,
         ptr_ty,

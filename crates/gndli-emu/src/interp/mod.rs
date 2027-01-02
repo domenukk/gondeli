@@ -17,7 +17,7 @@ mod ops;
 mod ops_fast;
 mod rep;
 use decode::{
-    CachedDecode, has_mid_inst_next_cbranch, is_exclusive_load_mnemonic, unreachable_guard,
+    CachedDecode, InstMetaFlags, build_fixup_userop_mask, compute_inst_meta, unreachable_guard,
 };
 pub(crate) use decode::{collect_zero_regs, is_zero_reg_for_isa};
 use ops::{OpFlow, X86ShiftOfFixup};
@@ -128,7 +128,7 @@ pub struct Emulator {
     breakpoints: BTreeSet<Address>,
     breakpoints_epoch: u64,
     overlay: SystemOverlaySpec,
-    has_overlay_fixups: bool,
+    fixup_userop_mask: Vec<bool>,
     current_insn_atomic: bool,
     user_op_handler: Box<dyn UserOpHandler>,
     syscall_handler: Option<Box<dyn SyscallHandler>>,
@@ -170,7 +170,7 @@ impl Emulator {
         let tracked: Vec<(Varnode, u64)> =
             isa.tracked_regs().iter().map(|(&k, &v)| (k, v)).collect();
         let mut emu = Self::new(isa, EmulatorConfig::default());
-        emu.has_overlay_fixups = overlay.entries.values().any(|e| e.fixup_pcode.is_some());
+        emu.fixup_userop_mask = build_fixup_userop_mask(&emu.info, &overlay);
         emu.overlay = overlay;
         for (vn, val) in tracked {
             if let Ok(len) = validate_width(vn.size as usize) {
@@ -215,7 +215,7 @@ impl Emulator {
             None
         };
         let overlay = SystemOverlaySpec::default_overlay_for(info.arch);
-        let has_overlay_fixups = overlay.entries.values().any(|e| e.fixup_pcode.is_some());
+        let fixup_userop_mask = build_fixup_userop_mask(&info, &overlay);
         let shadow_stack = ShadowCallStack::new(config.sanitizers.shadow_stack_max_depth);
         let asan = if config.sanitizers.asan_heap {
             Some(AsanLite::new(
@@ -238,7 +238,7 @@ impl Emulator {
             breakpoints: BTreeSet::new(),
             breakpoints_epoch: 0,
             overlay,
-            has_overlay_fixups,
+            fixup_userop_mask,
             current_insn_atomic: false,
             user_op_handler: Box::new(DefaultUserOpHandler),
             syscall_handler: None,
@@ -349,12 +349,7 @@ impl Emulator {
                     return self.upgrade_mem_fault(fault);
                 }
             }
-            match self.exec_decoded_inner(
-                &decoded,
-                remaining,
-                trace.as_deref_mut(),
-                entry.can_fault,
-            ) {
+            match self.exec_decoded_inner(&decoded, remaining, trace.as_deref_mut(), entry.meta) {
                 StepOutcome::Continue(used) => {
                     remaining = remaining.saturating_sub(used);
                 }
@@ -370,7 +365,8 @@ impl Emulator {
         budget: u64,
         trace: Option<&mut TraceCollector>,
     ) -> StepOutcome {
-        self.exec_decoded_inner(decoded, budget, trace, true)
+        let meta = compute_inst_meta(decoded, &self.info, &self.fixup_userop_mask).with_can_fault();
+        self.exec_decoded_inner(decoded, budget, trace, meta)
     }
 
     fn exec_decoded_inner(
@@ -378,12 +374,10 @@ impl Emulator {
         decoded: &DecodedInst,
         mut budget: u64,
         mut trace: Option<&mut TraceCollector>,
-        inst_can_fault: bool,
+        mut meta: InstMetaFlags,
     ) -> StepOutcome {
         let mut spliced_storage: Option<DecodedInst> = None;
-        let overlay_spliced = if self.has_overlay_fixups
-            && decoded.ops.iter().any(|op| op.op == PcodeOp::CallOther)
-        {
+        let overlay_spliced = if meta.has_overlay_fixup() {
             let mut candidate = decoded.clone();
             let replaced =
                 apply_callotherfixups(&mut candidate, &self.info, Some(&self.overlay), &[]);
@@ -398,6 +392,7 @@ impl Emulator {
                         self.fidelity.record(name, entry.fidelity);
                     }
                 }
+                meta = compute_inst_meta(&candidate, &self.info, &[]).with_can_fault();
                 spliced_storage = Some(candidate);
                 true
             } else {
@@ -413,10 +408,9 @@ impl Emulator {
         let entry_ctx = self.cpu.context;
         let smc_before = self.mmu.smc_event_count();
         let shadow_before = self.shadow_stack.depth();
-        let allow_inst_start_loop = has_mid_inst_next_cbranch(decoded, &self.info);
-        let is_exclusive_load = is_exclusive_load_mnemonic(self.info.arch, &decoded.mnemonic);
-        let is_atomic_insn = is_exclusive_load
-            || is_atomic_insn_mnemonic(self.info.arch, &decoded.mnemonic, decoded, &self.info);
+        let allow_inst_start_loop = meta.has_mid_inst_loop();
+        let is_exclusive_load = meta.is_exclusive_load();
+        let is_atomic_insn = meta.is_atomic();
         let is_arm_thumb = matches!(self.info.arch, ArchId::Arm | ArchId::Thumb);
         let mut steps_used = 0u64;
 
@@ -432,21 +426,21 @@ impl Emulator {
         }
 
         // x86 SLEIGH lowers `HLT` as `{ goto inst_start; }` with no CALLOTHER.
-        if matches!(self.info.arch, ArchId::X86 | ArchId::X86_64)
-            && decoded.mnemonic.eq_ignore_ascii_case("HLT")
-        {
+        if meta.is_x86_hlt() {
             self.cpu.halted = true;
             self.cpu.icount = self.cpu.icount.saturating_add(1);
             return StepOutcome::Stop(1, EmuExit::Halted);
         }
 
-        match self.try_fast_x86_rep(decoded, addr, inst_next, budget, trace.is_some()) {
-            rep::RepFastResult::NotApplicable => {}
-            rep::RepFastResult::Partial(done) => {
-                steps_used += done;
-                budget -= done;
+        if meta.is_x86_rep() {
+            match self.try_fast_x86_rep(decoded, addr, inst_next, budget, trace.is_some()) {
+                rep::RepFastResult::NotApplicable => {}
+                rep::RepFastResult::Partial(done) => {
+                    steps_used += done;
+                    budget -= done;
+                }
+                rep::RepFastResult::Done(outcome) => return outcome,
             }
-            rep::RepFastResult::Done(outcome) => return outcome,
         }
 
         self.current_insn_atomic = is_atomic_insn;
@@ -455,7 +449,7 @@ impl Emulator {
         if shadow_on {
             self.shadow.begin_undo();
         }
-        let use_undo = inst_can_fault
+        let use_undo = meta.can_fault()
             || overlay_spliced
             || inj_active
             || shadow_on
@@ -502,12 +496,11 @@ impl Emulator {
         let mut flush_icache = false;
         let mut deferred_exit: Option<EmuExit> = None;
         let mut shift_fixup = if let Some(of_vn) = self.of_vn
-            && (decoded.mnemonic.eq_ignore_ascii_case("SHR")
-                || decoded.mnemonic.eq_ignore_ascii_case("SHRD"))
+            && (meta.is_x86_shr() || meta.is_x86_shrd())
         {
             let prev_of = self.cpu.read_varnode(of_vn).is_ok_and(|v| !v.is_zero());
             Some(X86ShiftOfFixup {
-                is_shrd: decoded.mnemonic.eq_ignore_ascii_case("SHRD"),
+                is_shrd: meta.is_x86_shrd(),
                 prev_of,
                 width: 0,
                 op1_sign: None,
@@ -833,7 +826,7 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-fn is_atomic_insn_mnemonic(
+pub(super) fn is_atomic_insn_mnemonic(
     arch: ArchId,
     mnemonic: &str,
     decoded: &DecodedInst,

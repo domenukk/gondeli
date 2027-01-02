@@ -22,13 +22,24 @@ const SEL_OFFSET: u8 = 1;
 const SEL_SIZE: u8 = 2;
 const SEL_OFFSET_PLUS: u8 = 3;
 
+fn trim_in_place(s: &mut String) {
+    let end = s.trim_end().len();
+    s.truncate(end);
+    let start = s.len() - s.trim_start().len();
+    if start > 0 {
+        s.drain(..start);
+    }
+}
+
 impl<'a> ParseTree<'a> {
     pub(super) fn format_display(&self) -> Result<(String, String), SleighError> {
         let mut mnem = String::new();
         let mut ops = String::new();
         self.print_root_mnemonic(self.root_idx, &mut mnem, 0)?;
         self.print_root_body(self.root_idx, &mut ops, 0)?;
-        Ok((mnem.trim().to_string(), ops.trim().to_string()))
+        trim_in_place(&mut mnem);
+        trim_in_place(&mut ops);
+        Ok((mnem, ops))
     }
 
     fn print_root_mnemonic(

@@ -863,7 +863,12 @@ impl CompiledIsa {
                 available: slice.len(),
             });
         }
-        let mut raw = match self.backend.decode_raw(addr, slice, ctx) {
+        let decode_res = if self.exec_only {
+            self.backend.decode_raw_exec_only(addr, slice, ctx)
+        } else {
+            self.backend.decode_raw(addr, slice, ctx)
+        };
+        let mut raw = match decode_res {
             Ok(r) => r,
             Err(SleighError::NoMatch { .. }) if is_x64_long => {
                 if let Some(fixed) = crate::x86_quirks::decode_x64_movsxd_with_addrsize(
@@ -907,8 +912,8 @@ impl CompiledIsa {
             );
         }
         if self.exec_only {
-            raw.mnemonic.clear();
-            raw.operands_text.clear();
+            raw.mnemonic = String::new();
+            raw.operands_text = String::new();
         }
         self.validate_and_finalize(addr, slice.len(), ctx, raw)
     }

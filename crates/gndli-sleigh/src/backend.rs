@@ -119,6 +119,17 @@ pub(crate) trait SleighBackend: Send + Sync {
         ctx: ContextState,
     ) -> Result<RawDecoded, SleighError>;
 
+    /// Decodes a single instruction skipping display-string formatting when the backend supports
+    /// per-call `exec_only` suppression (default delegates to [`Self::decode_raw`]).
+    fn decode_raw_exec_only(
+        &self,
+        addr: Address,
+        bytes: &[u8],
+        ctx: ContextState,
+    ) -> Result<RawDecoded, SleighError> {
+        self.decode_raw(addr, bytes, ctx)
+    }
+
     /// Serializes the backend's compiled representation into bytes for caching.
     fn serialize_backend(&self) -> Result<Vec<u8>, SleighError>;
 }

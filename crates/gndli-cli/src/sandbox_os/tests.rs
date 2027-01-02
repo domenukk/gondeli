@@ -96,7 +96,21 @@ fn launcher_plan_rewrites_secure_os_and_stages_out() {
     let sep = plan.launcher_args.iter().position(|a| a == "--").unwrap();
     let head = &plan.launcher_args[..sep];
     let tail = &plan.launcher_args[sep + 2..];
-    for tok in ["--no-net", "--no-rwx", "--require-landlock", "--chdir", "/"] {
+    for tok in ["--no-net", "--no-rwx"] {
+        assert!(head.iter().any(|a| a == tok), "missing {tok}");
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        head.iter().any(|a| a == "--require-landlock"),
+        "missing --require-landlock"
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        !head.iter().any(|a| a == "--require-landlock"),
+        "unexpected --require-landlock on non-Linux host"
+    );
+    #[cfg(unix)]
+    for tok in ["--chdir", "/"] {
         assert!(head.iter().any(|a| a == tok), "missing {tok}");
     }
     assert!(tail.iter().any(|a| a == "--secure"));

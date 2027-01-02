@@ -282,3 +282,23 @@ fn validates_relative_branch_bounds() {
         Err(SleighError::InvariantViolation { .. })
     ));
 }
+
+#[test]
+fn as_exec_only_releases_display_buffer_capacity() {
+    let addr = Address {
+        space: AddressSpaceId(1),
+        offset: 0,
+    };
+    let mut raw = base_raw(Vec::new());
+    raw.mnemonic = "ADD".to_string();
+    raw.operands_text = "RAX, qword ptr [RBP - 0x10]".to_string();
+    let full = make_isa(raw);
+    let exec = full.as_exec_only();
+    let inst = exec
+        .decode(addr, &[0, 0], ContextState::ZERO)
+        .expect("decode");
+    assert!(inst.mnemonic.is_empty());
+    assert_eq!(inst.mnemonic.capacity(), 0);
+    assert!(inst.operands_text.is_empty());
+    assert_eq!(inst.operands_text.capacity(), 0);
+}

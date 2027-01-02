@@ -88,7 +88,7 @@ impl Emulator {
     /// Replace the active [`SystemOverlaySpec`] (splicing any `fixup_pcode` entries on
     /// `CALLOTHER` instructions) and clear the decode cache.
     pub fn set_overlay(&mut self, overlay: SystemOverlaySpec) {
-        self.has_overlay_fixups = overlay.entries.values().any(|e| e.fixup_pcode.is_some());
+        self.fixup_userop_mask = super::decode::build_fixup_userop_mask(&self.info, &overlay);
         self.overlay = overlay;
         self.decode_cache.clear();
     }
